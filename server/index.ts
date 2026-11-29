@@ -65,6 +65,7 @@ import { jarvyReadRouter } from "./jarvyReadRouter.js";
 import {guardianInventoryRouter} from './guardianInventoryRouter.js';
 import {pepgptOffersRouter} from './pepgptOffersRouter.js';
 import {operationsRouter} from './operationsRouter.js';
+import {rppReadRouter} from './rppReadRouter.js';
 
 const app = express();
 // Trust only private reverse-proxy peers, not client-supplied first XFF values.
@@ -96,6 +97,12 @@ app.use(guardCookieOrigin);
 // before the global JSON parser, otherwise its signature could not be verified safely.
 app.use("/api/webhooks/resend", express.raw({ type: "application/json", limit: "1mb" }));
 
+// RPP never accepts large or compressed bodies, independently of the global limit.
+app.use('/api/rpp-read', express.json({ limit: '6kb', inflate: false }));
+app.use('/api/rpp-read', (err: any, _req: any, res: any, _next: any) => {
+  res.set('Cache-Control', 'no-store');
+  res.status(err.status === 413 ? 413 : 400).json({ error: 'invalid_request' });
+});
 app.use(express.json({ limit: "50mb" }));
 
 // Liveness: Der Prozess ist erreichbar. Railway uses this lightweight endpoint
@@ -179,6 +186,7 @@ app.use('/api/guardian', guardianInventoryRouter);
 app.use('/api/pepgpt-read', pepgptOffersRouter);
 app.use('/api/operations', operationsRouter);
 app.use("/api/jarvy-orders", jarvyOrderRouter);
+app.use('/api/rpp-read', rppReadRouter);
 
 // Manueller Backup-Trigger (gesichert mit WAWI_INTERNAL_KEY)
 app.post("/api/backup/trigger", async (req: any, res: any) => {
