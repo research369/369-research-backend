@@ -1,4 +1,4 @@
-# RPP-WaWi-Lesevertrag v1 – Implementierung, nicht deployed
+# RPP-WaWi-Lesevertrag v1 – Stand des Nichtproduktionszweigs
 
 ## Zweck und Grenzen
 
