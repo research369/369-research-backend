@@ -22,7 +22,7 @@ Stand 29.11.2026. Ausgangspunkt `dd0d1a520aa84e79e513ff4eaeffa1219712a1e4` auf `
 ## Tests
 
 ```bash
-# Nur künstliche Daten; Start schlägt fehl, falls Port 56439 belegt ist.
+# Nur künstliche Daten; neuer privater Unix-Socket, kein TCP-Listener.
 bash scripts/test-priority-integrity.sh
 
 env DATABASE_URL='' RAILWAY_DB_URL='' DOTENV_CONFIG_PATH=/dev/null \

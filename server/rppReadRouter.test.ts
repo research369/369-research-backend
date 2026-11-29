@@ -1,4 +1,4 @@
-import test, { before, after, beforeEach } from 'node:test';
+import test, { before, after, beforeEach, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
 import express from 'express';
@@ -7,7 +7,11 @@ import pg from 'pg';
 import { createRppReadRouter, verifyRppAssertion } from './rppReadRouter.js';
 
 // These tests may ONLY connect to the temporary Unix-socket cluster made by scripts/test-rpp-read.sh.
-if (!process.env.RPP_TEST_PG_SOCKET?.startsWith('/tmp/rpp-read-test-') || !/^\d{4,5}$/.test(process.env.RPP_TEST_PG_PORT || '')) throw Error('isolated RPP test cluster required');
+// An ordinary broad test glob has no cluster, so skip rather than break unrelated CI.
+// An explicitly supplied but unsafe/incomplete configuration still fails closed.
+const requested = process.env.RPP_TEST_PG_SOCKET !== undefined || process.env.RPP_TEST_PG_PORT !== undefined;
+if (requested && (!process.env.RPP_TEST_PG_SOCKET?.startsWith('/tmp/rpp-read-test-') || !/^\d{4,5}$/.test(process.env.RPP_TEST_PG_PORT || ''))) throw Error('isolated RPP test cluster required');
+describe('isolated RPP read router', { skip: !requested && 'run scripts/test-rpp-read.sh for disposable PostgreSQL tests' }, () => {
 const pool = new pg.Pool({ host: process.env.RPP_TEST_PG_SOCKET, port: Number(process.env.RPP_TEST_PG_PORT), user: 'ubuntu', database: 'postgres' });
 const readKey = 'a'.repeat(64), assertionKey = 'b'.repeat(64);
 const env = { RPP_WAWI_READ_SECRET: readKey, RPP_WAWI_ASSERTION_SECRET: assertionKey, RPP_WAWI_369RESEARCH_EUR_GROSS_CONFIRMED: 'true', JARVY_READ_KEY: 'c'.repeat(64), JARVY_WRITE_KEY: 'd'.repeat(64), WAWI_INTERNAL_KEY: 'e'.repeat(64) };
@@ -102,4 +106,5 @@ test('actual per-process rate limiter returns 429', async () => {
 });
 test('PostgreSQL enforces transaction-level read-only', async () => {
   const c=await pool.connect(); try {await c.query('BEGIN READ ONLY');await assert.rejects(c.query("INSERT INTO customers(id,email) VALUES(99,'no@example.invalid')"), /read-only transaction/i); await c.query('ROLLBACK');} finally {c.release();}
+});
 });

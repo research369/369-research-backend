@@ -7,6 +7,7 @@ import {ENV} from './env.js';
 import {getDb,getPool,closeDb} from './db.js';
 import {orderRouter,createOrderRouter} from './orderRouter.js';
 import type {RppOrderIntegration} from './rppOrderIntegration.js';
+import {readRppAggregate} from './rppReadRouter.js';
 import {ensureGoodieSchema} from './goodieSchema.js';
 import {ensureAdminChangeLogSchema} from './adminChangeLogService.js';
 import {ensureCustomerOrderBlockSchema} from './customerOrderBlockService.js';
@@ -20,8 +21,11 @@ import { ensureAccountSecuritySchema } from './accountSecuritySchema.js';
 import { ensurePermissionsSchema } from './permissionsSchema.js';
 import { ensurePartnerFinancialSchema } from './partnerFinancialSchema.js';
 import { ensureCustomerDataChangeSchema, resolveCheckoutCustomerDataChange, createCustomerDataChangeConfirmation } from './customerDataChangeService.js';
-// ONLY dedicated reserved local PostgreSQL; no env URL, HTTP or provider keys.
-const local = 'postgresql://priority_local@127.0.0.1:56439/postgres';
+// ONLY the fresh Unix-socket cluster created by scripts/test-priority-integrity.sh.
+// Never connect to a TCP service or accept an arbitrary URL from the environment.
+const socket = process.env.PRIORITY_TEST_PG_SOCKET;
+if (!socket || !/^\/tmp\/369-priority-integrity\.[A-Za-z0-9]{6}\/socket$/.test(socket)) throw Error('isolated priority test socket required');
+const local = `postgresql://priority_local@localhost:56439/postgres?host=${encodeURIComponent(socket)}`;
 let pool:any, db:any, external=0;
 function caller() {return orderRouter.createCaller({req:{headers:{}},res:{},user:{id:1,username:'local-admin',role:'admin'}} as any);}
 function input(extra:any={}) {return {
@@ -509,6 +513,12 @@ test('ACTUAL RPP handler: disabled or unbound production router fails closed; le
   await caller().create(input());assert.equal(await count('orders'),1);assert.equal(await stock(),9);assert.equal(external,0);
 });
 
+test('ACTUAL legacy checkout: client cannot forge the reserved RPP financial marker',async()=>{
+  await assert.rejects(caller().create(input({discountBreakdown:[{source:'rpp_discount',label:'Synthetic',amount:1}]})),
+    (error:any)=>error.code==='BAD_REQUEST');
+  assert.equal(await count('orders'),0);assert.equal(await stock(),10);assert.equal(external,0);
+});
+
 test('ACTUAL RPP handler: 10% first purchase, one receipt/claim/stock under same-key race; no secret in response',async()=>{
   process.env.RPP_CHECKOUT_ENABLED='true';
   const data=rppInput({subtotal:0.01,discount:0,shipping:0,total:0.01});
@@ -592,4 +602,30 @@ test('ACTUAL RPP handler: exclusive global campaign is not combined with RPP',as
   await pool.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1)",[JSON.stringify({enabled:true,percentage:30,exclusiveCampaign:true,expiresAt:'2100-01-01T00:00:00Z',labelDe:'Synthetic',labelEn:'Synthetic'})]);
   await assert.rejects(rppCaller().create(rppInput()),/RPP_CAMPAIGN_EXCLUDED/);
   assert.equal(await count('orders'),0);assert.equal(await count('rpp_test_claims'),0);assert.equal(await stock(),10);
+});
+
+test('COMBINED synthetic checkout and WaWi read: rollback is invisible, committed paid/shipped total is read-only and requires review',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  const now=Math.floor(Date.now()/1000);
+  const claims={iss:'369-rpp' as const,aud:'369-wawi-rpp-read' as const,sub:'synthetic-account',store_key:'369research' as const,
+    email:'synthetic@example.test',email_verified_at:now-60,iat:now,exp:now+300};
+  await assert.rejects(rppCaller({failClaim:true}).create(rppInput()),/RPP_LOCAL_CLAIM_FAILURE/);
+  assert.equal(await count('orders'),0);assert.equal(await count('rpp_test_claims'),0);assert.equal(await stock(),10);
+  const rolledBack=await readRppAggregate(pool,claims);
+  assert.equal(rolledBack.status,'ok');
+  if (rolledBack.status!=='ok') throw Error('Unexpected manual review');
+  assert.equal(rolledBack.gross_total_cents,'0');assert.equal(rolledBack.eligible_order_count,'0');
+
+  const created=await rppCaller().create(rppInput());
+  // Deliberately artificial fixture states, not a provider/payment/shipping event.
+  await pool.query("UPDATE orders SET status='versendet',paid_at=now(),shipped_at=now() WHERE order_id=$1",[created.orderId]);
+  const before=(await pool.query('SELECT order_id,customer_id,status,subtotal,discount,shipping,total,paid_at,shipped_at FROM orders')).rows;
+  const result=await readRppAggregate(pool,claims);
+  assert.equal(result.status,'ok');
+  if (result.status!=='ok') throw Error('Unexpected manual review');
+  assert.equal(result.gross_total_cents,'3600');assert.equal(result.eligible_order_count,'1');
+  assert.equal(result.scope,'linked_orders_only');assert.equal(result.admission_decision,'manual_review');
+  assert.equal(result.threshold_reached,false);assert(!JSON.stringify(result).includes(rppProof));
+  assert.deepEqual((await pool.query('SELECT order_id,customer_id,status,subtotal,discount,shipping,total,paid_at,shipped_at FROM orders')).rows,before);
+  assert.equal(await count('orders'),1);assert.equal(await count('rpp_test_claims'),1);assert.equal(await stock(),9);assert.equal(external,0);
 });
