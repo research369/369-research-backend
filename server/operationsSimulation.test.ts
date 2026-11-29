@@ -364,7 +364,7 @@ test(
     try {
       const id = (
         await pool.query(
-          "INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category) VALUES($1,'Synthetic Nasenspray (10 mg)',7,$1,1,219,'Zubehör') RETURNING id",
+          "INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category) VALUES($1,'Synthetic Plug&Play Patrone (10 mg)',7,$1,1,219,'Peptide') RETURNING id",
           [sku],
         )
       ).rows[0].id;
