@@ -114,6 +114,9 @@ import {
 } from "./customerDataChangeService.js";
 import { normalizeCommunicationLanguage } from "./communicationLanguageService.js";
 import { buildPackingWhatsAppMessage } from "./packingWhatsAppMessage.js";
+import { isRppCheckoutEnabled, runRppCheckoutInTransaction, type RppCheckoutSnapshot } from './rppCheckoutAdapter.js';
+import type { RppOrderIntegration } from './rppOrderIntegration.js';
+import { assertNoUnreconciledRppOrder } from './rppOrderProtection.js';
 import { getDhlLabelLifecycleForOrders } from "./dhlLabelLifecycleSummary.js";
 import {
   clearOrderCommunicationPhoneOverride,
@@ -183,6 +186,9 @@ const createOrderSchema = z.object({
   // Additive stable intent key; legacy callers may omit it. The canonical
   // WaWi-Nummer bleibt unabhängig davon weiterhin der interne Primärvertrag.
   checkoutIdempotencyKey: z.string().trim().min(12).max(128).optional(),
+  // Opaque proof only. It carries no authority until checked by a server provider.
+  // Not echoed, logged, or stored in a receipt; fingerprinted as part of intent.
+  rppCheckoutProof: z.string().min(32).max(256).optional(),
   items: z.array(z.object({
     name: z.string(),
     dosage: z.string().optional(),
@@ -267,7 +273,9 @@ const updateStatusSchema = z.object({
   internalNote: z.string().optional(),
 });
 
-export const orderRouter = router({
+/** Integration is a server construction dependency, never request-controlled.
+ * The exported production router below deliberately has no RPP provider. */
+export const createOrderRouter = (rppIntegration?: RppOrderIntegration) => router({
   // PUBLIC: Create order from checkout (no auth required)
   create: publicProcedure
     .input(createOrderSchema)
@@ -275,6 +283,10 @@ export const orderRouter = router({
       // Reject foreign public-code terms before lookup, pricing or any writes.
       assertNoMixedPartnerOrderInput(input);
       assertManualSaleRole(input.orderSource, ctx.user);
+      if (input.rppCheckoutProof) {
+        if (input.orderSource !== 'shop' || input.storeKey !== '369research' || ctx.jarvyOrder || ctx.screenshotOrder || ctx.operationsPreview) throw new Error('RPP_CHECKOUT_SCOPE');
+        if (!input.checkoutIdempotencyKey) throw new Error('RPP_CHECKOUT_INTENT_REQUIRED');
+      }
       input.customer = canonicalizeOrderPickupCustomer(input.customer);
       if (ctx.screenshotOrder && (ctx.user?.role !== 'admin' || input.orderSource !== 'wawi_manual' || input.storeKey !== '369research' || input.stockOverride || input.partnerCode || input.partnerNumber || input.kwkCode || input.creditUsed || input.kwkCreditUsed || input.qrAttributionToken || input.sendOrderConfirmation)) throw Error('SCREENSHOT_ORDER_SCOPE');
       const db = await getDb();
@@ -286,6 +298,7 @@ export const orderRouter = router({
         const receipt = await readCheckoutReceipt(db,normalCheckoutKey,normalFingerprint!);
         if (receipt) return receipt;
       }
+      if (input.rppCheckoutProof && (!isRppCheckoutEnabled() || !rppIntegration)) throw new Error('RPP_CHECKOUT_UNAVAILABLE');
       await checkCustomerCreationMaintenance('order.create','mutation',await getPool());
       const communicationLanguage = normalizeCommunicationLanguage(input.communicationLanguage);
 
@@ -966,7 +979,7 @@ export const orderRouter = router({
         throw new Error("Rabattaufschlüsselung übersteigt den Gesamtbetrag");
       }
       const remainingUnattributedDiscount = roundMoney(input.discount - submittedDiscountBreakdownTotal);
-      const discountBreakdown = [
+      const discountBreakdown: Array<{ source: string; label: string; amount: number; percentage?: number; code?: string }> = [
         ...submittedDiscountBreakdown,
         ...(remainingUnattributedDiscount > 0
           ? [{
@@ -1165,7 +1178,7 @@ export const orderRouter = router({
 
       // Ein bewusst übergangener Hinweis wird sofort mit der finalen Bestellnummer
       // festgeschrieben. Der Nachweis enthält keine änderbare UI-Aktion.
-      if (addressWarningNeedsConfirmation && !ctx.screenshotOrder) {
+      if (addressWarningNeedsConfirmation && !ctx.screenshotOrder && !input.rppCheckoutProof) {
         await persistAddressValidation({
           input: input.customer,
           result: addressValidation,
@@ -1270,6 +1283,26 @@ export const orderRouter = router({
         await lockCheckoutIntent(tx,normalCheckoutKey);
         const receipt = await readCheckoutReceipt(tx,normalCheckoutKey,normalFingerprint!);
         if (receipt) return receipt;
+      }
+      const commitOrder = async (rppSnapshot: RppCheckoutSnapshot | null) => {
+      if (rppSnapshot) {
+        input.discount = rppSnapshot.totalDiscount;
+        input.total = rppSnapshot.total;
+        // Rebuild the entire RPP breakdown from authoritative values only. No
+        // client row, partner column or KWK column may impersonate RPP.
+        discountBreakdown.splice(0, discountBreakdown.length,
+          ...(rppSnapshot.automaticGlobalDiscount > 0 ? [{
+            source: 'automatic_global_percent' as const, label: activeGlobalDiscount?.labelDe || 'Shopaktion',
+            amount: rppSnapshot.automaticGlobalDiscount, percentage: activeGlobalDiscount?.percentage,
+          }] : []),
+          ...(rppSnapshot.promotionDiscount > 0 ? [{
+            source: 'promotion_code' as const, label: `Aktionscode: ${resolvedPromoCodeRecord?.code || normalizedPromotionCode}`,
+            amount: rppSnapshot.promotionDiscount, ...(resolvedPromoCode?.discountType === 'percent' ? { percentage: resolvedPromoCode.percentage } : {}),
+            ...(resolvedPromoCodeRecord?.code ? { code: resolvedPromoCodeRecord.code } : {}),
+          }] : []),
+          { source: 'rpp_discount', label: rppSnapshot.kind === 'partner_self_order' ? 'RPP-Eigenrabatt' : 'RPP-Neukundenrabatt',
+            amount: rppSnapshot.discountAmount, percentage: rppSnapshot.discountPercentage },
+        );
       }
       if (ctx.screenshotOrder?.mode === 'execute') await ctx.screenshotOrder.validateInTransaction(tx);
       if(ctx.jarvyOrder?.mode==='execute') {
@@ -1494,7 +1527,9 @@ export const orderRouter = router({
         } else {
           const errMsg = `Folgende Artikel sind nicht mehr verfügbar: ${outOfStockItems.join(', ')}. Bitte entferne sie aus dem Warenkorb.`;
           if (!ctx.screenshotOrder) console.warn(`[Orders] Stock check failed for order ${orderId}:`, outOfStockItems);
-          await saveFailedOrder(errMsg, orderId);
+          // RPP callbacks may not write via a second connection or call email
+          // providers while the shared order transaction is still open.
+          if (!input.rppCheckoutProof) await saveFailedOrder(errMsg, orderId);
           throw new Error(errMsg);
         }
       }
@@ -1979,7 +2014,38 @@ export const orderRouter = router({
       await queueOrderTask(tx,orderId,'payment_instructions');
       if (shouldSendConfirmation) await queueOrderTask(tx,orderId,'order_confirmation');
       if (ctx.screenshotOrder && addressWarningNeedsConfirmation) await queueOrderTask(tx,orderId,'screenshot_address_evidence');
-      return response;
+      if (input.rppCheckoutProof && addressWarningNeedsConfirmation) await queueOrderTask(tx,orderId,'rpp_address_evidence');
+      return { orderId, newlyCreated: true as const, response };
+      };
+      if (!input.rppCheckoutProof) return (await commitOrder(null)).response;
+      // The production router does not supply this integration. Quote validation
+      // and provider claim are required to use the SAME tx as stock/order/receipt.
+      const integration = rppIntegration!;
+      const quotePolicy = await integration.lockAndValidateQuote(tx, {
+        items: input.items.map(item => ({ ...item })), subtotal: input.subtotal, shipping: input.shipping,
+        automaticGlobalDiscount: automaticGlobalDiscountAmount, promotionDiscount: authoritativePromoDiscount,
+        globalCampaign: activeGlobalDiscount, promotionCodeId: resolvedPromoCodeRecord?.id ?? null,
+      });
+      const result = await runRppCheckoutInTransaction({ enabled: true, tx,
+        serverContext: { proof: input.rppCheckoutProof, request: ctx.req,
+          customer: { email: input.customer.email || null, phone: input.customer.phone } },
+        facts: { storeKey: input.storeKey, orderSource: input.orderSource, isSpecialOrder: false,
+          hasPartnerOrCreatorBenefit: Boolean(resolvedPublicPartnerCode || authenticatedPartner || input.partnerCode || input.partnerNumber || creditUsed),
+          hasKwkBenefit: hasKwkRequest, campaignAllowsRpp: quotePolicy.campaignAllowsRpp && !strictExclusiveCampaign,
+          subtotal: input.subtotal, shipping: input.shipping, automaticGlobalDiscount: automaticGlobalDiscountAmount,
+          promotionDiscount: authoritativePromoDiscount, shopActionPercentage: quotePolicy.shopActionPercentage,
+          shopActionPolicyId: quotePolicy.shopActionPolicyId },
+        provider: {
+          async lockAndResolve(transaction, context) {
+            const result = await integration.provider.lockAndResolve(transaction, context);
+            if (!result) throw new Error('RPP_NOT_ELIGIBLE');
+            return result;
+          },
+          persistAndClaim: (transaction, id, snapshot) => integration.provider.persistAndClaim(transaction, id, snapshot),
+        },
+        commitOrder,
+      });
+      return result.response;
       });
       // Another concurrent attempt committed the receipt: no second communication.
       if (transactionResponse.orderId !== orderId) return transactionResponse;
@@ -1988,6 +2054,11 @@ export const orderRouter = router({
       if (ctx.screenshotOrder && addressWarningNeedsConfirmation) {
         await runOrderTask(db,orderId,'screenshot_address_evidence',async () => {
           await persistAddressValidation({input:input.customer,result:addressValidation,context:'manual_order',orderId,customerId,overrideConfirmed:true,confirmedBy:ctx.user?.username || 'admin'});
+        });
+      }
+      if (input.rppCheckoutProof && addressWarningNeedsConfirmation) {
+        await runOrderTask(db,orderId,'rpp_address_evidence',async () => {
+          await persistAddressValidation({input:input.customer,result:addressValidation,context:'checkout',orderId,customerId,overrideConfirmed:true,confirmedBy:'Kunde'});
         });
       }
       await runOrderTask(db,orderId,'customer_metrics',async () => {
@@ -2180,6 +2251,7 @@ export const orderRouter = router({
       const db=await getDb(); if(!db) throw Error('Database not available');
       return db.transaction(async tx => {
         const order=await lockOrder(tx,input.orderId);
+        assertNoUnreconciledRppOrder(order);
         const units=input.restock ? await returnOrderStock(tx,order,input.reason,ctx.user?.username || 'Admin') : 0;
         await tx.update(orders).set({status:'storniert',cancelledAt:order.cancelledAt || new Date(),updatedAt:new Date()}).where(eq(orders.orderId,input.orderId));
         const finances=await reverseOrderFinancesInTransaction(tx,input.orderId);
@@ -2215,6 +2287,7 @@ export const orderRouter = router({
 
       let financialRepairRequired = await db.transaction(async tx => {
         const previous=await lockOrder(tx,input.orderId);
+        if (input.status === 'storniert' || isFinanciallyPaidStatus(input.status)) assertNoUnreconciledRppOrder(previous);
         if (previous.status === 'storniert' && input.status !== 'storniert') {
           const [obligation]=resultRows(await tx.execute(sql`SELECT EXISTS(SELECT 1 FROM priority_stock_returns WHERE order_id=${input.orderId}) OR EXISTS(SELECT 1 FROM priority_order_tasks WHERE order_id=${input.orderId} AND task='financial_cancellation') OR EXISTS(SELECT 1 FROM partner_transactions WHERE order_id=${input.orderId}) OR EXISTS(SELECT 1 FROM kwk_ledger WHERE order_id=${input.orderId}) AS blocked`));
           if(obligation?.blocked) throw Error('ORDER_CANCELLED_REOPEN_REVIEW_REQUIRED');
@@ -2784,3 +2857,6 @@ export const orderRouter = router({
       return reassignOrderCustomer(db, input, ctx.user.id);
     }),
 });
+
+// No real identity, consent, quote or first-purchase bridge is bound yet.
+export const orderRouter = createOrderRouter();

@@ -1,7 +1,7 @@
 import { escapeOrderMessageHtml, orderMessageCents, orderMessageMoney, type OrderDiscountMessageLanguage, type OrderDiscountMessagePresentation, type OrderDiscountMessageSnapshot } from './orderDiscountMessageContract';
 export type { OrderDiscountMessageSnapshot } from './orderDiscountMessageContract';
 
-const PRODUCTS = new Set(['promotion_code', 'partner_self_discount', 'kwk_referral', 'automatic_global_percent', 'manual_global_percent', 'manual_global_amount', 'manual_line_percent', 'manual_line_amount']);
+const PRODUCTS = new Set(['promotion_code', 'partner_self_discount', 'kwk_referral', 'rpp_discount', 'automatic_global_percent', 'manual_global_percent', 'manual_global_amount', 'manual_line_percent', 'manual_line_amount']);
 const START = '<!-- order-discount-message/v1:start -->';
 const END = '<!-- order-discount-message/v1:end -->';
 // Fixed non-Bidi zero-width delimiters: invisible in copied plain text/WhatsApp.
