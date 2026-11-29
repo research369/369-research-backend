@@ -70,7 +70,13 @@ after(async () => {
   await closeDb(); ENV.databaseUrl = oldUrl; mock.restoreAll();
   if (pool) await pool.end();
   if (!createdDatabase) { await adminPool.end(); return; }
-  const remaining = await adminPool.query("SELECT pid, application_name, state FROM pg_stat_activity WHERE datname = 'accounts_security_synthetic_test'");
+  // Pool.end resolves when sockets close locally; PostgreSQL may observe FIN on
+  // the next event-loop tick. Keep the zero-connection assertion, bounded wait.
+  let remaining = await adminPool.query("SELECT pid, application_name, state FROM pg_stat_activity WHERE datname = 'accounts_security_synthetic_test'");
+  for (let attempt = 0; remaining.rows.length && attempt < 20; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    remaining = await adminPool.query("SELECT pid, application_name, state FROM pg_stat_activity WHERE datname = 'accounts_security_synthetic_test'");
+  }
   assert.equal(remaining.rows.length, 0, `test connections still live: ${JSON.stringify(remaining.rows)}`);
   await adminPool.query("DROP DATABASE IF EXISTS accounts_security_synthetic_test");
   await adminPool.end();

@@ -12,6 +12,7 @@ process.env.TZ = "Europe/Berlin";
 import express from "express";
 import cors from "cors";
 import { allowedBrowserOrigins, guardCookieOrigin, retiredMailRelay } from "./requestSecurity.js";
+import { browserCorsOptions } from "./peptidpenCors.js";
 import rateLimit from "express-rate-limit";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { ENV } from "./env.js";
@@ -85,12 +86,7 @@ const startupStartedAt = Date.now();
 // CORS – allow frontend domains
 const allowedOrigins = allowedBrowserOrigins();
 
-app.use(cors({
-  origin: (origin, callback) => callback(null, !!origin && allowedOrigins.has(origin)),
-  credentials: true,
-  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
-}));
+app.use(cors<express.Request>((req, callback) => callback(null, browserCorsOptions(req, allowedOrigins))));
 app.use(guardCookieOrigin);
 
 // Resend signs the original raw request body. The webhook must therefore be mounted
