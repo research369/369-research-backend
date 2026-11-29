@@ -1,60 +1,16 @@
+import { TRPCError } from "@trpc/server";
+import { composeExplicitOrderMessage } from "./orderDiscountMessageService.js";
 import { z } from "zod";
-import { and, desc, eq, ilike, or } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import { router, adminProcedure } from "./trpc.js";
 import { getDb } from "./db.js";
-import { customerCommunications, customers, orders } from "../drizzle/schema.js";
+import { customerCommunications, customers } from "../drizzle/schema.js";
 import { sendAndArchiveCrmEmail } from "./crmCommunicationService.js";
-
-async function resolveCustomerForOrder(orderId: string): Promise<{ customerId: number; email: string; name: string; canonicalOrderId: string }> {
-  const db = await getDb();
-  if (!db) throw new Error("Datenbank nicht verfügbar");
-
-  const [order] = await db.select().from(orders).where(or(
-    eq(orders.orderId, orderId),
-    eq(orders.externalOrderReference, orderId),
-  )).limit(1);
-  if (!order) throw new Error("Bestellung nicht gefunden");
-
-  if (order.customerId) {
-    const [customer] = await db.select().from(customers).where(eq(customers.id, order.customerId)).limit(1);
-    if (customer) return { customerId: customer.id, email: customer.email || order.email, name: customer.name, canonicalOrderId: order.orderId };
-  }
-
-  const [matchingCustomer] = await db.select().from(customers)
-    .where(ilike(customers.email, order.email))
-    .limit(1);
-  if (matchingCustomer) {
-    await db.update(orders).set({ customerId: matchingCustomer.id, updatedAt: new Date() })
-      .where(eq(orders.id, order.id));
-    return { customerId: matchingCustomer.id, email: matchingCustomer.email || order.email, name: matchingCustomer.name, canonicalOrderId: order.orderId };
-  }
-
-  // An order without a customer record cannot have a durable CRM history. Create one
-  // exactly once and link it back to the order for all future communication.
-  const [createdCustomer] = await db.insert(customers).values({
-    name: `${order.firstName} ${order.lastName}`.trim(),
-    firstName: order.firstName,
-    lastName: order.lastName,
-    phone: order.phone,
-    email: order.email,
-    company: order.company,
-    street: order.street,
-    houseNumber: order.houseNumber,
-    zip: order.zip,
-    city: order.city,
-    country: order.country,
-    source: "order_crm",
-    notes: "Automatisch für die CRM-Kommunikationsakte aus bestehender Bestellung verknüpft.",
-  }).returning();
-
-  await db.update(orders).set({ customerId: createdCustomer.id, updatedAt: new Date() })
-    .where(eq(orders.id, order.id));
-  return { customerId: createdCustomer.id, email: createdCustomer.email || order.email, name: createdCustomer.name, canonicalOrderId: order.orderId };
-}
+import { readCrmOrderContext, linkCrmExistingOrder } from "./crmOrderCustomerService.js";
 
 export const crmCommunicationRouter = router({
   getByCustomer: adminProcedure
-    .input(z.object({ customerId: z.number() }))
+    .input(z.object({ customerId: z.number().int().positive() }))
     .query(async ({ input }) => {
       const db = await getDb();
       if (!db) throw new Error("Datenbank nicht verfügbar");
@@ -62,36 +18,43 @@ export const crmCommunicationRouter = router({
         .where(eq(customerCommunications.customerId, input.customerId))
         .orderBy(desc(customerCommunications.createdAt));
     }),
-
   getByOrder: adminProcedure
     .input(z.object({ orderId: z.string().min(1) }))
     .query(async ({ input }) => {
       const db = await getDb();
       if (!db) throw new Error("Datenbank nicht verfügbar");
-      const [order] = await db.select({ orderId: orders.orderId }).from(orders).where(or(
-        eq(orders.orderId, input.orderId),
-        eq(orders.externalOrderReference, input.orderId),
-      )).limit(1);
-      if (!order) return [];
+      const context = await readCrmOrderContext(db, input.orderId);
       return db.select().from(customerCommunications)
-        .where(eq(customerCommunications.orderId, order.orderId))
+        .where(eq(customerCommunications.orderId, context.canonicalOrderId))
         .orderBy(desc(customerCommunications.createdAt));
     }),
-
   getOrderContext: adminProcedure
     .input(z.object({ orderId: z.string().min(1) }))
     .query(async ({ input }) => {
-      const context = await resolveCustomerForOrder(input.orderId);
-      return context;
+      const db = await getDb();
+      if (!db) throw new Error("Datenbank nicht verfügbar");
+      return readCrmOrderContext(db, input.orderId);
     }),
-
+  previewMessage: adminProcedure
+    .input(z.object({
+      customerId: z.number().int().positive().optional(), orderId: z.string().min(1).optional(),
+      channel: z.enum(["email", "whatsapp"]), subject: z.string().optional(), body: z.string(),
+      plainText: z.string().optional(), communicationLanguage: z.enum(["de", "en"]).optional(),
+    }))
+    .query(async ({ input }) => {
+      const db = await getDb();
+      if (!db) throw new Error("Datenbank nicht verfügbar");
+      return composeExplicitOrderMessage(db, { ...input, bodyIsHtml: input.channel === "email" && /<[a-z][\s\S]*>/i.test(input.body) });
+    }),
   sendEmail: adminProcedure
     .input(z.object({
-      customerId: z.number().optional(),
+      customerId: z.number().int().positive().optional(),
       orderId: z.string().min(1).optional(),
       subject: z.string().trim().min(1).max(500),
       htmlBody: z.string().min(1),
       plainText: z.string().optional(),
+      communicationLanguage: z.enum(["de", "en"]).optional(),
+      financialFingerprint: z.string().optional(),
       idempotencyKey: z.string().min(8).max(200).optional(),
     }).refine(value => Boolean(value.customerId || value.orderId), {
       message: "Kunde oder Bestellung muss angegeben werden",
@@ -99,12 +62,12 @@ export const crmCommunicationRouter = router({
     .mutation(async ({ input, ctx }) => {
       const db = await getDb();
       if (!db) throw new Error("Datenbank nicht verfügbar");
-
-      let customerId = input.customerId;
+      let customerId: number | null = input.customerId || null;
       let recipientEmail = "";
       let canonicalOrderId = input.orderId;
       if (input.orderId) {
-        const context = await resolveCustomerForOrder(input.orderId);
+        const context = await readCrmOrderContext(db, input.orderId);
+        if (input.customerId && input.customerId !== context.customerId) throw new Error("Kunde und Bestellung stimmen nicht überein");
         customerId = context.customerId;
         recipientEmail = context.email;
         canonicalOrderId = context.canonicalOrderId;
@@ -113,25 +76,34 @@ export const crmCommunicationRouter = router({
         if (!customer) throw new Error("Kunde nicht gefunden");
         recipientEmail = customer.email || "";
       }
-
-      if (!customerId) throw new Error("Kundenverknüpfung konnte nicht ermittelt werden");
+      // Preserve existing archived replay semantics before re-rendering or drift checks.
+      if (input.idempotencyKey) {
+        const [record] = await db.select().from(customerCommunications).where(eq(customerCommunications.idempotencyKey, input.idempotencyKey)).limit(1);
+        if (record) {
+          if (record.status !== "sent") throw new Error(record.errorMessage || "E-Mail konnte nicht versendet werden");
+          return { sent: true, communicationId: record.id, resendEmailId: record.resendEmailId || undefined };
+        }
+      }
+      const composed = await composeExplicitOrderMessage(db, { ...input, orderId: canonicalOrderId, channel: "email", body: input.htmlBody, bodyIsHtml: true });
+      if (input.financialFingerprint && input.financialFingerprint !== composed.financialFingerprint) {
+        throw new TRPCError({ code: "CONFLICT", message: "Rabattdaten geändert. Bitte Vorschau erneut bestätigen." });
+      }
+      // Unlinked order mail remains possible for admins; it is archived only
+      // against the order, marked for review, never under a guessed customer.
       const result = await sendAndArchiveCrmEmail({
-        customerId,
-        recipientEmail,
-        subject: input.subject,
-        htmlBody: input.htmlBody,
-        plainText: input.plainText,
-        orderId: canonicalOrderId || null,
-        createdBy: ctx.user.name || ctx.user.username,
-        source: "manual",
+        customerId, recipientEmail, subject: input.subject, htmlBody: composed.htmlBody,
+        plainText: composed.plainText, orderId: canonicalOrderId || null,
+        createdBy: ctx.user.name || ctx.user.username, source: "manual",
         idempotencyKey: input.idempotencyKey,
       });
-
       if (!result.sent) throw new Error(result.error || "E-Mail konnte nicht versendet werden");
       return result;
     }),
-
   linkExistingOrder: adminProcedure
     .input(z.object({ orderId: z.string().min(1) }))
-    .mutation(async ({ input }) => resolveCustomerForOrder(input.orderId)),
+    .mutation(async ({ input }) => {
+      const db = await getDb();
+      if (!db) throw new Error("Datenbank nicht verfügbar");
+      return linkCrmExistingOrder(db, input.orderId);
+    }),
 });

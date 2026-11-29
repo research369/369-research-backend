@@ -1,3 +1,7 @@
+import { composeExplicitOrderMessage } from "./orderDiscountMessageService.js";
+import { escapeOrderMessageHtml } from "./orderDiscountMessageContract.js";
+import { futureCartDiscountNotice } from "./orderDiscountMessagePresentation.js";
+import { htmlToPlainText } from "./crmCommunicationService.js";
 import {nextCustomerNumber,requireCustomerNumberMigration} from './customerNumberService.js';
 import {checkCustomerCreationMaintenance} from './customerCreationMaintenance.js';
 /**
@@ -21,6 +25,8 @@ import {
 } from "./customerOrderBlockService.js";
 import { getPersonalPromoAssignmentsForCustomerIds } from "./customerPromoAssignmentService.js";
 
+import { resolveCheckoutCustomerDataChange, normalizeCustomerMatchEmail, normalizeCustomerMatchPhone } from "./customerDataChangeService.js";
+import { syncCustomerShippingAddressesInTransaction } from "./customerShippingAutoSyncService.js";
 const RESEND_API_URL = "https://api.resend.com/emails";
 
 const customerSchema = z.object({
@@ -318,6 +324,7 @@ export const customerRouter = router({
         zip: input.zip || null,
         city: input.city || null,
         country: input.country || null,
+        dhlPostNumber: input.dhlPostNumber || null,
         tags: input.tags || null,
         source: input.source || "manual",
         notes: input.notes || null,
@@ -351,118 +358,108 @@ export const customerRouter = router({
 
     // Update customer
   update: adminProcedure
-    .input(z.object({ id: z.number() }).merge(customerSchema.partial()))
+    .input(z.object({
+      id: z.number(),
+      preferredDeliveryType: z.enum(["home", "packstation", "postfiliale"]).optional(),
+      deliveryType: z.enum(["home", "packstation", "postfiliale"]).optional(),
+    }).merge(customerSchema.partial()))
     .mutation(async ({ input, ctx }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
       const { id, ...data } = input;
-      const [existingCustomer] = await db.select().from(customers).where(eq(customers.id, id)).limit(1);
-      if (!existingCustomer) throw new Error("Kunde nicht gefunden");
-      const addressFieldsChanged = ["street", "houseNumber", "zip", "city", "country"].some((field) => (data as any)[field] !== undefined);
-      const effectiveAddress = {
-        street: data.street ?? existingCustomer.street ?? "",
-        houseNumber: data.houseNumber ?? existingCustomer.houseNumber ?? "",
-        zip: data.zip ?? existingCustomer.zip ?? "",
-        city: data.city ?? existingCustomer.city ?? "",
-        country: data.country ?? existingCustomer.country ?? "",
-      };
-      const addressHasInput = Object.values(effectiveAddress).some((value) => !!String(value).trim());
-      const addressValidation = addressFieldsChanged && addressHasInput ? await validateGermanAddress(effectiveAddress) : null;
-      const addressWarningNeedsConfirmation = !!addressValidation?.applicable && (addressValidation.status === "warning" || addressValidation.status === "unavailable");
-      if (addressWarningNeedsConfirmation && data.addressValidationOverride?.confirmed !== true) {
-        throw new Error(`ADRESSPRUEFUNG_BESTAETIGUNG_ERFORDERLICH: ${addressValidation!.warnings.map((warning) => warning.message).join(" ")}`);
-      }
-      const updateData: Record<string, any> = { updatedAt: new Date() };
-
-      if (data.name !== undefined) updateData.name = data.name;
-      if (data.firstName !== undefined) updateData.firstName = data.firstName || null;
-      if (data.lastName !== undefined) updateData.lastName = data.lastName || null;
-      if (data.phone !== undefined) updateData.phone = data.phone || null;
-      if (data.email !== undefined) updateData.email = data.email || null;
-      if (data.company !== undefined) updateData.company = data.company || null;
-      if (data.street !== undefined) updateData.street = data.street || null;
-      if (data.houseNumber !== undefined) updateData.houseNumber = data.houseNumber || null;
-      if (data.zip !== undefined) updateData.zip = data.zip || null;
-      if (data.city !== undefined) updateData.city = data.city || null;
-      if (data.country !== undefined) updateData.country = data.country || null;
-      if (data.tags !== undefined) updateData.tags = data.tags || null;
-      if (data.source !== undefined) updateData.source = data.source || null;
-      if (data.notes !== undefined) updateData.notes = data.notes || null;
-      if (data.dhlPostNumber !== undefined) updateData.dhlPostNumber = data.dhlPostNumber || null;
-      if (data.communicationLanguage !== undefined) updateData.communicationLanguage = data.communicationLanguage;
-
-      await db.update(customers).set(updateData).where(eq(customers.id, id));
-
-      // A corrected recipient address resolves prior delivery incidents for the
-      // obsolete address. Provider retries remain journalled but must not create
-      // duplicate operator alerts after the correction is already completed.
-      const previousEmail = existingCustomer.email?.trim().toLowerCase() || "";
-      const correctedEmail = data.email?.trim().toLowerCase() || "";
-      if (data.email !== undefined && previousEmail && correctedEmail && previousEmail !== correctedEmail) {
-        await db.update(customerCommunications).set({
-          deliveryIssueResolvedAt: new Date(),
-          deliveryIssueResolution: `E-Mail-Adresse korrigiert: ${previousEmail} → ${correctedEmail}`,
-          deliveryIssueResolvedBy: ctx.user.name || ctx.user.username,
-        }).where(and(
-          eq(customerCommunications.customerId, id),
-          eq(customerCommunications.recipientEmail, previousEmail),
-          inArray(customerCommunications.deliveryStatus, ["delayed", "bounced", "failed", "suppressed"]),
-          sql`${customerCommunications.deliveryIssueResolvedAt} IS NULL`,
-        ));
-      }
-
-      // ── Ergänze nur fehlende Kontaktfelder in verknüpften Bestellungen ──
-      // Eine Bestellung ist der historische Versand- und Rechnungs-Snapshot.
-      // Spätere Stammdatenänderungen dürfen sie niemals überschreiben.
-      const orderSyncFields: Record<string, any> = {};
-      if (data.firstName !== undefined) orderSyncFields.firstName = data.firstName || null;
-      if (data.lastName !== undefined) orderSyncFields.lastName = data.lastName || null;
-      if (data.phone !== undefined) orderSyncFields.phone = data.phone || null;
-      if (data.email !== undefined) orderSyncFields.email = data.email || null;
-      if (data.company !== undefined) orderSyncFields.company = data.company || null;
-      if (data.street !== undefined) orderSyncFields.street = data.street || null;
-      if (data.houseNumber !== undefined) orderSyncFields.houseNumber = data.houseNumber || null;
-      if (data.zip !== undefined) orderSyncFields.zip = data.zip || null;
-      if (data.city !== undefined) orderSyncFields.city = data.city || null;
-      if (data.country !== undefined) orderSyncFields.country = data.country || null;
-
-      if (Object.keys(orderSyncFields).length > 0) {
-        // Find all orders linked to this customer
-        const linkedOrders = await db.select({ orderId: orders.orderId })
-          .from(orders)
-          .where(eq(orders.customerId, id));
-
-        if (linkedOrders.length > 0) {
-          // For each linked order: only overwrite fields that are currently empty/null in the order
-          for (const { orderId } of linkedOrders) {
-            const [order] = await db.select().from(orders).where(eq(orders.orderId, orderId)).limit(1);
-            if (!order) continue;
-
-            const orderUpdate: Record<string, any> = {};
-            const onlyIfMissing = (field: string, value: unknown) => {
-              if (value === undefined || value === null || String(value).trim() === "") return;
-              const existing = (order as any)[field];
-              if (existing === null || existing === undefined || String(existing).trim() === "") orderUpdate[field] = value;
-            };
-            onlyIfMissing("firstName", data.firstName);
-            onlyIfMissing("lastName", data.lastName);
-            onlyIfMissing("phone", data.phone);
-            onlyIfMissing("email", data.email);
-            onlyIfMissing("company", data.company);
-            onlyIfMissing("street", data.street);
-            onlyIfMissing("houseNumber", data.houseNumber);
-            onlyIfMissing("zip", data.zip);
-            onlyIfMissing("city", data.city);
-            onlyIfMissing("country", data.country);
-            onlyIfMissing("dhlPostNumber", data.dhlPostNumber);
-
-            if (Object.keys(orderUpdate).length > 0) {
-              await db.update(orders).set(orderUpdate).where(eq(orders.orderId, orderId));
-              console.log(`[Customers] Synced ${Object.keys(orderUpdate).join(', ')} from customer #${id} to order ${orderId}`);
-            }
-          }
+      const shippingFieldsSubmitted = [
+        data.name, data.firstName, data.lastName, data.company, data.street,
+        data.houseNumber, data.zip, data.city, data.country, data.dhlPostNumber,
+        data.preferredDeliveryType, data.deliveryType,
+      ].some((value) => value !== undefined);
+      const { shippingSync, effectiveAddress, addressValidation, addressWarningNeedsConfirmation } = await db.transaction(async (tx) => {
+        // Serialize profile saves before the service takes locks on this customer's
+        // eligible orders. The RETURNING row is the complete new shipping source.
+        const [existingCustomer] = await tx.select().from(customers).where(eq(customers.id, id)).limit(1).for("update");
+        if (!existingCustomer) throw new Error("Kunde nicht gefunden");
+        const addressFieldsChanged = ["street", "houseNumber", "zip", "city", "country"].some((field) => (data as any)[field] !== undefined);
+        const effectiveAddress = {
+          street: data.street ?? existingCustomer.street ?? "",
+          houseNumber: data.houseNumber ?? existingCustomer.houseNumber ?? "",
+          zip: data.zip ?? existingCustomer.zip ?? "",
+          city: data.city ?? existingCustomer.city ?? "",
+          country: data.country ?? existingCustomer.country ?? "",
+        };
+        const addressHasInput = Object.values(effectiveAddress).some((value) => !!String(value).trim());
+        const addressValidation = addressFieldsChanged && addressHasInput ? await validateGermanAddress(effectiveAddress) : null;
+        const addressWarningNeedsConfirmation = !!addressValidation?.applicable && (addressValidation.status === "warning" || addressValidation.status === "unavailable");
+        if (addressWarningNeedsConfirmation && data.addressValidationOverride?.confirmed !== true) {
+          throw new Error(`ADRESSPRUEFUNG_BESTAETIGUNG_ERFORDERLICH: ${addressValidation!.warnings.map((warning) => warning.message).join(" ")}`);
         }
-      }
+        const updateData: Record<string, any> = { updatedAt: new Date() };
+
+        if (data.name !== undefined) {
+          updateData.name = data.name;
+          // A name-only edit must not copy stale explicit recipient names.
+          const nameParts = data.name.trim().split(/\s+/);
+          if (data.firstName === undefined) updateData.firstName = nameParts[0] || null;
+          if (data.lastName === undefined) updateData.lastName = nameParts.slice(1).join(" ") || null;
+        }
+        if (data.firstName !== undefined) updateData.firstName = data.firstName || null;
+        if (data.lastName !== undefined) updateData.lastName = data.lastName || null;
+        if (data.phone !== undefined) updateData.phone = data.phone || null;
+        if (data.email !== undefined) updateData.email = data.email || null;
+        if (data.company !== undefined) updateData.company = data.company || null;
+        if (data.street !== undefined) updateData.street = data.street || null;
+        if (data.houseNumber !== undefined) updateData.houseNumber = data.houseNumber || null;
+        if (data.zip !== undefined) updateData.zip = data.zip || null;
+        if (data.city !== undefined) updateData.city = data.city || null;
+        if (data.country !== undefined) updateData.country = data.country || null;
+        if (data.tags !== undefined) updateData.tags = data.tags || null;
+        if (data.source !== undefined) updateData.source = data.source || null;
+        if (data.notes !== undefined) updateData.notes = data.notes || null;
+        if (data.dhlPostNumber !== undefined) updateData.dhlPostNumber = data.dhlPostNumber || null;
+        if (data.communicationLanguage !== undefined) updateData.communicationLanguage = data.communicationLanguage;
+        if (data.preferredDeliveryType !== undefined || data.deliveryType !== undefined) {
+          updateData.preferredDeliveryType = data.preferredDeliveryType ?? data.deliveryType;
+        }
+
+        const [updatedCustomer] = await tx.update(customers).set(updateData).where(eq(customers.id, id)).returning();
+        if (!updatedCustomer) throw new Error("Kunde nicht gefunden");
+        const shippingSync = shippingFieldsSubmitted
+          ? await syncCustomerShippingAddressesInTransaction(tx, updatedCustomer, { id: ctx.user.id, username: ctx.user.username })
+          : { updatedOrderIds: [], skippedOrderIds: [] };
+
+        // A corrected recipient address resolves prior delivery incidents for the
+        // obsolete address. Provider retries remain journalled but must not create
+        // duplicate operator alerts after the correction is already completed.
+        const previousEmail = existingCustomer.email?.trim().toLowerCase() || "";
+        const correctedEmail = data.email?.trim().toLowerCase() || "";
+        if (data.email !== undefined && previousEmail && correctedEmail && previousEmail !== correctedEmail) {
+          await tx.update(customerCommunications).set({
+            deliveryIssueResolvedAt: new Date(),
+            deliveryIssueResolution: `E-Mail-Adresse korrigiert: ${previousEmail} → ${correctedEmail}`,
+            deliveryIssueResolvedBy: ctx.user.name || ctx.user.username,
+          }).where(and(
+            eq(customerCommunications.customerId, id),
+            eq(customerCommunications.recipientEmail, previousEmail),
+            inArray(customerCommunications.deliveryStatus, ["delayed", "bounced", "failed", "suppressed"]),
+            sql`${customerCommunications.deliveryIssueResolvedAt} IS NULL`,
+          ));
+        }
+
+        // Der Service kopiert die vollständige Lieferadresse nur in aktive,
+        // unversandte Aufträge ohne Label. Historische Adressen bleiben unverändert.
+        // Fehlende Kontaktkanäle werden wie bisher ergänzt; vorhandene bleiben erhalten.
+        if (data.phone?.trim()) {
+          await tx.update(orders).set({ phone: data.phone }).where(and(
+            eq(orders.customerId, id),
+            sql`NULLIF(TRIM(${orders.phone}), '') IS NULL`,
+          ));
+        }
+        if (data.email?.trim()) {
+          await tx.update(orders).set({ email: data.email }).where(and(
+            eq(orders.customerId, id),
+            sql`NULLIF(TRIM(${orders.email}), '') IS NULL`,
+          ));
+        }
+        return { shippingSync, effectiveAddress, addressValidation, addressWarningNeedsConfirmation };
+      });
 
       if (addressWarningNeedsConfirmation && addressValidation) {
         await persistAddressValidation({
@@ -484,7 +481,7 @@ export const customerRouter = router({
         }
       }
 
-      return { success: true };
+      return { success: true, shippingOrdersUpdated: shippingSync.updatedOrderIds.length, shippingOrdersSkipped: shippingSync.skippedOrderIds.length };
     }),
 
   // Delete customer
@@ -573,6 +570,9 @@ export const customerRouter = router({
       customerId: z.number(),
       subject: z.string().min(1),
       htmlBody: z.string().min(1),
+      orderId: z.string().min(1).optional(),
+      plainText: z.string().optional(),
+      communicationLanguage: z.enum(["de", "en"]).optional(),
     }))
     .mutation(async ({ input }) => {
       const db = await getDb();
@@ -585,6 +585,7 @@ export const customerRouter = router({
       const apiKey = process.env.RESEND_API_KEY;
       if (!apiKey) throw new Error("RESEND_API_KEY not configured");
 
+      const composed = await composeExplicitOrderMessage(db, { ...input, channel: "email", body: input.htmlBody, bodyIsHtml: true });
       // Send email via Resend
       const response = await fetch(RESEND_API_URL, {
         method: "POST",
@@ -596,7 +597,8 @@ export const customerRouter = router({
           from: "369 Research <noreply@mail.369research.eu>",
           to: [customer.email],
           subject: input.subject,
-          html: input.htmlBody,
+          html: composed.htmlBody,
+          ...(input.orderId || input.plainText !== undefined ? { text: composed.plainText } : {}),
         }),
       });
 
@@ -609,7 +611,9 @@ export const customerRouter = router({
         type: "email",
         status: success ? "sent" : "failed",
         subject: input.subject,
-        htmlBody: input.htmlBody,
+        htmlBody: composed.htmlBody,
+        ...(input.orderId || input.plainText !== undefined ? { body: composed.plainText } : {}),
+        ...(input.orderId ? { orderId: composed.canonicalOrderId } : {}),
         recipientEmail: customer.email,
         senderName: "369 Research",
         createdBy: "admin",
@@ -630,6 +634,8 @@ export const customerRouter = router({
       subject: z.string().min(1),
       htmlBody: z.string().min(1),
       campaignName: z.string().optional(),
+      disclosureMode: z.enum(["none", "offer"]).optional(),
+      communicationLanguage: z.enum(["de", "en"]).optional(),
     }))
     .mutation(async ({ input }) => {
       const db = await getDb();
@@ -673,6 +679,11 @@ export const customerRouter = router({
             .replace(/\{\{customerNumber\}\}/g, customer.customerNumber || "")
             .replace(/\{\{email\}\}/g, customer.email || "")
             .replace(/\{\{company\}\}/g, customer.company || "");
+          if (input.disclosureMode === "offer") {
+            personalizedHtml += `<p style="font-family:Arial,sans-serif;font-size:13px">${escapeOrderMessageHtml(futureCartDiscountNotice(input.communicationLanguage))}</p>`;
+          }
+          const offerText = input.disclosureMode === "offer" ? htmlToPlainText(personalizedHtml) : undefined;
+
 
           const response = await fetch(RESEND_API_URL, {
             method: "POST",
@@ -685,6 +696,7 @@ export const customerRouter = router({
               to: [customer.email!],
               subject: input.subject,
               html: personalizedHtml,
+              ...(offerText !== undefined ? { text: offerText } : {}),
             }),
           });
 
@@ -697,6 +709,7 @@ export const customerRouter = router({
             status: success ? "sent" : "failed",
             subject: input.subject,
             htmlBody: personalizedHtml,
+            ...(offerText !== undefined ? { body: offerText } : {}),
             recipientEmail: customer.email,
             senderName: "369 Research",
             campaignId: campaign.id,
@@ -877,80 +890,30 @@ export const customerRouter = router({
 
     if(!input?.dryRun)await checkCustomerCreationMaintenance('customer.backfillFromOrders','mutation',await getPool());
 
-    const PLACEHOLDER_EMAILS = new Set([
-      'keine@angabe.de', 'noemail@noemail.de', 'no@email.de', 'noreply@noreply.de',
-      'placeholder@placeholder.de', 'test@test.de', 'info@info.de', 'otc@369research.eu',
-    ]);
-    const normalizePhone = (p: string) => (p || '').replace(/[\s\-\.\(\)]/g, '');
-
     const allOrders = await db.select().from(orders).orderBy(orders.orderDate);
     const existingCustomers = await db.select().from(customers);
-
-    // Build lookup maps from existing customers (ignore placeholder emails)
-    const emailToCustomer: Record<string, typeof existingCustomers[0]> = {};
-    const phoneToCustomer: Record<string, typeof existingCustomers[0]> = {};
-    const emailMatchCounts: Record<string, number> = {};
-    const phoneMatchCounts: Record<string, number> = {};
-    for (const c of existingCustomers) {
-      if (c.email) {
-        const k = c.email.toLowerCase().trim();
-        if (!PLACEHOLDER_EMAILS.has(k)) {
-          emailToCustomer[k] = c;
-          emailMatchCounts[k] = (emailMatchCounts[k] || 0) + 1;
-        }
-      }
-      if (c.phone) {
-        const k = normalizePhone(c.phone);
-        if (k.length >= 7) {
-          phoneToCustomer[k] = c;
-          phoneMatchCounts[k] = (phoneMatchCounts[k] || 0) + 1;
-        }
-      }
-    }
-    // A shared e-mail address or phone number is not evidence of identity. It
-    // must be reviewed manually rather than silently attributing an order to
-    // the last profile that happened to be inserted into a lookup map.
-    for (const [key, count] of Object.entries(emailMatchCounts)) {
-      if (count !== 1) delete emailToCustomer[key];
-    }
-    for (const [key, count] of Object.entries(phoneMatchCounts)) {
-      if (count !== 1) delete phoneToCustomer[key];
-    }
-
-    // Group orders by identity (email preferred, then phone, then single order)
+    // Include unlinked order snapshots as candidates to detect mixed contact
+    // ambiguity between historical orders as well as existing profiles.
+    const candidates = [
+      ...existingCustomers,
+      ...allOrders.filter(order => !order.customerId).map(order => ({ ...order, id: -order.id })),
+    ];
     const groups: Record<string, typeof allOrders> = {};
-    for (const order of allOrders) {
-      const emailKey = (order.email || '').toLowerCase().trim();
-      const phoneKey = normalizePhone(order.phone || '');
-      const emailUsable = emailKey && !PLACEHOLDER_EMAILS.has(emailKey);
-      const phoneUsable = phoneKey.length >= 7;
-
-      // Already has a customer linked? Skip for new-customer creation but still link
-      if (order.customerId) continue;
-
-      // Existing customer match by email
-      if (emailUsable && emailToCustomer[emailKey]) continue;
-      // Existing customer match by phone (only if no usable email)
-      if (!emailUsable && phoneUsable && phoneToCustomer[phoneKey]) continue;
-
-      const gk = emailUsable ? `e:${emailKey}` : (phoneUsable ? `p:${phoneKey}` : `o:${order.orderId}`);
-      if (!groups[gk]) groups[gk] = [];
-      groups[gk].push(order);
-    }
-
-    // Also collect orders that need linking to existing customers
     const toLink: Array<{ orderId: number; customerId: number }> = [];
+    let reviewOrders = 0;
     for (const order of allOrders) {
       if (order.customerId) continue;
-      const emailKey = (order.email || '').toLowerCase().trim();
-      const phoneKey = normalizePhone(order.phone || '');
-      const emailUsable = emailKey && !PLACEHOLDER_EMAILS.has(emailKey);
-      const phoneUsable = phoneKey.length >= 7;
-      const matchedCustomer = (emailUsable && emailToCustomer[emailKey]) ||
-        (!emailUsable && phoneUsable && phoneToCustomer[phoneKey]);
-      if (matchedCustomer) {
-        toLink.push({ orderId: order.id, customerId: matchedCustomer.id });
+      const resolution = resolveCheckoutCustomerDataChange(existingCustomers, order);
+      if (resolution.kind === "matched") {
+        toLink.push({ orderId: order.id, customerId: resolution.customer.id });
+        continue;
       }
+      if (resolution.kind === "conflict" || resolution.reason === "ambiguous") { reviewOrders++; continue; }
+      // Creating one customer from multiple historical contact snapshots is a
+      // merge decision. Keep those orders in review instead of guessing ownership.
+      const acrossOrders = resolveCheckoutCustomerDataChange(candidates, order);
+      if (acrossOrders.kind !== "matched" || acrossOrders.customer.id !== -order.id) { reviewOrders++; continue; }
+      groups[`o:${order.orderId}`] = [order];
     }
 
     // Build preview
@@ -959,7 +922,7 @@ export const customerRouter = router({
       return {
         groupKey: gk,
         name: `${o.firstName} ${o.lastName}`.trim(),
-        email: (o.email && !PLACEHOLDER_EMAILS.has(o.email.toLowerCase().trim())) ? o.email : null,
+        email: (o.email && !!normalizeCustomerMatchEmail(o.email)) ? o.email : null,
         phone: o.phone || null,
         orderCount: grpOrders.length,
         totalSpent: grpOrders.filter(isCompletedCommercialOrder).reduce((s, x) => s + parseFloat(x.total || '0'), 0).toFixed(2),
@@ -975,6 +938,7 @@ export const customerRouter = router({
         dryRun: true,
         wouldCreate: preview.length,
         wouldLink: toLink.length,
+        reviewOrders,
         preview,
         totalOrders: allOrders.length,
         created: 0,
@@ -996,7 +960,7 @@ export const customerRouter = router({
       if (!name) continue;
 
       const emailKey = (o.email || '').toLowerCase().trim();
-      const emailUsable = emailKey && !PLACEHOLDER_EMAILS.has(emailKey);
+      const emailUsable = !!normalizeCustomerMatchEmail(o.email);
       const metrics = calculateCustomerOrderMetrics(grpOrders);
 
       try {
@@ -1026,22 +990,25 @@ export const customerRouter = router({
           linked++;
         }
 
-        // Update lookup maps
-        if (emailUsable) emailToCustomer[emailKey] = newCustomer;
-        const pk = normalizePhone(o.phone || '');
-        if (pk.length >= 7) phoneToCustomer[pk] = newCustomer;
-
         created++;
       } catch (_e) { /* skip on duplicate */ }
     }
 
     // Link unlinked orders to existing customers
     for (const { orderId, customerId } of toLink) {
-      await db.update(orders).set({ customerId }).where(eq(orders.id, orderId));
-      linked++;
+      const didLink = await db.transaction(async tx => {
+        const [freshOrder] = await tx.select().from(orders).where(eq(orders.id, orderId)).limit(1).for("update");
+        if (!freshOrder || freshOrder.customerId) return false;
+        await tx.execute(sql`LOCK TABLE customers IN SHARE MODE`);
+        const fresh = resolveCheckoutCustomerDataChange(await tx.select().from(customers), freshOrder);
+        if (fresh.kind !== "matched" || fresh.customer.id !== customerId) return false;
+        await tx.update(orders).set({ customerId }).where(eq(orders.id, orderId));
+        return true;
+      });
+      if (didLink) linked++; else reviewOrders++;
     }
 
-    return { success: true, dryRun: false, created, linked, totalOrders: allOrders.length, preview: [] };
+    return { success: true, dryRun: false, created, linked, reviewOrders, totalOrders: allOrders.length, preview: [] };
   }),
 
   // Rebuild customer stats (totalOrders, totalSpent, firstOrderDate, lastOrderDate) from actual orders

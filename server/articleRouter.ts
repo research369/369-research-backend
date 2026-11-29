@@ -3,11 +3,16 @@
  */
 import { z } from "zod";
 import { eq, desc, asc, like, and, sql, gte, lte, inArray } from "drizzle-orm";
-import { router, adminProcedure, productManagerProcedure, packingProcedure, publicProcedure } from "./trpc.js";
+import { TRPCError } from "@trpc/server";
+import { router, adminProcedure, productManagerProcedure, stockProcedure, publicProcedure } from "./trpc.js";
 import { getDb, getPool } from "./db.js";
 import {applyStockMovement} from "./stockMovementService.js";
 import { articles, stockHistory, orderItems, orders, articleTranslations, articleFaq } from "../drizzle/schema.js";
 import { isBillableOrderItem, isCompletedCommercialOrder } from "./commercialOrderMetrics.js";
+import { getPublicSingleBlendComposition } from "./singleBlendComposition.js";
+import { isProductDraftArticle } from "./productDraft.js";
+import { isReadyNasalArticle, nasalDiySetAvailability } from "./nasalSalesPolicy.js";
+import { inspectProductSchema, readFamilyFaqs } from "./productFamily.js";
 
 type PublicShopVariant = {
   dosage: string;
@@ -16,10 +21,30 @@ type PublicShopVariant = {
   stock: number;
   inStock: boolean;
   articleId: number;
+  inventoryArticleId?: number;
   /** Reale Lager-SKU der Variantenzeile für Warenkorb- und Checkout-Schutz. */
   sku: string;
   hidden?: boolean;
+  image?: string;
+  purity?: string | null;
 };
+
+export function hasReleasedVariants(variants: unknown): boolean {
+  return Array.isArray(variants) && variants.some(v => v?.publicationStatus === "finalized-draft");
+}
+
+export function publicMetadataSelection(arts: Array<{ id: number; shopVisible: number; isActive: number; variants: unknown }>) {
+  const masters = arts.filter(a => a.shopVisible === 1 && a.isActive === 1 && hasReleasedVariants(a.variants));
+  if (masters.length > 1) throw new TRPCError({ code: "CONFLICT", message: "Mehrdeutiger öffentlicher Variantenmaster" });
+  return { finalized: masters.length === 1, articleIds: masters.length === 1 ? [masters[0].id] : arts.map(a => a.id) };
+}
+
+/** Read-only summary: approved hidden inventory children are not a master stock. */
+export function summarizeReleasedStock(variants: PublicShopVariant[]) {
+  const rows = new Map<number, PublicShopVariant>();
+  for (const v of variants) if (!v.hidden && Number.isInteger(v.stock) && v.stock >= 0 && !rows.has(v.articleId)) rows.set(v.articleId, v);
+  return { stock: [...rows.values()].reduce((sum, v) => sum + v.stock, 0), inStock: [...rows.values()].some(v => v.inStock && v.stock > 0) };
+}
 
 type VariantSource = {
   dosage?: unknown;
@@ -30,6 +55,8 @@ type VariantSource = {
   stock?: unknown;
   isActive?: unknown;
   hidden?: unknown;
+  image?: unknown;
+  imageUrl?: unknown;
   /** Optionale, persistierte Zuordnung zur tatsächlichen Lagerzeile. */
   inventoryArticleId?: unknown;
 };
@@ -164,11 +191,19 @@ export function getPublicShopVariants(
     stock: number;
     sellingPrice: string | null;
     shopProductId?: string | null;
+    description?: unknown;
     variants: unknown;
+    category?: string | null;
+    categories?: unknown;
   },
-  inventoryArticles: Array<{ id: number; sku: string; stock: number; shopProductId: string | null }> = [],
+  inventoryArticles: Array<{ id: number; sku: string; stock: number; shopProductId: string | null; name?: string; category?: string | null; categories?: unknown; purity?: string | null }> = [],
 ): PublicShopVariant[] {
+  if (isReadyNasalArticle({ ...article, shopProductId: article.shopProductId ?? null })) return [];
+  // The new blend never falls back to inferred name/SKU amounts or missing
+  // inventory links. Legacy products retain their existing mapping below.
+  if (article.shopProductId === "somatide" && !getPublicSingleBlendComposition(article, inventoryArticles)) return [];
   const configured = Array.isArray(article.variants) ? article.variants : [];
+  const finalized = configured.some(raw => raw && typeof raw === "object" && raw.publicationStatus === "finalized-draft");
   const fromConfigured = configured.flatMap((raw): PublicShopVariant[] => {
     if (!raw || typeof raw !== "object") return [];
     const variant = raw as VariantSource;
@@ -188,9 +223,17 @@ export function getPublicShopVariants(
       ? inventoryArticles.find(candidate => candidate.id === configuredInventoryArticleId
         && candidate.shopProductId === article.shopProductId)
       : undefined;
+    if (inventoryArticle?.name && isReadyNasalArticle({ ...inventoryArticle, name: inventoryArticle.name })) return [];
+    if (finalized && ((raw as Record<string, unknown>).publicationStatus !== "finalized-draft"
+      || !Number.isFinite(rawPrice) || rawPrice <= 0 || !inventoryArticle
+      || inventoryArticle.sku !== variant.sku)) return [];
     const rawStock = Number(variant.stock);
     const stock = inventoryArticle?.stock ?? (Number.isFinite(rawStock) ? rawStock : article.stock);
     const explicitlyHidden = variant.hidden === true || variant.isActive === false || variant.isActive === 0;
+    const image = [variant.imageUrl, variant.image].find((source): source is string => {
+      if (typeof source !== "string" || !/^https:\/\/[^\s/\\]+(?:[/?#][^\s\\]*)?$/i.test(source)) return false;
+      try { return new URL(source).protocol === "https:"; } catch { return false; }
+    });
     return [{
       dosage,
       label,
@@ -198,12 +241,16 @@ export function getPublicShopVariants(
       stock,
       inStock: !explicitlyHidden && stock > 0,
       articleId: inventoryArticle?.id ?? article.id,
+      ...(article.shopProductId === "somatide" ? { inventoryArticleId: inventoryArticle!.id } : {}),
       sku: inventoryArticle?.sku ?? article.sku,
       ...(explicitlyHidden ? { hidden: true } : {}),
+      ...(image ? { image } : {}),
+      ...(finalized ? { purity: inventoryArticle?.purity ?? null } : {}),
     }];
   });
 
   if (fromConfigured.length > 0) return fromConfigured;
+  if (finalized) return []; // Never infer a zero-price SKU for a finalized draft.
 
   const dosageMatch = article.name.match(/(\d+(?:\.\d+)?\s*(?:mg|IU|ml|mcg|iu))\s*\)?\s*$/i);
   const dosage = dosageMatch ? dosageMatch[1].trim() : "";
@@ -280,9 +327,12 @@ export const articleRouter = router({
       stock: articles.stock,
       name: articles.name,
       sellingPrice: articles.sellingPrice,
+      description: articles.description,
       variants: articles.variants,
       isActive: articles.isActive,
       shopVisible: articles.shopVisible,
+      category: articles.category,
+      categories: articles.categories,
     }).from(articles);
 
     // Jede Variantenfamilie hat genau eine kanonische öffentliche Quelle.
@@ -298,7 +348,7 @@ export const articleRouter = router({
       a.shopProductId &&
       a.shopProductId.trim() !== "" &&
       a.isActive !== 0 &&
-      a.shopVisible !== 0
+      a.shopVisible !== 0 && !isReadyNasalArticle(a)
     );
     const groups = new Map<string, typeof visibleLinked>();
     for (const article of visibleLinked) {
@@ -320,6 +370,7 @@ export const articleRouter = router({
           stock: variant.stock,
           name: `${canonical.name} (${variant.dosage})`,
           inventorySku: variant.sku,
+          ...nasalDiySetAvailability(variant.sku, allArticles),
         }));
       }
 
@@ -334,6 +385,7 @@ export const articleRouter = router({
             stock: article.stock ?? 0,
             name: article.name,
             inventorySku: article.sku,
+            ...nasalDiySetAvailability(article.sku, allArticles),
           }];
         }
         return variants.map(variant => ({
@@ -342,6 +394,7 @@ export const articleRouter = router({
           stock: variant.stock,
             name: `${article.name} (${variant.dosage})`,
             inventorySku: variant.sku,
+            ...nasalDiySetAvailability(variant.sku, allArticles),
           }));
       });
     });
@@ -390,7 +443,8 @@ export const articleRouter = router({
       };
       if (input?.onlyActive !== false) {
         allArticles = allArticles.filter(a => a.isActive === 1
-          && !(a.shopVisible === 0 && configuredInventoryArticleIds.has(a.id)));
+          && !(a.shopVisible === 0 && configuredInventoryArticleIds.has(a.id)
+            && !(isProductDraftArticle(a) && Array.isArray(a.variants) && a.variants.length > 0)));
       }
 
       // Search
@@ -499,6 +553,11 @@ export const articleRouter = router({
       if (!db) throw new Error("Database not available");
 
       const { id, ...data } = input;
+      if (data.variants !== undefined || data.sellingPrice !== undefined || data.sku !== undefined || data.shopProductId !== undefined) {
+        const [existing] = await db.select({ variants: articles.variants }).from(articles).where(eq(articles.id, id));
+        if (Array.isArray(existing?.variants) && existing.variants.some(v => v?.publicationStatus === "finalized-draft"))
+          throw new Error("Finalisierte Entwurfsvariante benötigt einen separaten atomaren Preis-/Variantenvertrag.");
+      }
       const updateData: Record<string, any> = {};
 
       if (data.sku !== undefined) updateData.sku = data.sku;
@@ -568,12 +627,13 @@ export const articleRouter = router({
     }),
 
   // Update article(Wareneingang / Korrektur)
-  adjustStock: packingProcedure
+  adjustStock: stockProcedure
     .input(z.object({
       id: z.number(),
       change: z.number().int(),
       type: z.enum(["wareneingang", "verkauf", "korrektur", "retoure"]),
       reason: z.string().optional(),
+      expectedStock: z.number().int().min(0).max(2147483647).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       const db = await getDb();
@@ -581,11 +641,14 @@ export const articleRouter = router({
 
       const [article] = await db.select().from(articles).where(eq(articles.id, input.id)).limit(1);
       if (!article) throw new Error("Article not found");
+      if (input.expectedStock !== undefined && article.stock !== input.expectedStock) {
+        throw new TRPCError({ code: "CONFLICT", message: "Bestand wurde inzwischen geändert. Bitte neu laden." });
+      }
 
       const newStock = article.stock + input.change;
       if (newStock < 0) throw new Error("Bestand kann nicht negativ werden");
 
-      await db.transaction(async tx=>{await applyStockMovement(tx,{articleId:article.id,sku:article.sku,expectedStock:article.stock,change:input.change,type:input.type,reason:input.reason||"WaWi-Bestandsbewegung",actor:ctx.user?.name||"Admin"});});
+      await db.transaction(async tx=>{await applyStockMovement(tx,{articleId:article.id,sku:article.sku,expectedStock:article.stock,change:input.change,type:input.type,reason:input.reason||"WaWi-Bestandsbewegung",actor:ctx.user?.name||ctx.user?.username||"Admin"});});
 
       // E-Mail-Benachrichtigung an Pakko wenn packing-User Bestand manuell reduziert (kein Verkauf)
       if (ctx.user?.role === "packing" && input.change < 0 && input.type !== "verkauf") {
@@ -858,6 +921,12 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
     .mutation(async ({ input }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
+      if (input.visible) {
+        const [article] = await db.select().from(articles).where(eq(articles.id, input.id)).limit(1);
+        if (isProductDraftArticle(article ?? {})) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Unvollständiger Produktentwurf: Preis und Produktfreigabe müssen zuerst bestätigt werden." });
+        }
+      }
       await db.update(articles).set({
         shopVisible: input.visible ? 1 : 0,
       }).where(eq(articles.id, input.id));
@@ -878,13 +947,20 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       sku: articles.sku,
       stock: articles.stock,
       shopProductId: articles.shopProductId,
+      name: articles.name,
+      category: articles.category,
+      categories: articles.categories,
+      purity: articles.purity,
     }).from(articles);
 
     // Group by shopProductId to aggregate variants
     const productMap = new Map<string, any>();
+    const releasedFamilies = new Set<string>();
     for (const a of allArticles) {
+      if (isReadyNasalArticle(a)) continue;
       const pid = a.shopProductId;
       if (!pid) continue;
+      if (hasReleasedVariants(a.variants)) releasedFamilies.add(pid);
       const price = a.sellingPrice ? parseFloat(a.sellingPrice) : 0;
       const salePrice = a.salePrice ? parseFloat(a.salePrice) : null;
       if (!productMap.has(pid)) {
@@ -901,7 +977,9 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
           image: a.labelImageUrl || null,
           casNumber: a.casNumber || '',
           molecularWeight: a.molecularWeight || '',
-          purity: a.purity || '99%',
+          purity: a.purity || (pid === 'somatide' || (Array.isArray(a.variants) && a.variants.some(v => v?.publicationStatus === 'finalized-draft')) ? null : '99%'),
+          ...(pid === 'somatide' ? { composition: getPublicSingleBlendComposition(a, inventoryArticles),
+            masterArticleId: getPublicSingleBlendComposition(a, inventoryArticles) ? a.id : null } : {}),
           badge: a.badge || null,
           labReportImage: a.labReportImageUrl || null,
           galleryImages: (a.galleryImages as string[]) || null,
@@ -931,6 +1009,8 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       }
       p.variants = Array.from(byDosage.values()).sort((a, b) => a.price - b.price);
       if (p.variants.length > 0) p.price = p.variants[0].price;
+      if (releasedFamilies.has(p.id)) Object.assign(p, summarizeReleasedStock(p.variants));
+      if (releasedFamilies.has(p.id) && p.variants.some((v: PublicShopVariant) => v.purity === null)) p.purity = null;
       return p;
     });
   }),
@@ -943,7 +1023,7 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       if (!db) return null;
       const allArticles = await db.select().from(articles)
         .where(eq(articles.shopProductId, input.shopProductId));
-      const visible = allArticles.filter(a => a.shopVisible === 1 && a.isActive === 1);
+      const visible = allArticles.filter(a => a.shopVisible === 1 && a.isActive === 1 && !isReadyNasalArticle(a));
       if (visible.length === 0) return null;
       const first = visible[0];
       const byDosage = new Map<string, PublicShopVariant>();
@@ -970,7 +1050,10 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
         image: first.labelImageUrl || null,
         casNumber: first.casNumber || '',
         molecularWeight: first.molecularWeight || '',
-        purity: first.purity || '99%',
+        purity: hasReleasedVariants(first.variants) && variants.some(v => v.purity === null) ? null
+          : first.purity || (first.shopProductId === 'somatide' || hasReleasedVariants(first.variants) ? null : '99%'),
+        ...(first.shopProductId === 'somatide' ? { composition: getPublicSingleBlendComposition(first, allArticles),
+          masterArticleId: getPublicSingleBlendComposition(first, allArticles) ? first.id : null } : {}),
         badge: first.badge || null,
         labReportImage: first.labReportImageUrl || null,
         galleryImages: (first.galleryImages as string[]) || null,
@@ -979,8 +1062,10 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
         photoComingSoon: first.photoComingSoon === 1,
         category: first.category || '',
         categories: (first.categories as string[]) || (first.category ? [first.category] : []),
-        stock: visible.reduce((sum, a) => sum + a.stock, 0),
-        inStock: visible.some(a => a.stock > 0),
+        ...(hasReleasedVariants(first.variants) ? summarizeReleasedStock(variants) : {
+          stock: visible.reduce((sum, a) => sum + a.stock, 0),
+          inStock: visible.some(a => a.stock > 0),
+        }),
         variants,
       };
     }),
@@ -993,12 +1078,14 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       if (!db) return { translations: [], faqs: [] };
 
       // Alle article_ids für dieses shopProductId holen
-      const arts = await db.select({ id: articles.id })
+      const arts = await db.select({ id: articles.id, shopVisible: articles.shopVisible, isActive: articles.isActive, variants: articles.variants })
         .from(articles)
         .where(eq(articles.shopProductId, input.shopProductId));
       if (arts.length === 0) return { translations: [], faqs: [] };
 
-      const articleIds = arts.map(a => a.id);
+      // Do not merge archived/draft content into a newly finalized family.
+      const metadataSelection = publicMetadataSelection(arts);
+      const articleIds = metadataSelection.articleIds;
 
       // Translations für alle Varianten laden
       // Verwende getPool() für Raw-SQL um Drizzle inArray()-Probleme mit mehreren IDs zu umgehen
@@ -1045,7 +1132,12 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       }
 
       // FAQs für alle Varianten laden
-      const faqsResult = pool
+      const faqsResult = metadataSelection.finalized
+        ? { rows: (await readFamilyFaqs(db, await inspectProductSchema(db), articleIds)).filter(f => f.isVisible === 1).map(f => ({
+          id: f.id, article_id: f.articleId, lang: f.lang, question: f.question, answer: f.answer,
+          sort_order: f.sortOrder, is_visible: f.isVisible, created_at: f.createdAt, updated_at: f.updatedAt,
+        })) }
+        : pool
         ? await pool.query(
             `SELECT * FROM article_faq WHERE article_id = ANY($1) AND active = 1`,
             [articleIds]

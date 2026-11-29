@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getOrderConfirmationPresentation } from "./emailService.js";
+import {
+  buildEnglishOrderConfirmationHtml,
+  buildOrderConfirmationHtml,
+  getOrderConfirmationPresentation,
+} from "./emailService.js";
 
 const baseOrder = {
   orderId: "369-10607",
@@ -49,6 +53,21 @@ test("bestehende 369-Bestellmail bleibt auf kanonischer Referenz und ohne P4P-Pr
   assert.match(presentation.html, /369-10607/);
 });
 
+test("Bestellmail nennt bei vorhandenen Zahlungsdaten ausschließlich das Wise-Konto", () => {
+  const bankDetailsHtml = "<tr><td>Wise</td><td>Bankdaten</td></tr>";
+  const german = buildOrderConfirmationHtml(baseOrder, bankDetailsHtml);
+  const english = buildEnglishOrderConfirmationHtml({ ...baseOrder, communicationLanguage: "en" }, bankDetailsHtml);
+
+  assert.match(german, /auf <strong>unser Wise-Konto<\/strong> überweisen/);
+  assert.match(german, /auf unser Wise-Konto mit dem Verwendungszweck/);
+  assert.doesNotMatch(german, /eines der oben genannten Konten/);
+  assert.doesNotMatch(german, /eine der folgenden Bankverbindungen/);
+  assert.match(english, /to <strong>our Wise bank account<\/strong>/);
+  assert.match(english, /to our Wise bank account using/);
+  assert.doesNotMatch(english, /one of the bank accounts above/);
+  assert.doesNotMatch(english, /one of the following bank accounts/);
+});
+
 test("Bestellmail erklärt Überweisung als zuverlässigen Fallback für die optionale Kartenzahlung", async () => {
   const presentation = await getOrderConfirmationPresentation({
     ...baseOrder,
@@ -56,9 +75,10 @@ test("Bestellmail erklärt Überweisung als zuverlässigen Fallback für die opt
   });
 
   assert.ok(presentation);
-  assert.match(presentation.html, /Es tut uns leid/);
-  assert.match(presentation.html, /Kreditkartenzahlungen können in unserer Branche technisch nicht immer verarbeitet werden/);
-  assert.match(presentation.html, /Überweisung funktioniert zuverlässig/);
+  // Baseline 30f94fc already removed the obsolete card apology; current policy is Wise.
+  assert.match(presentation.html, /SEPA- oder Echtzeitüberweisung \(Wise\)/);
+  assert.match(presentation.html, /Bitte überweise den Betrag eigenständig/);
+  assert.doesNotMatch(presentation.html, /Bunq|Es tut uns leid/);
 });
 
 test("englische Kommunikation erzeugt eine vollständige englische Bestellbestätigung", async () => {
@@ -73,8 +93,9 @@ test("englische Kommunikation erzeugt eine vollständige englische Bestellbestä
   assert.match(presentation.html, /<html lang="en">/);
   assert.match(presentation.html, /Important payment notice/);
   assert.match(presentation.html, /Payment information/);
-  assert.match(presentation.html, /Card payment \(Bunq\)/);
-  assert.match(presentation.html, /card payments cannot always be processed technically in our industry/);
+  assert.match(presentation.html, /SEPA or instant bank transfer \(Wise\)/);
+  assert.match(presentation.html, /Please transfer the amount independently/);
+  assert.doesNotMatch(presentation.html, /Bunq|card payments cannot always/);
   assert.doesNotMatch(presentation.html, /Bestellbestätigung/);
 });
 

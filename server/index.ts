@@ -1,4 +1,7 @@
+import {ensurePriorityOrderIntegritySchema,isPriorityOrderIntegrityReady} from './priorityOrderIntegrity.js';
+import { ensureAccountSecuritySchema, isAccountSecuritySchemaReady } from "./accountSecuritySchema.js";
 import {customerCreationActivity} from './customerCreationMaintenance.js';
+import { allHardeningSchemasReady, releaseHardeningReadiness } from './releaseHardeningReadiness.js';
 // Zeitzone auf Deutschland setzen (muss vor allen anderen Imports stehen)
 process.env.TZ = "Europe/Berlin";
 
@@ -8,6 +11,7 @@ process.env.TZ = "Europe/Berlin";
  */
 import express from "express";
 import cors from "cors";
+import { allowedBrowserOrigins, guardCookieOrigin, retiredMailRelay } from "./requestSecurity.js";
 import rateLimit from "express-rate-limit";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { ENV } from "./env.js";
@@ -36,6 +40,10 @@ import { ensureDiscountProvenanceSchema } from "./discountProvenanceSchema.js";
 import { ensureShipmentLabelOverrideConfig } from "./shipmentLabelOverrideConfig.js";
 import { ensurePartnerAddressRequestSchema } from "./partnerAddressRequestSchema.js";
 import { ensurePartnerProgramSchema } from "./partnerProgramSchema.js";
+import { applyDanielShortPartnerCodeMigration } from "./partnerCodeReplacementMigration.js";
+import { ensureOrderRecipientCorrectionSchema, repairFinnPickupOrder } from "./orderRecipientCorrectionSchema.js";
+import { repairFinnCurrentShippingAddress } from "./finnCurrentShippingAddressRepair.js";
+import { ensurePartnerFinancialSchema, isPartnerFinancialSchemaReady } from "./partnerFinancialSchema.js";
 import { ensureFollowUpTermsSchema } from "./followUpTermsSchema.js";
 import { qrRedirectRouter } from "./qrRedirectRouter.js";
 import { ensurePeps4petsCheckoutSchema, isPeps4petsCheckoutSchemaReady } from "./peps4petsCheckoutSchema.js";
@@ -47,14 +55,23 @@ import { ensureCustomerDataChangeSchema } from "./customerDataChangeService.js";
 import { ensureCommunicationLanguageSchema } from "./communicationLanguageService.js";
 import { ensureWawiPerformanceIndexes } from "./wawiPerformanceSchema.js";
 import { ensureSwissCustomsSchema } from "./swissCustomsSchema.js";
+import { ensureDhlRelabelSchema, isDhlRelabelSchemaReady } from "./dhlRelabelSchema.js";
+import { ensureOrderCommunicationPhoneSchema } from "./orderCommunicationPhoneService.js";
+import { ensureKwkDemoSchema } from "./kwkDemoService.js";
+import { ensureAdminChangeLogSchema } from "./adminChangeLogService.js";
+import { ensurePermissionsSchema, isPermissionsSchemaReady } from "./permissionsSchema.js";
 
 import {jarvyOrderRouter} from "./jarvyOrderRouter.js";
 import { jarvyReadRouter } from "./jarvyReadRouter.js";
 import {guardianInventoryRouter} from './guardianInventoryRouter.js';
 import {pepgptOffersRouter} from './pepgptOffersRouter.js';
 import {operationsRouter} from './operationsRouter.js';
+import {rppReadRouter} from './rppReadRouter.js';
 
 const app = express();
+// Trust only private reverse-proxy peers, not client-supplied first XFF values.
+// Express walks the chain from the socket and stops at the first untrusted peer.
+app.set("trust proxy", "loopback, linklocal, uniquelocal");
 app.get('/_internal/customer-creation-activity',(req,res)=>{
  if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress||'')){res.sendStatus(404);return;}
  res.set('Cache-Control','no-store').json(customerCreationActivity());
@@ -67,25 +84,26 @@ let startupState: "initializing" | "ready" | "failed" = "initializing";
 const startupStartedAt = Date.now();
 
 // CORS – allow frontend domains
-const allowedOrigins = [
-  ENV.frontendUrl,
-  "https://369research.eu",
-  "https://www.369research.eu",
-  "http://localhost:3000",
-  "http://localhost:5173",
-].filter(Boolean);
+const allowedOrigins = allowedBrowserOrigins();
 
 app.use(cors({
-  origin: true, // Allow all origins (auth is via JWT Bearer token, not cookies)
+  origin: (origin, callback) => callback(null, !!origin && allowedOrigins.has(origin)),
   credentials: true,
   methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
 }));
+app.use(guardCookieOrigin);
 
 // Resend signs the original raw request body. The webhook must therefore be mounted
 // before the global JSON parser, otherwise its signature could not be verified safely.
 app.use("/api/webhooks/resend", express.raw({ type: "application/json", limit: "1mb" }));
 
+// RPP never accepts large or compressed bodies, independently of the global limit.
+app.use('/api/rpp-read', express.json({ limit: '6kb', inflate: false }));
+app.use('/api/rpp-read', (err: any, _req: any, res: any, _next: any) => {
+  res.set('Cache-Control', 'no-store');
+  res.status(err.status === 413 ? 413 : 400).json({ error: 'invalid_request' });
+});
 app.use(express.json({ limit: "50mb" }));
 
 // Liveness: Der Prozess ist erreichbar. Railway uses this lightweight endpoint
@@ -101,6 +119,7 @@ app.get("/health", (_req, res) => {
     releaseCheck: softwareReleaseCheck,
     serverReleaseCheck: serverSoftwareReleaseCheck,
     fix: "paid-status-filter",
+    screenshotOrderApi: "2026-11-23-v2",
     peps4petsCheckoutSchema: isPeps4petsCheckoutSchemaReady() ? "ready" : "pending",
   });
 });
@@ -118,6 +137,8 @@ app.get("/health/ready", async (_req, res) => {
     });
   }
 
+  const hardening = releaseHardeningReadiness();
+  if (!allHardeningSchemasReady(hardening)) return res.status(503).json({status:"unavailable", ...hardening});
   const database = await checkDatabaseReadiness();
   if (!database.ready) {
     return res.status(503).json({
@@ -130,6 +151,11 @@ app.get("/health/ready", async (_req, res) => {
   return res.json({
     status: "ok",
     database: "ready",
+    dhlLabelLedgerReady: isDhlRelabelSchemaReady(),
+    orderIntegrityReady: isPriorityOrderIntegrityReady(),
+    permissionsSchemaReady: isPermissionsSchemaReady(),
+    accountSecurityReady: isAccountSecuritySchemaReady(),
+    partnerFinancialLedgerReady: isPartnerFinancialSchemaReady(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -137,7 +163,7 @@ app.get("/health/ready", async (_req, res) => {
 // All business routes remain unavailable until initialization completes. The
 // liveness and readiness routes above deliberately stay reachable for Railway.
 app.use((_req, res, next) => {
-  if (startupState === "ready") {
+  if (startupState === "ready" && allHardeningSchemasReady(releaseHardeningReadiness())) {
     next();
     return;
   }
@@ -161,6 +187,7 @@ app.use('/api/guardian', guardianInventoryRouter);
 app.use('/api/pepgpt-read', pepgptOffersRouter);
 app.use('/api/operations', operationsRouter);
 app.use("/api/jarvy-orders", jarvyOrderRouter);
+app.use('/api/rpp-read', rppReadRouter);
 
 // Manueller Backup-Trigger (gesichert mit WAWI_INTERNAL_KEY)
 app.post("/api/backup/trigger", async (req: any, res: any) => {
@@ -176,37 +203,17 @@ app.post("/api/backup/trigger", async (req: any, res: any) => {
 
 
 // ── Rate Limiting ──────────────────────────────────────────────────
-// Helper: detect Railway-internal / server-side requests (skip rate limiting)
-const isInternalRequest = (req: any): boolean => {
-  const forwarded = (req.headers["x-forwarded-for"] as string) || "";
-  const ip = req.ip || "";
-  const userAgent = (req.headers["user-agent"] as string) || "";
-  // Skip for localhost, Railway internal network (10.x, 172.x) and Python requests (server-side scripts)
-  return (
-    ip.startsWith("127.") ||
-    ip.startsWith("::1") ||
-    ip.startsWith("10.") ||
-    ip.startsWith("172.") ||
-    forwarded.startsWith("10.") ||
-    forwarded.startsWith("172.") ||
-    userAgent.includes("python-requests") ||
-    userAgent.includes("node-fetch") ||
-    req.headers["x-internal-token"] === ENV.jwtSecret
-  );
-};
-
-// Strict limiter for login: max 10 attempts per 15 minutes per IP (external only)
+// Strict limiter for login: max 10 attempts per 15 minutes per trusted socket/IP (no bypass)
 const loginLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, // 15 minutes
   max: 10,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: isInternalRequest,
   message: {
     error: "Zu viele Anmeldeversuche. Bitte versuchen Sie es in 15 Minuten erneut.",
   },
   keyGenerator: (req) => {
-    return (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.ip || "unknown";
+    return req.ip || req.socket.remoteAddress || "unknown";
   },
 });
 
@@ -216,12 +223,11 @@ const apiLimiter = rateLimit({
   max: 300,
   standardHeaders: true,
   legacyHeaders: false,
-  skip: isInternalRequest,
   message: {
     error: "Zu viele Anfragen. Bitte versuchen Sie es später erneut.",
   },
   keyGenerator: (req) => {
-    return (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.ip || "unknown";
+    return req.ip || req.socket.remoteAddress || "unknown";
   },
 });
 
@@ -260,20 +266,7 @@ app.use(checkoutErrorRouter);
 
 
 // ─── TEST: Versandmail senden (nur für interne Tests) ────────────────────────
-app.post("/api/test-send-email", async (req: any, res: any) => {
-  const { to, subject, html } = req.body || {};
-  if (!to || !html) { res.status(400).json({ error: "to und html erforderlich" }); return; }
-  const { ENV } = await import("./env.js");
-  const apiKey = ENV.resendApiKey;
-  if (!apiKey) { res.status(500).json({ error: "RESEND_API_KEY nicht konfiguriert" }); return; }
-  const resp = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: { "Authorization": `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ from: "noreply@coreversand.de", reply_to: "support@369research.eu", to: [to], subject: subject || "Test", html })
-  });
-  const result = await resp.json();
-  res.json({ status: resp.status, result });
-});
+app.post("/api/test-send-email", retiredMailRelay);
 
 // ─── Packing-Foto Router (additiv, Pflichtfoto beim Packvorgang) ──────────
 app.use(packingPhotoRouter);
@@ -320,6 +313,14 @@ async function start() {
     await ensureCommunicationTemplateSchema();
   } catch (err) {
     console.warn("[Server] Communication template schema migration failed:", err);
+  }
+
+  // Der Administratorverlauf ist rein additiv und protokolliert nie Inhalte
+  // oder Kontaktdaten; sein Ausfall darf keinen operativen Prozess blockieren.
+  try {
+    await ensureAdminChangeLogSchema();
+  } catch (err) {
+    console.warn("[Server] Admin change-log schema migration failed:", err);
   }
 
   // DIY-Nasenspray-Set: persistente Bestellkennzeichnung und zentrale Set-Konfiguration.
@@ -377,12 +378,37 @@ async function start() {
     console.warn("[Server] Swiss customs declaration schema migration failed:", err);
   }
 
+  // Durable DHL generations/operations: unavailable ledger fails label mutations closed.
+  try {
+    await ensureDhlRelabelSchema();
+  } catch (err) {
+    console.warn("[Server] DHL label-generation schema migration failed:", err);
+  }
+
   // Persönliche Aktionscodes sind separat und nur bei einer bewussten
   // Bestellausgabe aktiv; allgemeine Aktionscodes bleiben unverändert.
   try {
     await ensureCustomerPromoAssignmentSchema();
   } catch (err) {
     console.warn("[Server] Customer promo-assignment schema migration failed:", err);
+  }
+
+  // Eine korrigierte WhatsApp-Nummer bleibt ausschließlich am jeweiligen Auftrag
+  // und ändert weder Kundenstamm noch Liefer-/Rechnungssnapshot.
+  try {
+    await ensureOrderCommunicationPhoneSchema();
+    console.log("[Server] Order communication phone override schema ready");
+  } catch (err) {
+    console.warn("[Server] Order communication phone override schema migration failed:", err);
+  }
+
+  // KWK-Schauzugang: vollständig getrennte Vorführdaten ohne Zugriff auf
+  // Orders, Kunden, Zahlungen, Abrechnung, Versand oder produktives Guthaben.
+  try {
+    await ensureKwkDemoSchema();
+    console.log("[Server] KWK demo schema ready");
+  } catch (err) {
+    console.warn("[Server] KWK demo schema migration failed:", err);
   }
 
   // Persönliche Bestellcodes erhalten ausschließlich intern eine Erinnerung,
@@ -417,6 +443,31 @@ async function start() {
     console.log("[Server] Partner program schema ready");
   } catch (err) {
     console.warn("[Server] Partner program schema migration failed:", err);
+  }
+
+  // Explicit owner-authorized one-off code replacement; no read API gains write effects.
+  // A conflict rolls back only this migration and must not interrupt shop startup.
+  try {
+    await applyDanielShortPartnerCodeMigration();
+  } catch {
+    console.warn("[Server] Authorized short partner-code replacement not applied");
+  }
+
+  // Separate recipient audit and owner-authorized one-off repair. No historical backfill.
+  // On conflict, only this repair rolls back; ordinary shop processing remains available.
+  try {
+    await ensureOrderRecipientCorrectionSchema();
+    await repairFinnPickupOrder();
+  } catch {
+    console.warn("[Server] Order recipient correction initialization or authorized repair not applied");
+  }
+
+  // Latest owner request: the CURRENT CRM recipient replaces stale pending shipping data.
+  // Separate from the earlier fixed pickup-only repair, with its own durable receipt.
+  try {
+    await repairFinnCurrentShippingAddress();
+  } catch {
+    console.warn("[Server] Current CRM shipping reconciliation not applied");
   }
 
   // Follow-up-Angebote erhalten vor dem Versand eigene, revisionssichere Konditionen.
@@ -1306,7 +1357,18 @@ async function start() {
   } catch (err) {
     console.warn('[Server] KWK-Migration fehlgeschlagen (non-fatal):', err);
   }
+  // Required additive schema, no stats/backfill autorun. Failure keeps ready closed.
+  await ensurePermissionsSchema();
 
+  // Login/reset schema is required; never mark routes ready after a failed
+  // migration. KWK base tables have been created by the existing bootstrap.
+  await ensureAccountSecuritySchema();
+  // Priority references stock_history; base startup is now complete.
+  await ensurePriorityOrderIntegritySchema();
+
+  // Financial invariants are mandatory and run AFTER the existing KWK base tables.
+  // Duplicates fail readiness visibly; never repair historical balances automatically.
+  await ensurePartnerFinancialSchema();
 }
 
 const server = app.listen(port, "0.0.0.0", () => {

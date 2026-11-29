@@ -1,7 +1,16 @@
+import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
+import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
+import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically, assertOrderFinanciallyEditable } from './orderStockReturnService.js';
+import { editMoneyCents, editBreakdownShape, validateEditAmounts, matchEditItems, orderEditError } from './orderEditValidation.js';
+import { orderEditDerivedTerms } from './orderEditPartnerTerms.js';
+import { orderCleanupPreview, orderCleanupError } from './orderCleanupPreview.js';
+import { reverseOrderFinancesInTransaction } from './priorityOrderFinancialAdapter.js';
+import { canonicalizeOrderPickupCustomer } from './orderPickupAddressContract.js';
+import { previewCustomerOrderRecipient, applyCustomerOrderRecipientCorrection } from './orderRecipientCorrectionService.js';
 import {nextCustomerNumber} from './customerNumberService.js';
 import {checkCustomerCreationMaintenance} from './customerCreationMaintenance.js';
 import { publicCodeCommissionPreview } from "./partnerCommissionPreview.js";
-import { hasOtherPaidCodeOrder } from "./partnerCodeHistory.js";
+import { hasOtherPaidCodeOrder, partnerPaidCodeContactKey } from "./partnerCodeHistory.js";
 /**
  * Order Router – tRPC routes for order management (WaWi)
  * Public: createOrder (from checkout)
@@ -10,28 +19,34 @@ import { hasOtherPaidCodeOrder } from "./partnerCodeHistory.js";
 
 import {assertKwkNewCustomer,assertKwkCreditAvailable} from './kwkCheckoutEligibility.js';
 import { z } from "zod";
+import { assertManualSaleRole } from "./manualSaleAuthorization.js";
+import { reassignOrderCustomer } from "./orderCustomerAssignmentService.js";
 import {applyStockMovement} from "./stockMovementService.js";
 import {orderHash} from "./jarvyOrderContract.js";
+import { screenshotHash } from "./screenshotOrderContract.js";
 import { eq, desc, inArray, and, or, getTableColumns } from "drizzle-orm";
-import { router, publicProcedure, adminProcedure } from "./trpc.js";
+import { router, publicProcedure, adminProcedure, scopedOperationsReadProcedure, scopedOrderCleanupProcedure } from "./trpc.js";
 import { getDb, getPool } from "./db.js";
-import { orders, orderItems, articles, stockHistory, customers, customerCommunications, promoCodes } from "../drizzle/schema.js";
+import { orders, orderItems, articles, stockHistory, customers, customerCommunications, promoCodes, shopSettings } from "../drizzle/schema.js";
 import { getIncomingPayments, matchPaymentToOrder, intelligentMatch, type MatchResult } from "./bunqService.js";
 import { sendOrderConfirmationEmail, sendShippingNotificationEmail, sendAdminOrderNotification, sendPackingNotificationEmail } from "./emailService.js";
 import { getReleasedBankTransferInstructions } from "./paymentInstructionsConfig.js";
 import { isSubstitutionEnabled, resolveSubstitution, extractDosageMg, isSubstitutionEligible } from "./substitutionService.js";
 // KWK-Modul: statischer Import (sicherer als dynamischer Import)
-import { isKwkEnabled, hashAddress, calculateKwkCommission, calculateKwkCommissionBase } from "./kwkService.js";
+import { isKwkEnabled, hashAddress, calculateKwkCommission, calculateKwkCommissionBase, redeemCreditInTransaction } from "./kwkService.js";
 import { partners } from "../drizzle/schema.js";
 import { sql } from "drizzle-orm";
 import { queueCustomerDuplicateReview } from "./customerIntegrityService.js";
-import { NASAL_DIY_SET_COMPONENTS, isNasalDiySetEligible } from "./nasalDiySetConfig.js";
+import { NASAL_DIY_SET_COMPONENTS } from "./nasalDiySetConfig.js";
+import { assertNewNasalSale, resolveNasalBacComponent } from "./nasalSalesPolicy.js";
 import { persistAddressValidation, validateGermanAddress } from "./addressValidationService.js";
 import {
   bookPaidPartnerCommission,
   redeemPartnerCreditForOrder,
+  redeemPartnerCreditInTransaction,
   reversePartnerFinancialEntriesForCancelledOrder,
 } from "./partnerCreditService.js";
+import { createPartnerCreditTransactionQueryClient } from "./partnerCreditTransactionQuery.js";
 import { resolveQrAttribution } from "./qrCampaignService.js";
 import { withStoreSourceMarker } from "./storeSource.js";
 import {
@@ -42,12 +57,14 @@ import {
   requiresColdChainShipping,
   normalizeKwkPhone,
   roundMoney,
-  resolveAuthoritativeItemPrice,
   resolveShippingRegion,
   type PromoDefinition,
 } from "./kwkCheckoutPricing.js";
-import { verifyKwkToken } from "./kwkAuth.js";
-import { getActiveGlobalAutomaticDiscountFromDb } from "./globalAutomaticDiscountConfig.js";
+import { getAuthenticatedKwkFromToken } from "./kwkAuth.js";
+import {
+  getActiveGlobalAutomaticDiscountFromDb,
+  resolveGlobalAutomaticDiscountBenefits,
+} from "./globalAutomaticDiscountConfig.js";
 import { calculateAuthoritativeWawiManualOrder, normalizeDiscountCodeForOrderSource } from "./manualWawiPricing.js";
 import { calculateAuthoritativeShopCheckoutPricing } from "./shopCheckoutPricing.js";
 import { shouldSendOrderConfirmation } from "./orderConfirmationPolicy.js";
@@ -58,8 +75,9 @@ import { isPromoCodeExpired } from "./promoCodeRouter.js";
 import {
   calculatePublicPartnerCustomerDiscount,
   calculateProgramDiscount,
-  canRedeemShopCredit,
-  calculateSelfOrderDiscountPercent,
+  assertNoMixedPartnerOrderInput,
+  assertPartnerShopCreditAvailable,
+  resolveSelfOrderTerms,
   getPartnerProgram,
   isDiscountAllowedForProgram,
   isRepeatCodeUseAllowed,
@@ -68,10 +86,18 @@ import {
   type ResolvedPartnerCode,
 } from "./partnerProgramService.js";
 import { isFinanciallyPaidStatus } from "./paidFinancialStatus.js";
+import { assertExclusiveCampaignAllowsBenefits, isStrictExclusiveCampaign } from "./exclusiveCampaignPolicy.js";
+import { resolveTrustedColdShippingItems, normalizePublicCheckoutPricingOptions } from "./coldShippingCatalog.js";
+import { getColdShippingAvailability } from "./coldShippingAvailability.js";
+import { authorizePublicGiftLines, type MultiBuyGiftConfig } from "./publicGiftAuthorization.js";
 import { reconcileFreeBacWaterForShopOrder } from "./freeBacWaterService.js";
 import { refreshCustomerOrderMetrics } from "./customerMetricsService.js";
 import { isCommercialOrder, isCompletedCommercialOrder } from "./commercialOrderMetrics.js";
 import { shouldKeepClientDiscountBreakdownSource } from "./discountBreakdownRules.js";
+import {
+  assertPromotionMinimumOrder,
+  repricePublicCheckoutItems,
+} from "./publicCheckoutPricing.js";
 import { assertNoActiveCheckoutBlock, CUSTOMER_ORDER_BLOCKED_CODE, findActiveCheckoutBlock } from "./customerOrderBlockService.js";
 import {
   getPersonalPromoAssignmentsForOrderIds,
@@ -82,12 +108,19 @@ import {
   getChangedCustomerDataFields,
   persistConfirmedCustomerDataChange,
   resolveCheckoutCustomerDataChange,
+  resolveAddressBoundOptionalFields,
   toCustomerDataSnapshot,
-  toCustomerUpdateFromSnapshot,
   type CheckoutCustomerDataChangeResolution,
 } from "./customerDataChangeService.js";
 import { normalizeCommunicationLanguage } from "./communicationLanguageService.js";
 import { buildPackingWhatsAppMessage } from "./packingWhatsAppMessage.js";
+import { getDhlLabelLifecycleForOrders } from "./dhlLabelLifecycleSummary.js";
+import {
+  clearOrderCommunicationPhoneOverride,
+  getEffectiveCommunicationPhone,
+  getEffectiveCommunicationPhonesForOrders,
+  setOrderCommunicationPhoneOverride,
+} from "./orderCommunicationPhoneService.js";
 
 /**
  * Releases a pending KWK referral only after an order is known to be paid.
@@ -147,7 +180,7 @@ const createOrderSchema = z.object({
   sendOrderConfirmation: z.boolean().optional(),
   // Zusätzliche Shopquelle. Ohne Angabe bleibt die bestehende 369-Research-Logik unverändert.
   storeKey: z.enum(["369research", "peps4pets"]).optional().default("369research"),
-  // Nur Peps4pets verwendet diesen evidenzgebundenen Schlüssel. Die kanonische
+  // Additive stable intent key; legacy callers may omit it. The canonical
   // WaWi-Nummer bleibt unabhängig davon weiterhin der interne Primärvertrag.
   checkoutIdempotencyKey: z.string().trim().min(12).max(128).optional(),
   items: z.array(z.object({
@@ -155,10 +188,10 @@ const createOrderSchema = z.object({
     dosage: z.string().optional(),
     variant: z.string().optional(),
     price: z.number(),
-    quantity: z.number(),
+    quantity: z.number().int().positive(),
     type: z.string(),
     shopProductId: z.string().optional(), // product id from shop (e.g. '3g-triple-g')
-    isNasalSpray: z.boolean().optional(), // Legacy: fertig gemischtes Nasenspray
+    isNasalSpray: z.boolean().optional(), // Legacy flag; new sales require validated unprepared DIY
     // DIY-Set: Vial plus BAC Wasser, Flasche, Aufziehspritze und Kanüle (+7 €).
     isNasalDiySet: z.boolean().optional(),
     isPlugPlay: z.boolean().optional(),   // Plug&Play Patrone (+15€ Aufpreis)
@@ -189,6 +222,8 @@ const createOrderSchema = z.object({
   // Nur für authentifizierte WaWi-Aufträge: optionaler Kühlversand für
   // temperaturempfindliche Sendungen ohne Plug&Play- oder Nasenspray-Pflicht.
   coldShippingRequested: z.boolean().optional(),
+  // Effective only for authenticated manual WaWi sales. Public requests cannot grant free shipping.
+  freeBaseShippingRequested: z.boolean().optional(),
   total: z.number(),
   paymentMethod: z.enum(["bunq", "creditCard", "wise", "SEPA", "Bar", "Kreditkarte", "PayPal", "Crypto", "Guthaben", "Sonstige"]),
   date: z.string(),
@@ -237,19 +272,31 @@ export const orderRouter = router({
   create: publicProcedure
     .input(createOrderSchema)
         .mutation(async ({ input, ctx }) => {
+      // Reject foreign public-code terms before lookup, pricing or any writes.
+      assertNoMixedPartnerOrderInput(input);
+      assertManualSaleRole(input.orderSource, ctx.user);
+      input.customer = canonicalizeOrderPickupCustomer(input.customer);
+      if (ctx.screenshotOrder && (ctx.user?.role !== 'admin' || input.orderSource !== 'wawi_manual' || input.storeKey !== '369research' || input.stockOverride || input.partnerCode || input.partnerNumber || input.kwkCode || input.creditUsed || input.kwkCreditUsed || input.qrAttributionToken || input.sendOrderConfirmation)) throw Error('SCREENSHOT_ORDER_SCOPE');
       const db = await getDb();
       if (!db) throw new Error("Database not available");
+      const normalCheckoutKey = input.storeKey === '369research' && !ctx.jarvyOrder ? input.checkoutIdempotencyKey : undefined;
+      if (normalCheckoutKey && !/^[a-f0-9]{64}$/.test(normalCheckoutKey)) throw Error('CHECKOUT_INTENT_KEY_INVALID');
+      const normalFingerprint = normalCheckoutKey ? checkoutFingerprint(input) : undefined;
+      if (normalCheckoutKey) {
+        const receipt = await readCheckoutReceipt(db,normalCheckoutKey,normalFingerprint!);
+        if (receipt) return receipt;
+      }
       await checkCustomerCreationMaintenance('order.create','mutation',await getPool());
       const communicationLanguage = normalizeCommunicationLanguage(input.communicationLanguage);
 
       const isRequestedWawiManualSale = input.orderSource === "wawi_manual";
-      if (isRequestedWawiManualSale && !ctx.user) {
-        throw new Error("WAWI_ANMELDUNG_ERFORDERLICH: Bitte erneut anmelden, bevor ein manueller Verkauf angelegt wird.");
-      }
       const isAuthenticatedWawiManualSale = isRequestedWawiManualSale && Boolean(ctx.user);
+      // Existing manual pickup is shipment-free; a public label cannot opt out of shipping.
+      const isAuthenticatedWawiPickup = isAuthenticatedWawiManualSale
+        && input.shippingCountry.trim().toLowerCase() === "abholung";
       // The manual workflow records discounts in discountBreakdown; labels such
       // as "25%" or "Kostenloser Versand" must never enter promo-code lookup.
-      input.discountCode = normalizeDiscountCodeForOrderSource(input.orderSource, input.discountCode);
+      input.discountCode = ctx.screenshotOrder ? input.discountCode?.trim().toUpperCase() || null : normalizeDiscountCodeForOrderSource(input.orderSource, input.discountCode);
 
       // Public checkout may only attach to a customer through one unique, real
       // contact identifier. No name or address is ever used as an identity key.
@@ -273,13 +320,18 @@ export const orderRouter = router({
         || requestedKwkCredit > 0
         || (input.kwkDiscount || 0) > 0;
       const configuredGlobalDiscount = await getActiveGlobalAutomaticDiscountFromDb();
-      // Falls die Kombination mit Aktionscodes deaktiviert wurde, bleibt ein
-      // gültiger Aktionscode bewusst allein maßgeblich. Diese Entscheidung wird
-      // aus der DB getroffen; der Browser kann die Konfiguration nicht setzen.
-      const activeGlobalDiscount = configuredGlobalDiscount
-        && (configuredGlobalDiscount.stackWithPromotionCodes || !input.discountCode?.trim())
-        ? configuredGlobalDiscount
-        : null;
+      const strictExclusiveCampaign = isStrictExclusiveCampaign(configuredGlobalDiscount);
+      // Guard before any code validation, wallet redemption, customer/order/stock write.
+      // The active campaign wins: a stale code cannot disable it to obtain another benefit.
+      assertExclusiveCampaignAllowsBenefits(configuredGlobalDiscount, {
+        discountCode: input.discountCode,
+        partnerCode: input.partnerCode,
+        kwkCode: input.kwkCode,
+        creditUsed: input.creditUsed,
+        kwkCreditUsed: input.kwkCreditUsed,
+        partnerDiscount: input.partnerDiscount,
+        kwkDiscount: input.kwkDiscount,
+      });
 
       // A public Creator/Partner code is a server-authoritative commercial term.
       // Its customer discount is never accepted from the browser. Creator codes
@@ -296,6 +348,10 @@ export const orderRouter = router({
           resolvedPublicPartnerCode.partnerEmail,
         );
         const normalizedCustomerEmail = input.customer.email?.trim().toLowerCase() || "";
+        if (resolvedPublicPartnerCode.program.customerDiscountPolicy === 'first_paid_code_use'
+          || resolvedPublicPartnerCode.program.commissionPolicy === 'first_paid_code_order') {
+          partnerPaidCodeContactKey(resolvedPublicPartnerCode.partnerCode, normalizedCustomerEmail);
+        }
         if (publicPartnerDiscountEligible && normalizedCustomerEmail && !isRepeatCodeUseAllowed(resolvedPublicPartnerCode.program)) {
           const pool = await getPool();
           if (!pool) throw new Error("Database not available");
@@ -311,7 +367,7 @@ export const orderRouter = router({
       // shop discount -> promo code -> public partner code. Shipping is never
       // discounted by the partner code. The browser cannot choose a rate.
       let resolvedPromoCode: PromoDefinition | null = null;
-      let resolvedPromoCodeRecord: { id: number; code: string } | null = null;
+      let resolvedPromoCodeRecord: { id: number; code: string; minimumOrder: number } | null = null;
       const normalizedPromotionCode = input.discountCode?.trim().toUpperCase() || "";
       if (normalizedPromotionCode) {
         if (resolvedPublicPartnerCode && normalizedPromotionCode === resolvedPublicPartnerCode.partnerCode.replace(/\s+/g, "").toUpperCase()) {
@@ -323,11 +379,9 @@ export const orderRouter = router({
         if (!promo) throw new Error("AKTIONSCODE_UNGUELTIG");
 
         const now = new Date();
-        const minimumOrder = Number(promo.minOrder || 0);
         if ((promo.validFrom && now < promo.validFrom)
           || isPromoCodeExpired(promo, now)
-          || ((promo.maxUses || 0) > 0 && promo.currentUses >= (promo.maxUses || 0))
-          || (minimumOrder > 0 && input.subtotal < minimumOrder)) {
+          || ((promo.maxUses || 0) > 0 && promo.currentUses >= (promo.maxUses || 0))) {
           throw new Error("AKTIONSCODE_UNGUELTIG");
         }
         resolvedPromoCode = {
@@ -336,14 +390,18 @@ export const orderRouter = router({
           fixedAmount: Number(promo.fixedAmount || 0),
           description: promo.description,
         };
-        resolvedPromoCodeRecord = { id: promo.id, code: promo.code };
+        resolvedPromoCodeRecord = {
+          id: promo.id,
+          code: promo.code,
+          minimumOrder: Number(promo.minOrder || 0),
+        };
         input.discountCode = promo.code;
       }
 
       // A partner number identifies an authenticated self-order. Its monetary
       // terms are resolved below from the session-owned partner row; a public
       // code or any browser-provided percentage can never authorize this route.
-      const requiresPartnerSession = Boolean(input.partnerNumber?.trim()) || (input.creditUsed || 0) > 0;
+      const requiresPartnerSession = !strictExclusiveCampaign && (Boolean(input.partnerNumber?.trim()) || (input.creditUsed || 0) > 0);
       const authenticatedPartner = requiresPartnerSession
         ? ctx.operationsPreview?.partnerId
           ? (await db.select().from(partners).where(and(eq(partners.id,ctx.operationsPreview.partnerId),eq(partners.isActive,1))).limit(1))[0]??null
@@ -358,6 +416,7 @@ export const orderRouter = router({
 
       let selfOrderDiscountPercent: number | null = null;
       let authenticatedSelfOrderProgram: PartnerProgram | null = null;
+      let authenticatedSelfOrderTerms: ReturnType<typeof resolveSelfOrderTerms> | null = null;
       if (authenticatedPartner) {
         const normalizedPartnerEmail = (authenticatedPartner.email || "").trim().toLowerCase();
         const normalizedOrderEmail = (input.customer.email || "").trim().toLowerCase();
@@ -380,12 +439,22 @@ export const orderRouter = router({
         }
         authenticatedSelfOrderProgram = await getPartnerProgram(authenticatedPartner.id);
         if (!authenticatedSelfOrderProgram?.active) throw new Error("PARTNER_PROGRAMM_NICHT_VERFUEGBAR");
-        selfOrderDiscountPercent = calculateSelfOrderDiscountPercent(
+        authenticatedSelfOrderTerms = resolveSelfOrderTerms(
           authenticatedSelfOrderProgram,
           Number(authenticatedPartner.customerDiscountPercent || 0),
           Number(authenticatedPartner.commissionPercent || 0),
         );
+        selfOrderDiscountPercent = strictExclusiveCampaign ? 0 : authenticatedSelfOrderTerms.discountPercent;
       }
+
+      // Shared real/preview preflight, before pricing can clamp a requested
+      // amount and before order numbers, stock or customer writes. A balance
+      // alone never authorizes redemption; final locked ledger checks remain.
+      assertPartnerShopCreditAvailable(
+        authenticatedSelfOrderProgram,
+        input.creditUsed || 0,
+        Number(authenticatedPartner?.creditBalance || 0),
+      );
 
       // Im öffentlichen Shop werden Preise für KWK und den aktiven Dauerrabatt
       // zwingend aus dem aktuellen Katalog rekonstruiert. Eine WaWi-Anlage ist
@@ -397,6 +466,78 @@ export const orderRouter = router({
       // Preisüberschreibung führen.
       if (authenticatedPartner && resolvedPromoCode) {
         throw new Error("PARTNER_AKTIONSCODE_AUSGESCHLOSSEN: Partnerbestellungen können nur den zentralen Shop-Dauerrabatt kombinieren.");
+      }
+      // A requested cold service is valid in public checkout too, but only after
+      // a server-owned destination check. A client cannot disable mandatory cooling.
+      const coldShippingRequested = !isAuthenticatedWawiPickup && input.coldShippingRequested === true;
+      const coldShippingCatalog = await db.select({
+        sku: articles.sku, shopProductId: articles.shopProductId, name: articles.name,
+        category: articles.category, categories: articles.categories, shopVisible: articles.shopVisible, isActive: articles.isActive,
+        id: articles.id, stock: articles.stock,
+      }).from(articles);
+      // Raw ready selections must never be silently normalized into ordinary vials.
+      // This new-sale guard also applies to authenticated/manual callers.
+      assertNewNasalSale(input.items, coldShippingCatalog);
+      const requestedNasalOptions = normalizePublicCheckoutPricingOptions(input.items, coldShippingCatalog).filter(i => i.isNasalDiySet);
+      if (requestedNasalOptions.length && !ctx.screenshotOrder) {
+        const bac = resolveNasalBacComponent(coldShippingCatalog);
+        const paidBac = input.items.filter(i => !i.isFreeGift && [bac.sku, bac.shopProductId].some(ref => ref?.toLowerCase() === i.shopProductId?.toLowerCase()));
+        const demand = [...requestedNasalOptions, ...paidBac].reduce((sum, item) => sum + item.quantity, 0);
+        if (bac.stock < demand && !input.stockOverride) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
+      }
+      if (!isAuthenticatedWawiManualSale) {
+        input.items = normalizePublicCheckoutPricingOptions(input.items, coldShippingCatalog);
+      }
+      const trustedColdShippingItems = resolveTrustedColdShippingItems(input.items, coldShippingCatalog);
+      const mandatoryColdShipping = trustedColdShippingItems.some(requiresColdChainShipping);
+      if (!isAuthenticatedWawiPickup && (coldShippingRequested || mandatoryColdShipping)) {
+        const eligibility = await getColdShippingAvailability({
+          country: input.customer.country, zip: input.customer.zip, city: input.customer.city,
+        });
+        if (!eligibility.eligible) {
+          throw new Error(eligibility.status === "island"
+            ? "KUEHLVERSAND_INSEL_AUSGESCHLOSSEN: Gekühlter Versand und kühlpflichtige Artikel sind an Inseladressen nicht möglich. Bitte entferne die betroffenen Positionen oder ändere die Lieferadresse."
+            : "KUEHLVERSAND_ZIEL_UNGEKLAERT: Für diese Lieferadresse konnte gekühlter Versand nicht sicher freigegeben werden. Nicht kühlpflichtige Artikel bleiben mit Standardversand bestellbar.");
+        }
+      }
+      // Der Shop-Checkout versendet wie bisher automatisch. Im manuellen
+      // WaWi-Workflow ist Versand an den Kunden eine bewusste Einzelfreigabe;
+      // der Browserwert ist erst nach erfolgreicher WaWi-Authentifizierung
+      // wirksam und kann deshalb nicht den öffentlichen Checkout beeinflussen.
+      const shouldSendConfirmation = shouldSendOrderConfirmation({
+        isAuthenticatedWawiManualSale,
+        sendOrderConfirmation: input.sendOrderConfirmation,
+      });
+      // Every public checkout is rebuilt from the current catalog before any
+      // commercial term is evaluated. The authenticated manual WaWi workflow is
+      // intentionally excluded because its manually entered prices have a
+      // separate, server-authorized business process.
+      if (!isAuthenticatedWawiManualSale) {
+        const catalog = await db.select({
+          sku: articles.sku,
+          shopProductId: articles.shopProductId,
+          name: articles.name,
+          sellingPrice: articles.sellingPrice,
+          salePrice: articles.salePrice,
+          variants: articles.variants,
+          isActive: articles.isActive,
+          shopVisible: articles.shopVisible,
+        }).from(articles);
+        const nonBacGifts = input.items.some((item) => item.isFreeGift && !["bac-wasser-3ml", "bac-water-3ml"].includes((item.shopProductId || "").trim().toLowerCase()));
+        let multiBuy: MultiBuyGiftConfig = { enabled: false, expiresAt: null, mode: "all", products: [] };
+        if (nonBacGifts && !strictExclusiveCampaign) {
+          const rows = await db.select({ key: shopSettings.key, value: shopSettings.value }).from(shopSettings)
+            .where(inArray(shopSettings.key, ["promo_2for3_enabled", "promo_2for3_expires_at", "promo_2for3_mode", "promo_2for3_products"]));
+          const settings = new Map(rows.map((row) => [row.key, row.value]));
+          let products: string[] = [];
+          try { const parsed = JSON.parse(settings.get("promo_2for3_products") || "[]"); if (Array.isArray(parsed)) products = parsed.filter((value) => typeof value === "string"); } catch { /* fail closed for malformed filtering */ }
+          const mode = settings.get("promo_2for3_mode");
+          multiBuy = { enabled: settings.get("promo_2for3_enabled") === "true", expiresAt: settings.get("promo_2for3_expires_at") || null, mode: mode === "include" || mode === "exclude" ? mode : "all", products };
+        }
+        authorizePublicGiftLines(input.items, catalog, multiBuy, strictExclusiveCampaign);
+        const repriced = repricePublicCheckoutItems(input.items, catalog);
+        input.items = repriced.items;
+        input.subtotal = repriced.subtotal;
       }
       // The browser may show a free 3 ml BAC line for qualifying peptide vials,
       // but it must never create one for cosmetics or other non-vial products.
@@ -410,52 +551,85 @@ export const orderRouter = router({
           category: articles.category,
           categories: articles.categories,
         }).from(articles);
-        input.items = reconcileFreeBacWaterForShopOrder(input.items, bacEligibilityCatalog);
-      }
-      const coldShippingRequestedByWawi = isAuthenticatedWawiManualSale
-        && input.coldShippingRequested === true;
-      // Der Shop-Checkout versendet wie bisher automatisch. Im manuellen
-      // WaWi-Workflow ist Versand an den Kunden eine bewusste Einzelfreigabe;
-      // der Browserwert ist erst nach erfolgreicher WaWi-Authentifizierung
-      // wirksam und kann deshalb nicht den öffentlichen Checkout beeinflussen.
-      const shouldSendConfirmation = shouldSendOrderConfirmation({
-        isAuthenticatedWawiManualSale,
-        sendOrderConfirmation: input.sendOrderConfirmation,
-      });
-      if (!isAuthenticatedWawiManualSale && (hasKwkRequest || activeGlobalDiscount || resolvedPublicPartnerCode || authenticatedPartner)) {
-        const catalog = await db.select({
-          sku: articles.sku,
-          shopProductId: articles.shopProductId,
-          name: articles.name,
-          sellingPrice: articles.sellingPrice,
-          salePrice: articles.salePrice,
-          variants: articles.variants,
-          isActive: articles.isActive,
-          shopVisible: articles.shopVisible,
-        }).from(articles);
-        input.items = input.items.map((item) => ({
-          ...item,
-          price: resolveAuthoritativeItemPrice(item, catalog),
+        const physicalBacForms = resolveTrustedColdShippingItems(input.items, coldShippingCatalog);
+        const qualifiedBacItems = input.items.map((item, index) => ({ ...item,
+          isPlugPlay: physicalBacForms[index].isPlugPlay,
+          isNasalSpray: physicalBacForms[index].isNasalSpray,
+          isNasalDiySet: physicalBacForms[index].isNasalDiySet,
         }));
-        input.subtotal = roundMoney(input.items.reduce((sum, item) => sum + item.price * item.quantity, 0));
+        // Physical forms forbid BAC with fixed ready cartridges; restore billable
+        // options before any later canonical KWK repricing to avoid another +15.
+        input.items = normalizePublicCheckoutPricingOptions(
+          reconcileFreeBacWaterForShopOrder(qualifiedBacItems, bacEligibilityCatalog, configuredGlobalDiscount),
+          coldShippingCatalog,
+        );
+      }
+      // A standalone public code's minimum order is evaluated only after the
+      // server owns every item price and the pre-discount merchandise subtotal.
+      // KWK retains its dedicated validation and customer-facing error below.
+      if (!isAuthenticatedWawiManualSale && resolvedPromoCodeRecord && !hasKwkRequest) {
+        assertPromotionMinimumOrder(
+          resolvedPromoCodeRecord.minimumOrder,
+          input.subtotal,
+        );
       }
 
-      const automaticGlobalDiscountAmount = activeGlobalDiscount
+      // Kombinationen werden erst entschieden, nachdem gültige Codes und deren
+      // serverseitige Gegenstücke aufgelöst sind. Ein nicht stackbarer Code bleibt
+      // gültig; ausschließlich beide globalen Vorteile entfallen.
+      const globalBenefitResolution = resolveGlobalAutomaticDiscountBenefits(
+        configuredGlobalDiscount,
+        {
+          merchandiseSubtotal: input.subtotal,
+          shippingRegion: resolveShippingRegion(input.customer.country),
+          hasPromotionCode: Boolean(resolvedPromoCode),
+          hasPartnerCreatorCode: Boolean(resolvedPublicPartnerCode || authenticatedPartner),
+          hasKwk: hasKwkRequest,
+        },
+      );
+      const activeGlobalDiscount = configuredGlobalDiscount;
+      const automaticGlobalDiscountAmount = globalBenefitResolution.globalDiscountApplies && activeGlobalDiscount
         ? calculateAutomaticGlobalDiscount(input.subtotal, activeGlobalDiscount.percentage)
         : 0;
-      if (resolvedPromoCode) {
+      // Browserwerte für Versand sind niemals maßgeblich. Jeder öffentliche
+      // Checkout startet mit der kanonischen Länder-/Positionsberechnung;
+      // erst ein serverseitig freigegebener Promo- oder Dauervorteil darf sie
+      // auf null setzen. Das verhindert kostenlose Versandwege durch eine
+      // manipulierte Checkout-Payload.
+      if (!isAuthenticatedWawiManualSale) {
+        input.shipping = calculateAuthoritativeShipping({
+          country: input.customer.country,
+          items: trustedColdShippingItems,
+          promoDescription: resolvedPromoCode?.description,
+          coldChainRequested: coldShippingRequested,
+          coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
+          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies,
+        });
+        input.shippingCountry = resolveShippingRegion(input.customer.country);
+      } else if (resolvedPromoCode) {
         const [promo] = await db.select({ minOrder: promoCodes.minOrder })
           .from(promoCodes)
           .where(eq(promoCodes.id, resolvedPromoCodeRecord!.id))
           .limit(1);
-        if (!promo || Number(promo.minOrder || 0) > input.subtotal) {
+        if (!promo) {
           throw new Error("AKTIONSCODE_UNGUELTIG");
         }
+        assertPromotionMinimumOrder(Number(promo.minOrder || 0), input.subtotal);
         input.shipping = calculateAuthoritativeShipping({
           country: input.customer.country,
-          items: input.items,
+          items: trustedColdShippingItems,
           promoDescription: resolvedPromoCode.description,
-          coldChainRequested: coldShippingRequestedByWawi,
+          coldChainRequested: coldShippingRequested,
+          coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
+          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies,
+        });
+        input.shippingCountry = resolveShippingRegion(input.customer.country);
+      }
+      if (globalBenefitResolution.globalFreeShippingApplies && !isAuthenticatedWawiPickup) {
+        input.shipping = calculateAuthoritativeShipping({
+          country: input.customer.country, items: trustedColdShippingItems,
+          coldChainRequested: coldShippingRequested, freeBaseShipping: true,
+          coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
         });
         input.shippingCountry = resolveShippingRegion(input.customer.country);
       }
@@ -509,35 +683,42 @@ export const orderRouter = router({
       // mitgesendete Betrag wird ausschließlich dazu genutzt, die übrigen
       // bewusst gewährten Rabattanteile unverändert zu isolieren.
 
-        // Kühlversand darf nur einmal pro Auftrag berechnet werden. Plug&Play
-        // und fertig gemischte Nasensprays aktivieren ihn verpflichtend; ein
-        // authentifizierter WaWi-Auftrag kann ihn für andere Sendungen bewusst
-        // ergänzen. Ein bereits gewährter Gratisversand (0 €) bleibt erhalten.
-        const hasColdShippingService = coldShippingRequestedByWawi
-          || input.items.some(requiresColdChainShipping);
-        if (hasColdShippingService) {
-          (input as any)._coldShippingNote = coldShippingRequestedByWawi
-            ? "Kühlversand aktiv (manuell gewählt oder Plug&Play)"
-            : "Kühlversand aktiv (pflichtig durch Plug&Play/Nasenspray)";
-        }
-        const serverBaseShipping = calculateAuthoritativeShipping({
-          country: input.customer.country,
-          items: [],
-        });
-        const serverColdShipping = calculateAuthoritativeShipping({
-          country: input.customer.country,
-          items: input.items,
-          coldChainRequested: coldShippingRequestedByWawi,
-        });
-        if (
-          hasColdShippingService
-          && input.shipping >= serverBaseShipping
-          && Math.abs(input.shipping - serverColdShipping) > 0.02
-        ) {
-          input.shipping = serverColdShipping;
+      // Public prices were already rebuilt above; manual quotes keep their
+      // deliberate base price, but may never omit or duplicate a cold surcharge.
+      const hasColdShippingService = !isAuthenticatedWawiPickup && (coldShippingRequested || mandatoryColdShipping);
+      if (hasColdShippingService) {
+        (input as any)._coldShippingNote = mandatoryColdShipping
+          ? "Kühlversand aktiv (pflichtig durch Plug&Play/Nasenspray)"
+          : "Kühlversand aktiv (gewählt)";
+        if (isAuthenticatedWawiManualSale) {
+          input.shipping = calculateAuthoritativeShipping({
+            country: input.customer.country, items: trustedColdShippingItems,
+            promoDescription: resolvedPromoCode?.description,
+            coldChainRequested: coldShippingRequested,
+            freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies || input.freeBaseShippingRequested === true || input.shipping === 0,
+            coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
+          });
           input.shippingCountry = resolveShippingRegion(input.customer.country);
         }
+      }
 
+      // Screenshot requests are signed, server-reconstructed catalog orders.
+      // Rebuild base shipping for all combinations, including explicit free base
+      // plus promo; preserve the existing manual/public logic everywhere else.
+      if (ctx.screenshotOrder) {
+        input.shipping = calculateAuthoritativeShipping({
+          country: input.customer.country, items: trustedColdShippingItems,
+          promoDescription: resolvedPromoCode?.description, coldChainRequested: coldShippingRequested,
+          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies || input.freeBaseShippingRequested === true,
+          coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
+        });
+        input.shippingCountry = resolveShippingRegion(input.customer.country);
+      }
+
+      if (isAuthenticatedWawiPickup) {
+        input.shipping = 0;
+        input.shippingCountry = "Abholung";
+      }
         const lineSubtotal = roundMoney(input.items.reduce((sum, item) => sum + item.price * item.quantity, 0));
       if (!hasKwkRequest && Math.abs(lineSubtotal - roundMoney(input.subtotal)) > 0.02) {
         throw new Error("Bestellsumme stimmt nicht mit den Artikelpositionen überein");
@@ -548,6 +729,7 @@ export const orderRouter = router({
       // Partnerzuordnung (Code, Nummer, Rabatt oder Guthaben) schließt KWK dagegen aus.
       let kwkReferralAccount: { id: number; email: string; phone: string } | null = null;
       let kwkCreditAccountId: number | null = null;
+      let kwkSessionVersion: number | null = null;
       if (hasKwkRequest) {
         const normalizedDiscountCode = input.discountCode?.trim().toUpperCase() || "";
         let discountCodeIsPartnerCode = false;
@@ -569,11 +751,15 @@ export const orderRouter = router({
           throw new Error("KWK_NEUKUNDENRABATT_UND_GUTHABEN_NICHT_KOMBINIERBAR");
         }
         if (requestedKwkCredit > 0) {
-          const authenticatedKwk = ctx.operationsPreview?.kwkCreditAccountId?{kwkId:ctx.operationsPreview.kwkCreditAccountId}:input.kwkCreditToken ? verifyKwkToken(input.kwkCreditToken) : null;
+          // Trusted synthetic preview returns before every real write below.
+          const authenticatedKwk = ctx.operationsPreview?.kwkCreditAccountId
+            ? { kwkId: ctx.operationsPreview.kwkCreditAccountId, sessionVersion: null }
+            : input.kwkCreditToken ? await getAuthenticatedKwkFromToken(input.kwkCreditToken) : null;
           if (!authenticatedKwk) {
             throw new Error("KWK_GUTHABEN_AUTHENTIFIZIERUNG_ERFORDERLICH");
           }
           kwkCreditAccountId = authenticatedKwk.kwkId;
+          kwkSessionVersion = authenticatedKwk.sessionVersion;
         }
 
         let promoDefinition: PromoDefinition | null = null;
@@ -588,13 +774,16 @@ export const orderRouter = router({
           const now = new Date();
           const validUntil = promo.validUntil ? new Date(promo.validUntil) : null;
           if (validUntil) validUntil.setHours(23, 59, 59, 999);
-          const minimumOrder = Number(promo.minOrder || 0);
           if ((promo.validFrom && now < promo.validFrom)
             || (validUntil && now > validUntil)
-            || ((promo.maxUses || 0) > 0 && promo.currentUses >= (promo.maxUses || 0))
-            || (minimumOrder > 0 && input.subtotal < minimumOrder)) {
+            || ((promo.maxUses || 0) > 0 && promo.currentUses >= (promo.maxUses || 0))) {
             throw new Error("KWK_AKTIONSCODE_UNGUELTIG: Der allgemeine Aktionscode ist für diese Bestellung nicht gültig.");
           }
+          assertPromotionMinimumOrder(
+            Number(promo.minOrder || 0),
+            input.subtotal,
+            "KWK_AKTIONSCODE_UNGUELTIG: Der allgemeine Aktionscode ist für diese Bestellung nicht gültig.",
+          );
 
           promoDefinition = {
             discountType: promo.discountType,
@@ -640,9 +829,11 @@ export const orderRouter = router({
         });
         input.shipping = calculateAuthoritativeShipping({
           country: input.customer.country,
-          items: input.items,
+          items: trustedColdShippingItems,
           promoDescription: promoDefinition?.description,
-          coldChainRequested: coldShippingRequestedByWawi,
+          coldChainRequested: coldShippingRequested,
+          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies,
+          coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
         });
         input.shippingCountry = resolveShippingRegion(input.customer.country);
         const authoritative = calculateAuthoritativeKwkOrder({
@@ -670,7 +861,7 @@ export const orderRouter = router({
         const authoritativeWawiPricing = calculateAuthoritativeWawiManualOrder({
           subtotal: input.subtotal,
           shipping: input.shipping,
-          submittedDiscount: input.discount,
+          submittedDiscount: strictExclusiveCampaign ? submittedAutomaticGlobalDiscount : ctx.screenshotOrder && resolvedPromoCode ? authoritativePromoDiscount : input.discount,
           submittedAutomaticGlobalDiscount,
           authoritativeAutomaticGlobalDiscount: automaticGlobalDiscountAmount,
         });
@@ -756,6 +947,18 @@ export const orderRouter = router({
           percentage: undefined,
         });
       }
+      if (!isAuthenticatedWawiManualSale) {
+        // All canonical repricing is complete. Persist trusted ready-form flags,
+        // but never feed fixed cartridge flags back into option pricing.
+        const physicalForms = resolveTrustedColdShippingItems(input.items, coldShippingCatalog);
+        input.items = input.items.map((item, index) => ({ ...item,
+          isPlugPlay: physicalForms[index].isPlugPlay,
+          isNasalSpray: physicalForms[index].isNasalSpray,
+          // The billable DIY option also owns kit-component insertion. A fixed
+          // catalogue DIY item must not generate a second component kit.
+          isNasalDiySet: item.isNasalDiySet,
+        }));
+      }
       const submittedDiscountBreakdownTotal = roundMoney(
         submittedDiscountBreakdown.reduce((sum, entry) => sum + entry.amount, 0),
       );
@@ -794,10 +997,6 @@ export const orderRouter = router({
         if(await findActiveCheckoutBlock(input.customer))throw Error(CUSTOMER_ORDER_BLOCKED_CODE);
         if(kwkReferralAccount)await assertKwkNewCustomer(db,input.customer);
         if((input.kwkCreditUsed||0)>0&&kwkCreditAccountId)await assertKwkCreditAvailable(db,kwkCreditAccountId,input.kwkCreditUsed||0);
-        if(authenticatedPartner&&(input.creditUsed||0)>0){
-          if(!authenticatedSelfOrderProgram||!canRedeemShopCredit(authenticatedSelfOrderProgram))throw Error('PARTNER_GUTHABEN_PROGRAMM_AUSGESCHLOSSEN');
-          if(Number(authenticatedPartner.creditBalance||0)+0.001<(input.creditUsed||0))throw Error('PARTNER_GUTHABEN_NICHT_AUSREICHEND');
-        }
         let partnerCustomerCheck;
         if (resolvedPublicPartnerCode) {
           const pool = await getPool();
@@ -824,7 +1023,7 @@ export const orderRouter = router({
 
       // ── Hilfsfunktion: Checkout-Fehler als Backup speichern + E-Mail an Admin ──
       const saveFailedOrder = async (errorMsg: string, attemptedOrderId?: string) => {
-        if(ctx.jarvyOrder)return;
+        if(ctx.jarvyOrder || ctx.screenshotOrder)return;
         try {
           const pool = await getPool();
           if (pool) {
@@ -894,6 +1093,13 @@ export const orderRouter = router({
         throw new Error(CUSTOMER_ORDER_BLOCKED_CODE);
       }
 
+      if (ctx.screenshotOrder) {
+        const preview = {input,discountBreakdown};
+        const hash = screenshotHash({input:{...input,checkoutIdempotencyKey:undefined},discountBreakdown});
+        if (ctx.screenshotOrder.mode === 'preview') return {screenshotPreview:preview,hash};
+        if (hash !== ctx.screenshotOrder.expectedHash) throw Error('QUOTE_CHANGED');
+      }
+
       // The dedicated Jarvy endpoint uses this same validation/pricing path.
       // Preview stops before sequence allocation, stock/order writes and messages.
       if (ctx.jarvyOrder) {
@@ -951,6 +1157,7 @@ export const orderRouter = router({
           orderId = rows.rows[0].order_id;
         }
       } catch (err) {
+        if (ctx.screenshotOrder) throw Error('SCREENSHOT_ORDER_REFERENCE_UNAVAILABLE');
         console.warn('[Orders] Failed to generate sequential order ID, using fallback:', err);
       }
 
@@ -958,7 +1165,7 @@ export const orderRouter = router({
 
       // Ein bewusst übergangener Hinweis wird sofort mit der finalen Bestellnummer
       // festgeschrieben. Der Nachweis enthält keine änderbare UI-Aktion.
-      if (addressWarningNeedsConfirmation) {
+      if (addressWarningNeedsConfirmation && !ctx.screenshotOrder) {
         await persistAddressValidation({
           input: input.customer,
           result: addressValidation,
@@ -970,8 +1177,8 @@ export const orderRouter = router({
       }
 
       // ── Partner logic: validate attribution and financial authorization ──
-      let partnerCode = input.partnerCode || null;
-      let partnerNumber = input.partnerNumber || null;
+      let partnerCode = strictExclusiveCampaign ? null : input.partnerCode || null;
+      let partnerNumber = strictExclusiveCampaign ? null : input.partnerNumber || null;
       let partnerDiscountAmount = roundMoney(input.partnerDiscount || 0);
       let partnerCommissionAmount = 0;
       let creditUsed = input.creditUsed || 0;
@@ -981,7 +1188,7 @@ export const orderRouter = router({
       let partnerCommissionPercentSnapshot: number | null = resolvedPublicPartnerCode?.commissionPercent || null;
       let partnerCommissionBaseSnapshot: number | null = null;
 
-      if (authenticatedPartner) {
+      if (authenticatedPartner && !strictExclusiveCampaign) {
         if (partnerNumber && partnerNumber !== authenticatedPartner.partnerNumber) {
           throw new Error("PARTNER_GUTHABEN_PARTNER_MISMATCH");
         }
@@ -1010,15 +1217,13 @@ export const orderRouter = router({
       }
 
       // Case 2: authenticated partner self-order. The session-owned partner is
-      // the only authority for the direct discount and its zero Creator payout.
-      if (partnerNumber && authenticatedPartner) {
+      // the only authority for both direct discount and commission snapshots.
+      if (partnerNumber && authenticatedPartner && !strictExclusiveCampaign) {
         await resolvePartnerForOrder({ id: authenticatedPartner.id, code: null }, "Eigenbestellung");
         partnerProgram = authenticatedSelfOrderProgram;
-        // For Creators, the code discount plus the normal payout becomes a single
-        // direct self-order discount. No later payout/ledger commission may arise.
-        partnerCommissionPercentSnapshot = partnerProgram?.key === "creator"
-          ? 0
-          : Number(authenticatedPartner.commissionPercent || 0);
+        // Actual payout Creator conversion earns zero; explicit shop-credit
+        // programs retain their separate commission, even with a Creator key.
+        partnerCommissionPercentSnapshot = authenticatedSelfOrderTerms?.commissionPercent ?? 0;
       }
 
       if (partnerProgram) {
@@ -1046,6 +1251,7 @@ export const orderRouter = router({
         ? await db.select().from(orders).where(eq(orders.checkoutIdempotencyKey, checkoutIdempotencyKey)).limit(1)
         : await db.select().from(orders).where(eq(orders.orderId, orderId)).limit(1);
       if (existingOrder.length > 0) {
+        if (normalCheckoutKey) throw Error('ORDER_REFERENCE_CONFLICT');
         console.warn(`[Orders] Duplicate request for order ${orderId} – completing only idempotent ledger steps`);
         if (parseFloat(existingOrder[0].creditUsed || "0") > 0) {
           await redeemPartnerCreditForOrder(orderId);
@@ -1057,8 +1263,15 @@ export const orderRouter = router({
       // form one transaction. A failure in this section cannot leave a partial P4P order.
       let customerId: number | null = null;
       let customerIntegrityTrigger: "order_customer_created" | "order_customer_changed" | null = null;
-      await db.transaction(async (tx) => {
+      let persistedConfirmationData: Awaited<ReturnType<typeof readPersistedOrderMessageData>>["emailData"] | undefined;
+      const transactionResponse = await db.transaction(async (tx) => {
       const db = tx;
+      if (normalCheckoutKey) {
+        await lockCheckoutIntent(tx,normalCheckoutKey);
+        const receipt = await readCheckoutReceipt(tx,normalCheckoutKey,normalFingerprint!);
+        if (receipt) return receipt;
+      }
+      if (ctx.screenshotOrder?.mode === 'execute') await ctx.screenshotOrder.validateInTransaction(tx);
       if(ctx.jarvyOrder?.mode==='execute') {
         const actor=await db.execute(sql`SELECT id FROM users WHERE id=${ctx.user!.id} AND role='admin' FOR SHARE`);
         if(!actor.rows.length)throw new Error('JARVY_ACTOR_REVOKED');
@@ -1081,6 +1294,7 @@ export const orderRouter = router({
       // row. A token cannot be replayed for a changed record or used to update
       // a different customer after a concurrent profile edit.
       if (transactionCustomerDataChangeResolution?.kind === "matched") {
+        await db.execute(sql`LOCK TABLE customers IN SHARE MODE`);
         await db.execute(sql`
           SELECT id FROM customers
           WHERE id = ${transactionCustomerDataChangeResolution.customer.id}
@@ -1090,7 +1304,7 @@ export const orderRouter = router({
           .where(eq(customers.id, transactionCustomerDataChangeResolution.customer.id))
           .limit(1);
         const freshResolution = currentCustomer
-          ? resolveCheckoutCustomerDataChange([currentCustomer], {
+          ? resolveCheckoutCustomerDataChange(await db.select().from(customers), {
             ...input.customer,
             dhlPostNumber: input.customer.dhlPostNumber || null,
           })
@@ -1111,6 +1325,14 @@ export const orderRouter = router({
       // entstehen und die vom Browser gesendete Account-ID wird nicht vertraut.
       if (authoritativeKwkCredit > 0 && kwkCreditAccountId) {
         await assertKwkCreditAvailable(db,kwkCreditAccountId,authoritativeKwkCredit,true);
+        // Re-run the exact shared auth query AFTER the owner lock: reset/logout
+        // may have revoked the session since preflight. Never trust client IDs.
+        const lockedAuth = input.kwkCreditToken
+          ? await getAuthenticatedKwkFromToken(input.kwkCreditToken, createPartnerCreditTransactionQueryClient(query => tx.execute(query)))
+          : null;
+        if (!lockedAuth || lockedAuth.kwkId !== kwkCreditAccountId || lockedAuth.sessionVersion !== kwkSessionVersion) {
+          throw new Error("KWK_GUTHABEN_SESSION_WIDERRUFEN");
+        }
       }
 
       // KWK gilt ausschließlich für die erste Bestellung eines echten Neukunden.
@@ -1135,11 +1357,31 @@ export const orderRouter = router({
             // ── Stock check: verify all peptide items are in stock before creating order ──
       if(ctx.jarvyOrder)await db.select({id:articles.id}).from(articles).where(inArray(articles.sku,input.items.map(i=>i.shopProductId!))).orderBy(articles.id).for('update');
       const allArticlesForCheck = await db.select().from(articles).where(eq(articles.isActive, 1));
+      assertNewNasalSale(input.items, allArticlesForCheck);
+      if (ctx.screenshotOrder) {
+        // validateInTransaction locked every price/eligibility/component dependency
+        // before this point. Validate the COMPLETE sum before any stock write.
+        const plan = ctx.screenshotOrder.stockPlan;
+        if (!plan?.length || new Set(plan.map(d => d.articleId)).size !== plan.length) throw Error('QUOTE_CHANGED');
+        for (const d of plan) {
+          const a = allArticlesForCheck.find(a => a.id === d.articleId);
+          if (!a || a.sku !== d.sku || a.stock !== d.expectedStock) throw Error('QUOTE_CHANGED');
+          if (!Number.isSafeInteger(d.quantity) || d.quantity <= 0 || a.stock < d.quantity) throw Error('STOCK_UNAVAILABLE');
+        }
+      }
+      if (!isAuthenticatedWawiManualSale) {
+        for (const item of input.items) {
+          const family = allArticlesForCheck.filter(a => a.sku.toLowerCase() === item.shopProductId?.toLowerCase() || a.shopProductId?.toLowerCase() === item.shopProductId?.toLowerCase());
+          const categories = family.flatMap(a => [a.category || '',...(Array.isArray(a.categories) ? a.categories : [])]);
+          // Existing vial families are stock-led, regardless of the client type.
+          if (categories.some(c => /^(peptide|peptide.*|vials)$/i.test(c.trim()))) item.type = 'peptide';
+        }
+      }
       const outOfStockItems: string[] = [];
       const ambiguousVariantItems: string[] = [];
 
       // Smart Substitution: prüfen ob Feature aktiv ist
-      const substitutionActive = !ctx.jarvyOrder && await isSubstitutionEnabled();
+      const substitutionActive = !ctx.jarvyOrder && !ctx.screenshotOrder && await isSubstitutionEnabled();
 
       // Helper: find articles matching a shop item by direct variant SKU or canonical
       // shop product ID plus dosage. Bundle items carry the selected variant SKU; it must
@@ -1154,7 +1396,7 @@ export const orderRouter = router({
       const dosageMatches = (article: typeof allArticlesForCheck[number], dosageNorm: string): boolean =>
         !dosageNorm || getArticleDosage(article) === dosageNorm;
       const findMatchingArticles = (item: { name: string; dosage?: string; shopProductId?: string }, allArts: typeof allArticlesForCheck) => {
-        if(ctx.jarvyOrder) {
+        if(ctx.jarvyOrder || ctx.screenshotOrder) {
           const exact=allArts.filter(a=>a.sku===item.shopProductId);
           if(exact.length!==1||exact[0].name!==item.name)throw new Error('JARVY_ARTICLE_CHANGED');
           return exact;
@@ -1192,7 +1434,7 @@ export const orderRouter = router({
 
       for (let itemIdx = 0; itemIdx < input.items.length; itemIdx++) {
         const item = input.items[itemIdx];
-        if (item.type !== 'peptide') continue;
+        if (ctx.screenshotOrder || item.type !== 'peptide') continue;
         const matchingArticles = findMatchingArticles(item, allArticlesForCheck);
         // Ein leerer Stärkenwert ist bei einer Variantenfamilie fachlich nicht
         // bestimmbar. Die Bestellung wird abgebrochen, statt Bestand über alle
@@ -1251,7 +1493,7 @@ export const orderRouter = router({
           console.warn(`[Orders] Master-Admin stock override for order ${orderId}:`, { outOfStockItems, admin: ctx.user?.username, reason: overrideReason });
         } else {
           const errMsg = `Folgende Artikel sind nicht mehr verfügbar: ${outOfStockItems.join(', ')}. Bitte entferne sie aus dem Warenkorb.`;
-          console.warn(`[Orders] Stock check failed for order ${orderId}:`, outOfStockItems);
+          if (!ctx.screenshotOrder) console.warn(`[Orders] Stock check failed for order ${orderId}:`, outOfStockItems);
           await saveFailedOrder(errMsg, orderId);
           throw new Error(errMsg);
         }
@@ -1259,12 +1501,12 @@ export const orderRouter = router({
 
       // DIY-Nasenspray-Set darf nur für die zentral freigegebenen Produkte bestellt werden.
       // Der Checkout kann die Bestands- oder Produktfreigabe nicht über Namen manipulieren.
-      const diyNasalItems = input.items.filter((item) => item.isNasalDiySet === true);
-      for (const item of diyNasalItems) {
-        if (!isNasalDiySetEligible(item.shopProductId)) {
-          throw new Error(`DIY-Nasenspray-Set ist für ${item.name} nicht verfügbar`);
-        }
-      }
+      // Exact variant SKUs resolve through the eligible family; fixed complete
+      // DIY inventory must not acquire a second component kit.
+      const diyNasalItems = ctx.screenshotOrder ? [] : normalizePublicCheckoutPricingOptions(input.items, allArticlesForCheck).filter(item => item.isNasalDiySet === true);
+      const diyBacArticle = diyNasalItems.length ? resolveNasalBacComponent(await db.select().from(articles)) : undefined;
+      const paidDiyBacItems = diyBacArticle ? input.items.filter(i => !i.isFreeGift && [diyBacArticle.sku, diyBacArticle.shopProductId].some(ref => ref?.toLowerCase() === i.shopProductId?.toLowerCase())) : [];
+      const diyBacDemand = [...diyNasalItems, ...paidDiyBacItems].reduce((sum, item) => sum + item.quantity, 0);
 
       // P4P receives an additional customer-facing reference only once the stock
       // check succeeded. It never replaces the canonical WaWi order ID.
@@ -1278,18 +1520,48 @@ export const orderRouter = router({
         externalOrderReference = `P4P-${String(referenceNumber)}`;
       }
 
+      // Lock only the actual inventory plan, consistently by article id, including
+      // substitution and already catalogued BAC/DIY components. No whole-shop lock.
+      const plannedIds=new Set<number>();
+      input.items.forEach((item,index) => {
+        if (ctx.screenshotOrder) return;
+        if (item.type === 'peptide') {
+          const sub=substitutionMap.get(index);
+          if(sub?.possible)sub.components.forEach(c => plannedIds.add(c.articleId));
+          else findMatchingArticles(item,allArticlesForCheck).forEach(a => plannedIds.add(a.id));
+        }
+        if(diyBacArticle) plannedIds.add(diyBacArticle.id);
+      });
+      const lockedInventory=plannedIds.size ? await db.select().from(articles).where(inArray(articles.id,[...plannedIds].sort((a,b)=>a-b))).orderBy(articles.id).for('update') : [];
+      lockedInventory.forEach(fresh => {const a=allArticlesForCheck.find(a=>a.id===fresh.id);if(a)a.stock=fresh.stock;});
+      // A concurrent catalogue edit cannot relabel the now-locked selected vial
+      // as ready/prepared between the initial guard and the stock write.
+      if (!ctx.screenshotOrder) assertNewNasalSale(input.items, await db.select().from(articles));
+      if (diyBacArticle) {
+        const fresh = resolveNasalBacComponent(await db.select().from(articles));
+        if (fresh.id !== diyBacArticle.id) throw Error('COMPONENT_INVENTORY_UNAVAILABLE');
+        if (fresh.stock < diyBacDemand && !stockOverrideAuthorized) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
+      }
+      // Dedicated screenshot aggregate: every physical row exactly once, all
+      // billable forms/types and tracked native components, same stock journal.
+      if (ctx.screenshotOrder) {
+        for (const d of ctx.screenshotOrder.stockPlan) {
+          await applyStockMovement(db, { articleId:d.articleId, sku:d.sku, expectedStock:d.expectedStock,
+            change:-d.quantity, type:'verkauf', reason:`Screenshot-Bestandsabzug für Bestellung ${orderId}`, orderId, actor:'system' });
+        }
+      }
       // ── Stock deduction: reduce stock for all ordered peptide items ──
       // Bei Substitution: Bestand der Ersatz-Varianten abziehen, nicht der bestellten Variante
       for (let itemIdx = 0; itemIdx < input.items.length; itemIdx++) {
         const item = input.items[itemIdx];
-        if (item.type !== 'peptide') continue;
+        if (ctx.screenshotOrder || item.type !== 'peptide' || paidDiyBacItems.includes(item)) continue;
 
         const sub = substitutionMap.get(itemIdx);
         if (sub && sub.possible) {
           // Substitution: Bestand der Ersatz-Varianten abziehen
           for (const comp of sub.components) {
             const article = allArticlesForCheck.find(a => a.id === comp.articleId);
-            if (!article) continue;
+            if (!article) throw Error('ORDER_STOCK_COMPONENT_MISSING');
             const newStock = (article.stock ?? 0) - comp.quantity;
             await applyStockMovement(db,{articleId:article.id,sku:article.sku,expectedStock:article.stock??0,change:-comp.quantity,type:'verkauf',reason:`Smart Substitution für Bestellung ${orderId}: ${sub.internalNote}`,orderId,actor:'system'});
 
@@ -1307,10 +1579,19 @@ export const orderRouter = router({
               await applyStockMovement(db,{articleId:article.id,sku:article.sku,expectedStock:article.stock??0,change:-deduct,type:'verkauf',reason:`Bestandsabzug für Bestellung ${orderId}`,orderId,actor:'system',...(ctx.jarvyOrder?{expectedPrice:item.price}:{})});
               article.stock=newStock;
               remainingToDeduct -= deduct;
-              console.log(`[Orders] Stock deducted: ${article.name} ${newStock+deduct} → ${newStock} (order ${orderId})`);
+              if (!ctx.screenshotOrder) console.log(`[Orders] Stock deducted: ${article.name} ${newStock+deduct} → ${newStock} (order ${orderId})`);
             }
           }
+          if (remainingToDeduct > 0 && !stockOverrideAuthorized) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
         }
+      }
+      // One summed BAC movement, including separately purchased BAC on DIY orders.
+      // All other legacy accessory/free-gift stock policies remain untouched.
+      if (diyBacArticle) {
+        const fresh = resolveNasalBacComponent(await db.select().from(articles));
+        const deduct = Math.min(diyBacDemand, fresh.stock);
+        if (deduct > 0) await applyStockMovement(db, { articleId: fresh.id, sku: fresh.sku, expectedStock: fresh.stock,
+          change: -deduct, type: 'verkauf', reason: `DIY-Nasenspray-Set/BAC für Bestellung ${orderId}`, orderId, actor: 'system' });
       }
 
       // ── Substitutions-Notiz in Bestellnotiz speichern (intern, für WaWi) ──
@@ -1369,6 +1650,7 @@ export const orderRouter = router({
         creditUsed: creditUsed.toFixed(2),
         kwkCreditUsed: (input.kwkCreditUsed || 0).toFixed(2),
         kwkCreditRequested: (input.kwkCreditUsed || 0).toFixed(2),
+        kwkCreditOwnerId: authoritativeKwkCredit > 0 ? kwkCreditAccountId : null,
         qrCampaignId: qrAttribution?.campaignId ?? null,
         qrAttributionToken: qrAttribution?.attributionToken ?? null,
         qrCode: qrAttribution?.shortCode ?? null,
@@ -1408,26 +1690,10 @@ export const orderRouter = router({
       }
 
       if (authoritativeKwkCredit > 0 && kwkCreditAccountId) {
-        await db.execute(sql`
-          INSERT INTO kwk_ledger (kwk_id, order_id, amount, type, status, note, created_by)
-          VALUES (${kwkCreditAccountId}, ${orderId}, ${(-authoritativeKwkCredit).toFixed(2)},
-                  'redeemed', 'confirmed', ${`Guthaben eingelöst bei Bestellung ${orderId}`}, 'system')
-        `);
-        await db.execute(sql`
-          UPDATE kwk_accounts
-          SET credit_available = (
-                SELECT COALESCE(SUM(CASE
-                  WHEN type IN ('credit_released','redeemed','cancelled','refund','manual_correction')
-                   AND status='confirmed' THEN amount ELSE 0 END), 0)
-                FROM kwk_ledger WHERE kwk_id=${kwkCreditAccountId}
-              ),
-              credit_redeemed = (
-                SELECT COALESCE(SUM(ABS(amount)), 0) FROM kwk_ledger
-                WHERE kwk_id=${kwkCreditAccountId} AND type='redeemed' AND status='confirmed'
-              ),
-              updated_at=NOW()
-          WHERE id=${kwkCreditAccountId}
-        `);
+        await redeemCreditInTransaction(
+          kwkCreditAccountId, orderId, authoritativeKwkCredit,
+          createPartnerCreditTransactionQueryClient(query => tx.execute(query)),
+        );
       }
 
       // Insert order items. If a client omitted the selected dosage, recover it first
@@ -1465,54 +1731,28 @@ export const orderRouter = router({
           type: item.type,
           price: item.price.toFixed(2),
           quantity: item.quantity,
-          // Nasenspray- und Plug&Play-Flag speichern (für WaWi-Anzeige)
-          isNasalSpray: item.isNasalSpray === true ||
-            item.name.toLowerCase().includes('[nasenspray]') ||
-            item.name.toLowerCase().includes('nasenspray'),
+          ...(ctx.screenshotOrder ? {articleId: item.isFreeGift ? null : allArticlesForCheck.find(a=>a.sku===item.shopProductId)?.id ?? null} : {}),
+          // New-sale form flags never infer a ready spray from an accessory name.
+          isNasalSpray: item.isNasalSpray === true,
           isNasalDiySet: item.isNasalDiySet === true,
-          isPlugPlay: item.isPlugPlay === true ||
+          isPlugPlay: ctx.screenshotOrder ? item.isPlugPlay === true : item.isPlugPlay === true ||
             item.name.toLowerCase().includes('[plug&play') ||
             item.name.toLowerCase().includes('plug&play patrone'),
         });
       }
 
-      // ── Nasenspray: automatisch BAC Wasser 10ml (0€) hinzufügen und Bestand abziehen ──
-      // Erkennung über isNasalSpray-Flag (primär) oder Name-Fallback (Legacy)
-      const nasalSprayCount = input.items.filter(i =>
-        i.isNasalDiySet !== true && (
-          i.isNasalSpray === true ||
-          i.name.toLowerCase().includes('[nasenspray]') ||
-          i.name.toLowerCase().includes('nasenspray')
-        )
-      ).length;
-      if (nasalSprayCount > 0) {
-        const [bacWasser10ml] = await db.select().from(articles)
-          .where(eq(articles.shopProductId, 'bac-wasser'))
-          .limit(1);
-        const bacArticleId = bacWasser10ml?.id ?? null;
-        // Als 0€-Position in die Bestellung einfügen
-        await db.insert(orderItems).values({
-          orderId: orderId,
-          name: 'BAC Wasser 10ml (GRATIS)',
-          dosage: null,
-          variant: '10ml',
-          type: 'accessory',
-          price: '0.00',
-          quantity: nasalSprayCount,
-          articleId: bacArticleId,
-        });
-        // Bestand abziehen
-        if (bacWasser10ml && (bacWasser10ml.stock ?? 0) > 0) {
-          const deduct = Math.min(nasalSprayCount, bacWasser10ml.stock ?? 0);
-          const newStock = (bacWasser10ml.stock ?? 0) - deduct;
-            await applyStockMovement(db,{articleId:bacWasser10ml.id,sku:bacWasser10ml.sku,expectedStock:bacWasser10ml.stock??0,change:-deduct,type:'verkauf',reason:`Automatischer Abzug: Nasenspray-Bestellung ${orderId}`,orderId,actor:'system'});
-
-          console.log(`[Orders] BAC Wasser 10ml Bestand abgezogen: ${bacWasser10ml.stock} → ${newStock} (${nasalSprayCount}x Nasenspray, order ${orderId})`);
-        } else {
-          console.warn(`[Orders] BAC Wasser 10ml nicht gefunden oder kein Bestand für Nasenspray-Bestellung ${orderId}`);
+      if (ctx.screenshotOrder) {
+        // The plan already deducted tracked components. Persist transparent kit
+        // lines only; legacy nasal loops are suppressed for this route.
+        for (const line of ctx.screenshotOrder.componentLines) {
+          await db.insert(orderItems).values({ orderId, name:line.name, dosage:null, variant:line.variant,
+            type:'accessory', price:'0.00', quantity:line.quantity, articleId:line.articleId,
+            isNasalDiySet:line.isNasalDiySet });
         }
       }
 
+      // New nasal sales are unprepared DIY only. No legacy name/flag can insert
+      // a ready spray's automatic 10 ml BAC line. Historical rows stay untouched.
       // ── DIY-Nasenspray-Set: enthaltene Komponenten als transparente Bestellpositionen ──
       // BAC Wasser 10 ml ist bestandsgeführt; die weiteren Komponenten sind sichtbar,
       // bis sie als eigene WaWi-Artikel mit SKU und Bestand angelegt werden.
@@ -1520,9 +1760,7 @@ export const orderRouter = router({
         for (const component of NASAL_DIY_SET_COMPONENTS) {
           let componentArticle: typeof articles.$inferSelect | undefined;
           if (component.inventoryTracked) {
-            [componentArticle] = await db.select().from(articles)
-              .where(eq(articles.shopProductId, component.articleShopProductId))
-              .limit(1);
+            componentArticle = resolveNasalBacComponent(await db.select().from(articles), component.articleShopProductId);
           }
           await db.insert(orderItems).values({
             orderId,
@@ -1536,12 +1774,7 @@ export const orderRouter = router({
             isNasalDiySet: true,
           });
 
-          if (componentArticle && (componentArticle.stock ?? 0) > 0) {
-            const deduct = Math.min(item.quantity, componentArticle.stock ?? 0);
-            const newStock = (componentArticle.stock ?? 0) - deduct;
-            await applyStockMovement(db,{articleId:componentArticle.id,sku:componentArticle.sku,expectedStock:componentArticle.stock??0,change:-deduct,type:'verkauf',reason:`DIY-Nasenspray-Set für Bestellung ${orderId}`,orderId,actor:'system'});
-
-          }
+          // Tracked BAC demand was already summed, validated and booked once above.
         }
       }
 
@@ -1601,9 +1834,10 @@ export const orderRouter = router({
 
       if (isAuthenticatedWawiManualSale && input.existingCustomerId) {
         const [found] = await db.select().from(customers).where(eq(customers.id, input.existingCustomerId));
+        if (!found) throw new Error("Kunde nicht gefunden");
         if (found) {
           existingCustomer = found;
-          console.log(`[Customers] Using manually matched customer ID=${input.existingCustomerId} (${found.name})`);
+          if (!ctx.screenshotOrder) console.log(`[Customers] Using manually matched customer ID=${input.existingCustomerId} (${found.name})`);
         }
       } else if (transactionCustomerDataChangeResolution?.kind === "matched") {
         existingCustomer = transactionCustomerDataChangeResolution.customer;
@@ -1628,12 +1862,8 @@ export const orderRouter = router({
           ? transactionCustomerDataChangeResolution
           : null;
         if (confirmedPublicChange) {
-          await db.update(customers)
-            .set({
-              ...toCustomerUpdateFromSnapshot(confirmedPublicChange.submittedSnapshot),
-              communicationLanguage,
-            })
-            .where(eq(customers.id, existingCustomer.id));
+          // A guest confirmation proves only consent to this order snapshot.
+          // Knowledge of an email/phone is never profile-write authorization.
           await persistConfirmedCustomerDataChange(db, {
             customerId: existingCustomer.id,
             orderId,
@@ -1642,14 +1872,14 @@ export const orderRouter = router({
             submittedSnapshot: confirmedPublicChange.submittedSnapshot,
             changedFields: confirmedPublicChange.changedFields,
           });
-          customerIntegrityTrigger = "order_customer_changed";
-          console.log(`[CustomerDataChange] Confirmed checkout update for customer #${existingCustomer.customerNumber} in order ${orderId}`);
-        } else if (isAuthenticatedWawiManualSale && !ctx.jarvyOrder) {
+          console.log(`[CustomerDataChange] Confirmed order snapshot recorded in order ${orderId}; profile unchanged`);
+        } else if (isAuthenticatedWawiManualSale && !ctx.jarvyOrder && !ctx.screenshotOrder) {
           // The established authenticated WaWi workflow remains unchanged. The
           // public shop path above is deliberately the only changed behavior.
+          const addressBoundOptionalFields = resolveAddressBoundOptionalFields(existingCustomer, input.customer);
           const manuallyChanged = getChangedCustomerDataFields(
             toCustomerDataSnapshot(existingCustomer),
-            toCustomerDataSnapshot({ ...input.customer, dhlPostNumber: input.customer.dhlPostNumber || null }),
+            toCustomerDataSnapshot({ ...input.customer, ...addressBoundOptionalFields }),
           ).length > 0;
           await db.update(customers).set({
             name: fullName,
@@ -1657,24 +1887,23 @@ export const orderRouter = router({
             lastName: input.customer.lastName,
             phone: customerPhone || existingCustomer.phone,
             email: customerEmail || existingCustomer.email,
-            company: input.customer.deliveryType === "packstation" ? existingCustomer.company : (input.customer.company || existingCustomer.company),
+            company: input.customer.deliveryType === "packstation" || input.customer.deliveryType === "postfiliale"
+              ? null : (addressBoundOptionalFields.company || null),
             street: input.customer.street,
             houseNumber: input.customer.houseNumber,
             zip: (input.customer.zip ?? "").trim(),
             city: input.customer.city,
             country: input.customer.country,
-            dhlPostNumber: input.customer.dhlPostNumber || existingCustomer.dhlPostNumber,
+            dhlPostNumber: addressBoundOptionalFields.dhlPostNumber || null,
             communicationLanguage,
             updatedAt: new Date(),
           }).where(eq(customers.id, existingCustomer.id));
           customerIntegrityTrigger = manuallyChanged ? "order_customer_changed" : null;
         } else {
-          // A shop customer can choose the communication language independently
-          // from address/contact changes. It is never inferred from the URL later.
-          await db.update(customers).set({ communicationLanguage, updatedAt: new Date() })
-            .where(eq(customers.id, existingCustomer.id));
+          // Guest language/address preferences belong to the new order only.
+          // Even a no-change checkout cannot alter an existing profile.
         }
-        console.log(`[Customers] Linked order ${orderId} to existing customer #${existingCustomer.customerNumber} (${fullName})`);
+        if (!ctx.screenshotOrder) console.log(`[Customers] Linked order ${orderId} to existing customer #${existingCustomer.customerNumber} (${fullName})`);
       } else {
           // Generate next customer number (starting at 1210)
           const nextNum = await nextCustomerNumber(db);
@@ -1713,31 +1942,60 @@ export const orderRouter = router({
 
           customerId = newCustomer.id;
           customerIntegrityTrigger = "order_customer_created";
-          console.log(`[Customers] Created new customer #${nextNum} (${fullName}) for order ${orderId}`);
+          if (!ctx.screenshotOrder) console.log(`[Customers] Created new customer #${nextNum} (${fullName}) for order ${orderId}`);
       }
 
       // Link order to customer
       if (customerId) {
         await db.update(orders).set({ customerId }).where(eq(orders.orderId, orderId));
-        if (customerIntegrityTrigger) {
-          try {
-            await queueCustomerDuplicateReview(customerId, customerIntegrityTrigger, "order.create");
-          } catch (error) {
-            console.warn("[Customer Integrity] Prüfung nach Bestell-Kundenabgleich fehlgeschlagen (nicht blockierend):", error);
-          }
-        }
+
       }
 
       // NOTE: Communication log is written AFTER successful email send (see below)
       // Do NOT log here to avoid false-positive idempotency check
 
-      });
-
-      // This must run after the persistence transaction commits. Derived CRM
-      // fields are recalculated only from directly assigned, active orders.
-      if (customerId) {
-        await refreshCustomerOrderMetrics(customerId);
+      // Final locked entitlement/balance check and redemption share the order,
+      // stock and customer transaction. Any rejection rolls all of them back.
+      if (creditUsed > 0) {
+        await redeemPartnerCreditInTransaction(
+          orderId,
+          createPartnerCreditTransactionQueryClient(query => tx.execute(query)),
+        );
       }
+
+      // Materialize final written rows inside the original transaction, after all writes.
+      const persistedMessage = await readPersistedOrderMessageData(tx, orderId);
+      persistedConfirmationData = persistedMessage.emailData;
+      const response = {
+        ...(ctx.screenshotOrder ? {screenshotOrder: true, screenshotActorId:ctx.user!.id, screenshotDraftId:ctx.screenshotOrder.mode==='execute'?ctx.screenshotOrder.draftId:null, orderSnapshot: {...persistedMessage.orderSnapshot, customer: persistedMessage.emailData.customer, customerId, paymentMethod:input.paymentMethod}} : {}),
+        ...(!ctx.screenshotOrder ? {orderSnapshot: persistedMessage.orderSnapshot} : {}),
+        success:true,orderId,paymentInstructions:null,externalOrderReference:externalOrderReference || undefined,
+        subtotal:input.subtotal,discount:input.discount,kwkDiscount:input.kwkDiscount || 0,
+        kwkCreditUsed:input.kwkCreditUsed || 0,shipping:input.shipping,total:input.total,
+      };
+      if (normalCheckoutKey) await persistCheckoutReceipt(tx,normalCheckoutKey,normalFingerprint!,response);
+      await queueOrderTask(tx,orderId,'customer_metrics');
+      if (customerIntegrityTrigger && !ctx.screenshotOrder) await queueOrderTask(tx,orderId,'customer_duplicate_review');
+      await queueOrderTask(tx,orderId,'payment_instructions');
+      if (shouldSendConfirmation) await queueOrderTask(tx,orderId,'order_confirmation');
+      if (ctx.screenshotOrder && addressWarningNeedsConfirmation) await queueOrderTask(tx,orderId,'screenshot_address_evidence');
+      return response;
+      });
+      // Another concurrent attempt committed the receipt: no second communication.
+      if (transactionResponse.orderId !== orderId) return transactionResponse;
+      // Screenshot checks must complete before any write, including the standalone
+      // address evidence service. Recording evidence is post-commit and never email.
+      if (ctx.screenshotOrder && addressWarningNeedsConfirmation) {
+        await runOrderTask(db,orderId,'screenshot_address_evidence',async () => {
+          await persistAddressValidation({input:input.customer,result:addressValidation,context:'manual_order',orderId,customerId,overrideConfirmed:true,confirmedBy:ctx.user?.username || 'admin'});
+        });
+      }
+      await runOrderTask(db,orderId,'customer_metrics',async () => {
+        if (customerId) await refreshCustomerOrderMetrics(customerId);
+      });
+      await runOrderTask(db,orderId,'customer_duplicate_review',async () => {
+        if (customerId && customerIntegrityTrigger) await queueCustomerDuplicateReview(customerId,customerIntegrityTrigger,'order.create');
+      });
 
       // Nach Kundenverknüpfung wird der bereits gesicherte Nachweis zusätzlich der
       // Kundenakte zugeordnet, ohne seinen Inhalt oder seine Bestätigung zu verändern.
@@ -1750,44 +2008,12 @@ export const orderRouter = router({
         }
       }
 
-      // Der Guthabeneinsatz wird erst nach vollständiger Bestellpersistenz gebucht.
-      // Der zentrale Service sperrt den Partnerdatensatz und verhindert Doppelbuchungen.
-      if (creditUsed > 0) {
-        await redeemPartnerCreditForOrder(orderId);
-      }
-
-      // Log new order
-      const { generateSKUFromName: _logSku } = await import("./articleCodes.js");
-      const itemList = input.items.map(i => `${i.quantity}x ${_logSku(i.name, i.dosage || i.variant)}`).join(", ");
-      console.log(`[Orders] New order: ${orderId} – ${input.total.toFixed(2)} EUR – ${input.customer.firstName} ${input.customer.lastName} – ${itemList}`);
-
-      // The shared CRM service sends, archives and protects the confirmation with
-      // a Resend idempotency key. Do not add a second order-router log entry here.
-      if (shouldSendConfirmation) {
-        try {
-          const emailSent = await sendOrderConfirmationEmail({
-            orderId: orderId,
-            communicationLanguage,
-            storeKey: input.storeKey,
-            externalOrderReference,
-            customer: input.customer,
-            items: input.items.map(i => ({ ...i, dosage: i.dosage || null, variant: i.variant || null })),
-            subtotal: input.subtotal,
-            discount: input.discount,
-            discountCode: input.discountCode,
-            shipping: input.shipping,
-            total: input.total,
-            paymentMethod: input.paymentMethod,
-          });
-          if (!emailSent) {
-            console.warn(`[Orders] Confirmation email was not accepted for ${orderId}; failure is stored in the CRM communication record`);
-          }
-        } catch (err) {
-          console.warn("[Orders] Failed to send confirmation email:", err);
-        }
-      } else {
-        console.info(`[Orders] Manual order confirmation intentionally not sent for ${orderId}`);
-      }
+      // Only the durable claim holder invokes the normal automatic shop confirmation.
+      if (shouldSendConfirmation) await runOrderTask(db,orderId,'order_confirmation',async () => {
+        if (!persistedConfirmationData) throw Error('ORDER_CONFIRMATION_SNAPSHOT_MISSING');
+        const accepted = await sendOrderConfirmationEmail(persistedConfirmationData);
+        if (!accepted) throw Error('ORDER_CONFIRMATION_NOT_ACCEPTED');
+      },true);
 
       // Admin-Benachrichtigung deaktiviert:
       // Pakko erhält bereits eine BCC-Kopie der Bestellbestätigung (mit IBAN/Zahlungsinfos).
@@ -1797,20 +2023,8 @@ export const orderRouter = router({
       // Bank transfer is always returned after a successful order, including
       // optional direct/card payments. It is the reliable fallback if a payment
       // link or card transaction cannot be processed.
-      const paymentInstructions = await getReleasedBankTransferInstructions();
-
-      return {
-        success: true,
-        orderId,
-        paymentInstructions,
-        externalOrderReference: externalOrderReference || undefined,
-        subtotal: input.subtotal,
-        discount: input.discount,
-        kwkDiscount: input.kwkDiscount || 0,
-        kwkCreditUsed: input.kwkCreditUsed || 0,
-        shipping: input.shipping,
-        total: input.total,
-      };
+      const paymentInstructions = await runOrderTask(db,orderId,'payment_instructions',getReleasedBankTransferInstructions);
+      return { ...transactionResponse, paymentInstructions };
       } finally {
         if (p4pLockClient) {
           try {
@@ -1823,7 +2037,7 @@ export const orderRouter = router({
     }),
 
   // ADMIN: List all orders with items
-  list: adminProcedure
+  list: scopedOperationsReadProcedure
     .input(z.object({
       status: z.enum(["alle", "offen", "bezahlt", "gepackt", "versendet", "zugestellt", "abgeholt", "storniert"]).optional(),
       search: z.string().optional(),
@@ -1857,11 +2071,20 @@ export const orderRouter = router({
         );
       }
       const personalPromoAssignments = await getPersonalPromoAssignmentsForOrderIds(orderIds);
+      const communicationPhones = await getEffectiveCommunicationPhonesForOrders(
+        filteredOrders.map((order) => ({ orderId: order.orderId, phone: order.phone })),
+      );
+      const dhlLabelLifecycle = await getDhlLabelLifecycleForOrders(filteredOrders
+        .filter((order) => order.trackingCarrier === "DHL" || order.trackingCarrier === "DHL_PENDING")
+        .map((order) => order.orderId));
 
       // Combine. Die Datenbankabfrage schließt große Labeldaten vollständig aus.
       // Für vorhandene DHL-Labels wird nur eine kurze, geschützte Abrufroute geliefert.
+      const integrityIssues = await getOrderIntegrityIssues(db, orderIds);
       const result = filteredOrders.map(o => ({
         ...o,
+        integrityIssues: integrityIssues.get(o.orderId) ?? [],
+        dhlLabelLifecycle: dhlLabelLifecycle.get(o.orderId) ?? null,
         // Labels werden ausschließlich über eine kurze, geschützte Abrufroute
         // geliefert. Das gilt für DHL-PDFs und extern hochgeladene Labels gleich.
         shippingLabelUrl: o.hasShippingLabel
@@ -1877,6 +2100,9 @@ export const orderRouter = router({
         creditUsed: parseFloat(o.creditUsed ?? "0"),
         kwkCreditUsed: parseFloat(o.kwkCreditUsed ?? "0"),
         kwkCreditRequested: parseFloat(o.kwkCreditRequested ?? "0"),
+        effectiveCommunicationPhone: communicationPhones.get(o.orderId)?.effectivePhone || o.phone,
+        communicationPhoneSource: communicationPhones.get(o.orderId)?.source || "order_snapshot",
+        communicationPhoneLatestEventId: communicationPhones.get(o.orderId)?.latestEventId ?? null,
         personalPromoCodes: personalPromoAssignments.get(o.orderId) ?? [],
         items: items
           .filter(i => i.orderId === o.orderId)
@@ -1890,7 +2116,7 @@ export const orderRouter = router({
     }),
 
   // ADMIN: Get single order with items
-  get: adminProcedure
+  get: scopedOperationsReadProcedure
     .input(z.object({ orderId: z.string() }))
     .query(async ({ input }) => {
       const db = await getDb();
@@ -1904,9 +2130,15 @@ export const orderRouter = router({
 
       const items = await db.select().from(orderItems).where(eq(orderItems.orderId, order.orderId));
       const personalPromoAssignments = await getPersonalPromoAssignmentsForOrderIds([order.orderId]);
+      const communicationPhone = await getEffectiveCommunicationPhone(order.orderId);
+      const dhlLabelLifecycle = await getDhlLabelLifecycleForOrders(
+        order.trackingCarrier === "DHL" || order.trackingCarrier === "DHL_PENDING" ? [order.orderId] : [],
+      );
 
       return {
         ...order,
+        integrityIssues: (await getOrderIntegrityIssues(db, [order.orderId])).get(order.orderId) ?? [],
+        dhlLabelLifecycle: dhlLabelLifecycle.get(order.orderId) ?? null,
         subtotal: parseFloat(order.subtotal),
         discount: parseFloat(order.discount),
         discountBreakdown: order.discountBreakdown || [],
@@ -1917,9 +2149,43 @@ export const orderRouter = router({
         creditUsed: parseFloat(order.creditUsed ?? "0"),
         kwkCreditUsed: parseFloat(order.kwkCreditUsed ?? "0"),
         kwkCreditRequested: parseFloat(order.kwkCreditRequested ?? "0"),
+        effectiveCommunicationPhone: communicationPhone.effectivePhone,
+        communicationPhoneSource: communicationPhone.source,
+        communicationPhoneLatestEventId: communicationPhone.latestEventId,
         personalPromoCodes: personalPromoAssignments.get(order.orderId) ?? [],
         items: items.map(i => ({ ...i, price: parseFloat(i.price) })),
       };
+    }),
+
+  // Recipient-only, explicit admin correction. Preview never changes customer or order.
+  customerAddressCorrectionPreview: adminProcedure
+    .use(({ ctx, next }) => { ctx.res.setHeader('Cache-Control', 'private, no-store'); ctx.res.setHeader('Pragma', 'no-cache'); return next(); })
+    .input(z.object({ orderId: z.string().trim().min(1).max(50) }).strict())
+    .query(({ input, ctx }) => previewCustomerOrderRecipient(input.orderId, ctx.user)),
+  applyCustomerAddressCorrection: adminProcedure
+    .use(({ ctx, next }) => { ctx.res.setHeader('Cache-Control', 'private, no-store'); ctx.res.setHeader('Pragma', 'no-cache'); return next(); })
+    .input(z.object({ orderId: z.string().trim().min(1).max(50), previewToken: z.string().min(80).max(16384) }).strict())
+    .mutation(({ input, ctx }) => applyCustomerOrderRecipientCorrection(input.orderId, input.previewToken, ctx.user)),
+
+  checkoutStatus: publicProcedure.input(z.object({
+    checkoutIdempotencyKey:z.string().regex(/^[a-f0-9]{64}$/),
+    payloadFingerprint:z.string().regex(/^[a-f0-9]{64}$/),
+  })).query(async ({input}) => {
+    const db=await getDb(); if(!db) throw Error('Database not available');
+    const [receipt]=resultRows(await db.execute(sql`SELECT order_id FROM priority_checkout_receipts WHERE intent_key=${input.checkoutIdempotencyKey} AND payload_fingerprint=${input.payloadFingerprint}`));
+    return receipt ? {state:'committed' as const,orderId:receipt.order_id} : {state:'not_found' as const};
+  }),
+  cancel: scopedOrderCleanupProcedure.input(z.object({orderId:z.string(),restock:z.boolean(),reason:z.string().trim().min(5).max(500)}))
+    .mutation(async ({input,ctx}) => {
+      const db=await getDb(); if(!db) throw Error('Database not available');
+      return db.transaction(async tx => {
+        const order=await lockOrder(tx,input.orderId);
+        const units=input.restock ? await returnOrderStock(tx,order,input.reason,ctx.user?.username || 'Admin') : 0;
+        await tx.update(orders).set({status:'storniert',cancelledAt:order.cancelledAt || new Date(),updatedAt:new Date()}).where(eq(orders.orderId,input.orderId));
+        const finances=await reverseOrderFinancesInTransaction(tx,input.orderId);
+        await recordOrderAction(tx,input.orderId,input.restock ? 'cancel_restock' : 'cancel_no_restock',input.reason,ctx.user?.username || 'Admin',units);
+        return {success:true,restoredStock:units,financialRepairRequired:finances.repairRequired};
+      });
     }),
 
   // ADMIN: Update order status
@@ -1947,31 +2213,37 @@ export const orderRouter = router({
       if (input.status === "storniert") updateData.cancelledAt = now;
       if (input.internalNote !== undefined) updateData.internalNote = input.internalNote;
 
-      await db.update(orders).set(updateData).where(eq(orders.orderId, input.orderId));
+      let financialRepairRequired = await db.transaction(async tx => {
+        const previous=await lockOrder(tx,input.orderId);
+        if (previous.status === 'storniert' && input.status !== 'storniert') {
+          const [obligation]=resultRows(await tx.execute(sql`SELECT EXISTS(SELECT 1 FROM priority_stock_returns WHERE order_id=${input.orderId}) OR EXISTS(SELECT 1 FROM priority_order_tasks WHERE order_id=${input.orderId} AND task='financial_cancellation') OR EXISTS(SELECT 1 FROM partner_transactions WHERE order_id=${input.orderId}) OR EXISTS(SELECT 1 FROM kwk_ledger WHERE order_id=${input.orderId}) AS blocked`));
+          if(obligation?.blocked) throw Error('ORDER_CANCELLED_REOPEN_REVIEW_REQUIRED');
+        }
+        // Preserve immutable event timestamps on repeated status confirmation.
+        if (previous.paidAt && input.status === 'bezahlt') updateData.paidAt=previous.paidAt;
+        if (previous.shippedAt && input.status === 'versendet') updateData.shippedAt=previous.shippedAt;
+        if (previous.cancelledAt && input.status === 'storniert') updateData.cancelledAt=previous.cancelledAt;
+        await tx.update(orders).set(updateData).where(eq(orders.orderId,input.orderId));
+        if (input.status === 'storniert') return (await reverseOrderFinancesInTransaction(tx,input.orderId)).repairRequired;
+        if (isFinanciallyPaidStatus(input.status)) await queueOrderTask(tx,input.orderId,`financial_status_${input.status}`);
+        return false;
+      });
 
       // Partnerprovision benötigt bestätigte Zahlung UND Versand; KWK bleibt zahlungsgebunden.
       // Jeder spätere Versand-/Zustellstatus wiederholt die idempotente Prüfung.
-      const [updatedFinancialOrder] = isFinanciallyPaidStatus(input.status)
-        ? await db.select({ paidAt: orders.paidAt }).from(orders).where(eq(orders.orderId, input.orderId)).limit(1)
-        : [null];
-      if (updatedFinancialOrder?.paidAt) {
-        const creditResult = await bookPaidPartnerCommission(input.orderId);
-        console.log(`[Partners] Prüfung Zahlung und Versand ${input.orderId}: ${creditResult.reason} (${creditResult.amount.toFixed(2)} €)`);
-        await releaseKwkCreditForPaidOrder(input.orderId);
-      }
-
-      if (input.status === "storniert") {
-        const reversal = await reversePartnerFinancialEntriesForCancelledOrder(input.orderId);
-        console.log(`[Partners] Stornogegenbuchung ${input.orderId}: ${reversal.reason} (${reversal.reversed.toFixed(2)} €)`);
-      }
-
-      // KWK-Guthaben entfernen bei Storno
-      if (input.status === "storniert") {
-        try {
-          const { cancelCredit } = await import('./kwkService.js');
-          await cancelCredit(input.orderId);
-        } catch (kwkErr) {
-          console.warn('[KWK] cancelCredit failed (non-fatal):', kwkErr);
+      if (isFinanciallyPaidStatus(input.status)) {
+        const completed = await runOrderTask(db,input.orderId,`financial_status_${input.status}`,async () => {
+          const [order] = await db.select({paidAt:orders.paidAt}).from(orders).where(eq(orders.orderId,input.orderId));
+          if (order?.paidAt) {
+            await bookPaidPartnerCommission(input.orderId);
+            await releaseKwkCreditForPaidOrder(input.orderId);
+          }
+          return true;
+        });
+        // Receipt remains truthful even if post-commit financial work fails.
+        if (completed !== true) {
+          const [task] = resultRows(await db.execute(sql`SELECT state FROM priority_order_tasks WHERE order_id=${input.orderId} AND task=${`financial_status_${input.status}`}`));
+          financialRepairRequired = task?.state !== 'done';
         }
       }
 
@@ -1984,6 +2256,7 @@ export const orderRouter = router({
             emailResult = await sendShippingNotificationEmail({
               orderId: input.orderId,
               communicationLanguage: normalizeCommunicationLanguage(order.communicationLanguage),
+              orderDiscountSnapshot: snapshotFromPersistedOrder(order),
               customerEmail: order.email,
               customerName: order.firstName,
               trackingNumber: input.trackingNumber,
@@ -1998,6 +2271,7 @@ export const orderRouter = router({
 
       return {
         success: true,
+        financialRepairRequired,
         emailSent: emailResult.sent,
         emailError: emailResult.error,
       };
@@ -2271,59 +2545,19 @@ export const orderRouter = router({
       return { success: true, results };
     }),
 
-  // ADMIN: Delete order WITHOUT stock restoration (items vanish, no restock)
-  deleteNoRestock: adminProcedure
-    .input(z.object({ orderId: z.string() }))
-    .mutation(async ({ input }) => {
-      const db = await getDb();
-      if (!db) throw new Error("Database not available");
-      const [order] = await db.select().from(orders).where(eq(orders.orderId, input.orderId)).limit(1);
-      if (!order) throw new Error("Bestellung nicht gefunden");
-      await db.delete(orderItems).where(eq(orderItems.orderId, input.orderId));
-      await db.delete(orders).where(eq(orders.orderId, input.orderId));
-      console.log(`[Orders] Deleted order ${input.orderId} WITHOUT stock restoration`);
-      return { success: true };
-    }),
-
-  // ADMIN: Delete order with stock restoration
-  delete: adminProcedure
-    .input(z.object({ orderId: z.string() }))
-    .mutation(async ({ input, ctx }) => {
-      const db = await getDb();
-      if (!db) throw new Error("Database not available");
-
-      return db.transaction(async tx=>{
-      const db=tx;
-      // Get the order
-      const [order] = await db.select().from(orders).where(eq(orders.orderId, input.orderId)).limit(1).for("update");
-      if (!order) throw new Error("Bestellung nicht gefunden");
-
-      // Get order items
-      const items = await db.select().from(orderItems).where(eq(orderItems.orderId, input.orderId));
-
-      // Restore stock for each item that has an articleId
-      for (const item of items) {
-        if (item.articleId) {
-          const [article] = await db.select().from(articles).where(eq(articles.id, item.articleId)).limit(1);
-          if (article) {
-            const newStock = article.stock + item.quantity;
-            await applyStockMovement(db,{articleId:article.id,sku:article.sku,expectedStock:article.stock,change:item.quantity,type:'retoure',reason:`Bestellung ${input.orderId} gelöscht`,orderId:input.orderId,actor:ctx.user?.name||'Admin'});
-
-          }
-        }
-      }
-
-      // Delete order items first
-      await db.delete(orderItems).where(eq(orderItems.orderId, input.orderId));
-
-      // Delete the order
-      await db.delete(orders).where(eq(orders.orderId, input.orderId));
-
-      console.log(`[Orders] Deleted order ${input.orderId} with stock restoration`);
-
-      return { success: true, restoredItems: items.length };
-      });
-    }),
+  // Both deletion paths preserve audit and are atomic; financial/shipping links require review.
+  cleanupPreview: scopedOperationsReadProcedure.input(z.object({orderId:z.string()})).query(async ({input}) => {
+    const db=await getDb(); if(!db) throw Error('Database not available');
+    return orderCleanupPreview(db,input.orderId);
+  }),
+  deleteNoRestock: scopedOrderCleanupProcedure.input(z.object({orderId:z.string(),expectedTotal:z.number().finite().nonnegative().optional(),expectedVersion:z.string().datetime().optional()})).mutation(async ({input,ctx}) => {
+    const db=await getDb(); if(!db) throw Error('Database not available');
+    try { return await deleteOrderAtomically(db,input.orderId,false,ctx.user?.username || 'Admin',input); } catch(error) { orderCleanupError(error); }
+  }),
+  delete: scopedOrderCleanupProcedure.input(z.object({orderId:z.string(),expectedTotal:z.number().finite().nonnegative().optional(),expectedVersion:z.string().datetime().optional()})).mutation(async ({input,ctx}) => {
+    const db=await getDb(); if(!db) throw Error('Database not available');
+    try { return await deleteOrderAtomically(db,input.orderId,true,ctx.user?.username || 'Admin',input); } catch(error) { orderCleanupError(error); }
+  }),
 
   // ADMIN: Add internal note
   addNote: adminProcedure
@@ -2347,60 +2581,106 @@ export const orderRouter = router({
     .input(z.object({
       orderId: z.string(),
       items: z.array(z.object({
+        id: z.number().int().positive().optional(),
         name: z.string(),
         dosage: z.string().optional(),
         variant: z.string().optional(),
-        price: z.number(),
-        quantity: z.number(),
+        price: z.number().finite().nonnegative(),
+        quantity: z.number().int().positive(),
         type: z.string(),
-        articleId: z.number().optional(),
+        articleId: z.number().int().positive().optional(),
       })),
-      subtotal: z.number(),
-      discount: z.number(),
+      subtotal: z.number().finite().nonnegative(),
+      discount: z.number().finite().nonnegative(),
       discountCode: z.string().nullable().optional(),
       discountBreakdown: z.array(discountBreakdownEntrySchema).max(30).optional(),
-      shipping: z.number(),
-      total: z.number(),
+      shipping: z.number().finite().nonnegative(),
+      total: z.number().finite().nonnegative(),
     }))
     .mutation(async ({ input }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
 
-      // Check order exists
-      const [order] = await db.select().from(orders).where(eq(orders.orderId, input.orderId)).limit(1);
-      if (!order) throw new Error("Bestellung nicht gefunden");
+      try { return await db.transaction(async tx => {
+      const db=tx;
+      const order=await lockOrder(tx,input.orderId);
+      validateEditAmounts(input); // Before any stock/header write AND before no-op.
+      const oldItems=await tx.select().from(orderItems).where(eq(orderItems.orderId,input.orderId));
+      const itemMatch=matchEditItems(input.items,oldItems);
+      const sameAmounts=['subtotal','discount','shipping','total'].every(key => editMoneyCents((order as any)[key]) === editMoneyCents((input as any)[key]));
+      const sameCode=(order.discountCode || null) === (input.discountCode || null);
+      const sameBreakdown=input.discountBreakdown === undefined || editBreakdownShape(order.discountBreakdown) === editBreakdownShape(input.discountBreakdown);
+      if (sameAmounts && sameCode && sameBreakdown && itemMatch.unchanged) return { success:true, unchanged:true };
+      await assertOrderFinanciallyEditable(tx,order);
+      if (order.status === 'storniert' || order.cancelledAt) throw Error('ORDER_CANCELLED_EDIT_REVIEW_REQUIRED');
+      const derivedTerms=await orderEditDerivedTerms(tx,order,input);
+      const history=await tx.select().from(stockHistory).where(eq(stockHistory.orderId,input.orderId));
+      const returns=resultRows(await tx.execute(sql`SELECT original_movement_id,return_movement_id FROM priority_stock_returns WHERE order_id=${input.orderId}`));
+      const reversedOriginals=new Set(returns.map(r=>r.original_movement_id));
+      const returnMovements=new Set(returns.map(r=>r.return_movement_id));
+      const activeSales=history.filter(h=>h.quantityChange<0 && h.changeType==='verkauf' && !reversedOriginals.has(h.id));
+      const unresolvedHistory=history.filter(h=>!reversedOriginals.has(h.id) && !returnMovements.has(h.id));
+      const stockShape=(items:any[]) => JSON.stringify(items.map(i => ({name:i.name,dosage:i.dosage || '',variant:i.variant || '',type:i.type,quantity:i.quantity,articleId:i.articleId || null})).sort((a,b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
+      // Unproven historical positions are not reconstructed from names. Monetary-only
+      // unpaid/unlinked edits remain available; item changes require explicit article IDs.
+      if (stockShape(oldItems) !== stockShape(input.items)) {
+        if (oldItems.some(i => !i.articleId) || input.items.some(i => !i.articleId) || unresolvedHistory.some(h => h.changeType !== 'verkauf' || h.quantityChange >= 0)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+        const demand=(items:any[]) => {const m=new Map<number,number>(); for(const i of items)m.set(i.articleId,(m.get(i.articleId) || 0)+i.quantity);return m;};
+        const before=demand(oldItems),after=demand(input.items);
+        const sold=new Map<number,number>(); for(const h of activeSales)sold.set(h.articleId,(sold.get(h.articleId) || 0)-h.quantityChange);
+        if ([...before].some(([id,qty]) => sold.get(id)!==qty) || [...sold].some(([id,qty]) => before.get(id)!==qty)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+        const ids=[...new Set([...before.keys(),...after.keys()])].sort((a,b)=>a-b);
+        const catalog=ids.length ? await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update') : [];
+        // Reverse original movements, then record a replacement sale plan. A later
+        // cancellation sees only unreturned originals, even for removed positions.
+        await returnOrderStock(tx,order,'Explicit unpaid order item edit','Admin');
+        for(const id of ids) {
+          const [article]=await tx.select().from(articles).where(eq(articles.id,id));
+          if(!article)throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+          const qty=after.get(id) || 0;
+          if(qty)await applyStockMovement(tx,{articleId:id,sku:article.sku,expectedStock:article.stock,change:-qty,type:'verkauf',reason:'Explicit unpaid order item edit',orderId:input.orderId,actor:'Admin'});
+        }
+      }
 
       // Update order financials
       await db.update(orders).set({
-        subtotal: input.subtotal.toFixed(2),
-        discount: input.discount.toFixed(2),
+        subtotal: (editMoneyCents(input.subtotal)/100).toFixed(2),
+        discount: (editMoneyCents(input.discount)/100).toFixed(2),
         discountCode: input.discountCode || null,
-        ...(input.discountBreakdown !== undefined ? { discountBreakdown: input.discountBreakdown } : {}),
-        shipping: input.shipping.toFixed(2),
-        total: input.total.toFixed(2),
+        ...(input.discountBreakdown !== undefined ? { discountBreakdown: input.discountBreakdown.map(entry=>({...entry,amount:editMoneyCents(entry.amount)/100})) } : {}),
+        shipping: (editMoneyCents(input.shipping)/100).toFixed(2),
+        total: (editMoneyCents(input.total)/100).toFixed(2),
+        ...derivedTerms,
         updatedAt: new Date(),
       }).where(eq(orders.orderId, input.orderId));
 
-      // Delete old items
-      await db.delete(orderItems).where(eq(orderItems.orderId, input.orderId));
-
-      // Insert new items
-      for (const item of input.items) {
-        await db.insert(orderItems).values({
-          orderId: input.orderId,
+      // Existing positions retain identity, flags and createdAt. Only explicit
+      // removals are deleted; new rows receive the established stock-shape flags.
+      const retained=new Set(itemMatch.matches.filter(Boolean).map(old => old.id));
+      const removed=oldItems.filter(old => !retained.has(old.id));
+      if (removed.length) await db.delete(orderItems).where(and(eq(orderItems.orderId,input.orderId),inArray(orderItems.id,removed.map(old=>old.id))));
+      for (const [index,item] of input.items.entries()) {
+        const values={
           name: item.name,
           dosage: item.dosage || null,
           variant: item.variant || null,
           type: item.type,
-          price: item.price.toFixed(2),
+          price: (editMoneyCents(item.price)/100).toFixed(2),
           quantity: item.quantity,
           articleId: item.articleId || null,
-        });
+        };
+        const matched=itemMatch.matches[index];
+        if (matched) await db.update(orderItems).set(values).where(and(eq(orderItems.orderId,input.orderId),eq(orderItems.id,matched.id)));
+        else {
+          const previous=oldItems.find(old => stockShape([old])===stockShape([item]));
+          await db.insert(orderItems).values({orderId:input.orderId,...values,isNasalSpray:previous?.isNasalSpray || false,isNasalDiySet:previous?.isNasalDiySet || false,isPlugPlay:previous?.isPlugPlay || false});
+        }
       }
 
       console.log(`[Orders] Updated order ${input.orderId} – ${input.total.toFixed(2)} EUR – ${input.items.length} items`);
 
-      return { success: true };
+      return { success: true, unchanged:false };
+      }); } catch (error) { orderEditError(error); }
     }),
 
   // Send packing notification to customer (WhatsApp link + Email)
@@ -2425,6 +2705,7 @@ export const orderRouter = router({
         const emailResult = await sendPackingNotificationEmail({
           orderId: order.orderId,
           communicationLanguage: normalizeCommunicationLanguage(order.communicationLanguage),
+          orderDiscountSnapshot: snapshotFromPersistedOrder(order),
           customerEmail: order.email,
           customerName,
         });
@@ -2437,11 +2718,13 @@ export const orderRouter = router({
       }
 
       // WhatsApp-Nachricht generieren (Vorschau für Frontend)
-      const phone = order.phone || "";
+      const communicationPhone = await getEffectiveCommunicationPhone(order.orderId);
+      const phone = communicationPhone.effectivePhone || "";
       const waMessage = buildPackingWhatsAppMessage({
         customerName,
         orderId: order.orderId,
         communicationLanguage: order.communicationLanguage,
+        orderDiscountSnapshot: snapshotFromPersistedOrder(order),
       });
 
       console.log(`[Orders] Packing notification for ${order.orderId}: email=${input.sendEmail}, phone=${phone}`);
@@ -2449,32 +2732,55 @@ export const orderRouter = router({
         success: true,
         results,
         whatsappPhone: phone,
+        communicationPhoneSource: communicationPhone.source,
         whatsappMessage: waMessage,
+        orderDiscountSnapshot: snapshotFromPersistedOrder(order),
         customerName,
         orderId: order.orderId,
       };
     }),
 
+  // ADMIN: A WhatsApp contact correction belongs to exactly one order. The
+  // historical customer/order snapshots, invoices, delivery data and DHL data
+  // are deliberately never updated here.
+  getCommunicationPhone: adminProcedure
+    .input(z.object({ orderId: z.string().trim().min(1).max(32) }))
+    .query(async ({ input }) => getEffectiveCommunicationPhone(input.orderId)),
+
+  setCommunicationPhoneOverride: adminProcedure
+    .input(z.object({
+      orderId: z.string().trim().min(1).max(32),
+      phone: z.string().trim().min(1).max(80),
+      reason: z.string().trim().min(5).max(500),
+      requestId: z.string().uuid(),
+      expectedLatestEventId: z.number().int().positive().nullable(),
+    }))
+    .mutation(async ({ input, ctx }) => setOrderCommunicationPhoneOverride({
+      ...input,
+      actor: ctx.user?.name || ctx.user?.username || `Admin ${ctx.user?.id || ""}`.trim(),
+    })),
+
+  clearCommunicationPhoneOverride: adminProcedure
+    .input(z.object({
+      orderId: z.string().trim().min(1).max(32),
+      reason: z.string().trim().min(5).max(500),
+      requestId: z.string().uuid(),
+      expectedLatestEventId: z.number().int().positive().nullable(),
+    }))
+    .mutation(async ({ input, ctx }) => clearOrderCommunicationPhoneOverride({
+      ...input,
+      actor: ctx.user?.name || ctx.user?.username || `Admin ${ctx.user?.id || ""}`.trim(),
+    })),
+
   // Reassign order to a different customer (admin only)
   reassignCustomer: adminProcedure
     .input(z.object({
       orderId: z.string(),
-      newCustomerId: z.number(),
+      newCustomerId: z.number().int().positive(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
-      const [order] = await db.select().from(orders).where(eq(orders.orderId, input.orderId)).limit(1);
-      if (!order) throw new Error("Bestellung nicht gefunden");
-      const oldCustomerId = order.customerId;
-      await db.update(orders)
-        .set({ customerId: input.newCustomerId, updatedAt: new Date() })
-        .where(eq(orders.orderId, input.orderId));
-      // Rebuild exact direct-order statistics for both affected profiles.
-      for (const cid of new Set([oldCustomerId, input.newCustomerId])) {
-        if (cid) await refreshCustomerOrderMetrics(cid);
-      }
-      console.log(`[Orders] Reassigned order ${input.orderId} from customer ${oldCustomerId} to ${input.newCustomerId}`);
-      return { success: true, oldCustomerId, newCustomerId: input.newCustomerId };
+      return reassignOrderCustomer(db, input, ctx.user.id);
     }),
 });

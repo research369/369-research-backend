@@ -1,5 +1,7 @@
 import {trackCustomerCreation} from './customerCreationMaintenance.js';
+import { recordAdminMutation } from "./adminChangeLogService.js";
 import { initTRPC, TRPCError } from "@trpc/server";
+import { assertOperationsAccountCapability, OPERATIONS_CAPABILITIES, type OperationsCapability } from "./operationsAccountPermissions.js";
 import superjson from "superjson";
 import type { Request, Response } from "express";
 
@@ -7,6 +9,7 @@ export interface Context {
   /** Internal diagnostic principal only. Never accepted in a public request. */
   operationsPreview?: {partnerId?:number;kwkCreditAccountId?:number};
   jarvyOrder?: import('./jarvyOrderContract.js').JarvyOrderContext;
+  screenshotOrder?: import('./screenshotOrderContract.js').ScreenshotOrderContext;
   req: Request;
   res: Response;
   user: {
@@ -44,8 +47,43 @@ const isAdmin = middleware(({ ctx, next }) => {
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
-export const protectedProcedure = tracked.use(isAuthed);
-export const adminProcedure = tracked.use(isAdmin);
+const auditAdminMutation = middleware(async ({ ctx, path, type, input, next }) => {
+  const result = await next();
+  const unchangedOrderEdit = result.ok && ['order.update','update'].includes(path) && (result.data as any)?.unchanged === true;
+  const screenshotReadOnly = ['screenshotOrder.customers','screenshotOrder.quote','screenshotOrder.extract'].includes(path)
+    || (ctx.screenshotOrder?.mode === 'preview');
+  if (type === "mutation" && result.ok && ctx.user?.role === "admin" && !unchangedOrderEdit && !screenshotReadOnly) {
+    // Storage problems must never turn a successful business action into a failed one.
+    // The journal stores procedure paths and safe field names, never submitted values.
+    void recordAdminMutation({
+      path,
+      actor: ctx.user.username || ctx.user.email || "admin",
+      input,
+    });
+  }
+  return result;
+});
+
+export const protectedProcedure = tracked.use(isAuthed).use(auditAdminMutation);
+export const adminProcedure = tracked.use(isAdmin).use(auditAdminMutation);
+
+// Only these narrowly scoped operations use Pakko's account-specific DB grants.
+// No change to adminProcedure, productManagerProcedure or unrelated mutations.
+function scopedOperationsProcedure(capability: OperationsCapability) {
+  return tracked.use(isAuthed).use(middleware(async ({ ctx, path, type, input, next }) => {
+    await assertOperationsAccountCapability(ctx.user, capability);
+    const result = await next();
+    if (type === "mutation" && result.ok) {
+      // Includes granted non-admin operations; safe field names only, no values.
+      await recordAdminMutation({ path, actor: ctx.user!.username, input });
+    }
+    return result;
+  }));
+}
+export const scopedOperationsReadProcedure = scopedOperationsProcedure(OPERATIONS_CAPABILITIES.read);
+export const scopedPartnerCreditProcedure = scopedOperationsProcedure(OPERATIONS_CAPABILITIES.partnerCredit);
+export const scopedOrderCleanupProcedure = scopedOperationsProcedure(OPERATIONS_CAPABILITIES.orderCleanup);
+export const scopedCampaignProcedure = scopedOperationsProcedure(OPERATIONS_CAPABILITIES.campaignSettings);
 
 // Product Manager: role = "admin" OR role = "product_manager"
 // Kein Zugriff auf orders, customers, invoices, payments, checkout, users, migrations
@@ -59,7 +97,7 @@ const isProductManager = middleware(({ ctx, next }) => {
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
-export const productManagerProcedure = t.procedure.use(isProductManager);
+export const productManagerProcedure = t.procedure.use(isProductManager).use(auditAdminMutation);
 
 // Goodies: product managers maintain the catalog while packing users assign
 // items to orders. Neither role receives unrelated financial or user access.
@@ -73,7 +111,7 @@ const isGoodieOperator = middleware(({ ctx, next }) => {
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
-export const goodieProcedure = t.procedure.use(isGoodieOperator);
+export const goodieProcedure = t.procedure.use(isGoodieOperator).use(auditAdminMutation);
 
 // Packing: role = "admin" OR role = "packing"
 // Zugriff auf: Bestellungen, Labels, Kunden, Artikel (lesen+Bestand), Rechnungen, Eingang
@@ -88,4 +126,17 @@ const isPacking = middleware(({ ctx, next }) => {
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
-export const packingProcedure = t.procedure.use(isPacking);
+export const packingProcedure = t.procedure.use(isPacking).use(auditAdminMutation);
+
+// Inventory-only access. Never use this for orders, customers or payments.
+const isStockOperator = middleware(({ ctx, next }) => {
+  if (!ctx.user) {
+    throw new TRPCError({ code: "UNAUTHORIZED", message: "Bitte anmelden" });
+  }
+  if (!["admin", "packing", "product_manager"].includes(ctx.user.role)) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Keine Berechtigung für Bestandskorrekturen" });
+  }
+  return next({ ctx: { ...ctx, user: ctx.user } });
+});
+
+export const stockProcedure = t.procedure.use(isStockOperator).use(auditAdminMutation);

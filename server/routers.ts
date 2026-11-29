@@ -7,6 +7,8 @@ import { articleRouter } from "./articleRouter.js";
 import { customerRouter } from "./customerRouter.js";
 import { labelRouter } from "./labelRouter.js";
 import { partnerRouter } from "./partnerRouter.js";
+import { partnerInvitationRouter } from "./partnerInvitationRouter.js";
+import { partnerBankingRouter } from "./partnerBankingRouter.js";
 import { aiRouter } from "./aiRouter.js";
 import { promoCodeRouter } from "./promoCodeRouter.js";
 import { shopSettingsRouter } from "./shopSettingsRouter.js";
@@ -29,13 +31,18 @@ import { goodieRouter } from "./goodieRouter.js";
 import { customerDataChangeRouter } from "./customerDataChangeRouter.js";
 import { dashboardRouter } from "./dashboardRouter.js";
 import { internalBarcodeRouter } from "./internalBarcodeRouter.js";
+import { adminChangeLogRouter } from "./adminChangeLogRouter.js";
+import { screenshotOrderRouter } from "./screenshotOrderRouter.js";
 
 export const appRouter = router({
   order: orderRouter,
+  screenshotOrder: screenshotOrderRouter,
   article: articleRouter,
   customer: customerRouter,
   label: labelRouter,
   partner: partnerRouter,
+  partnerInvitation: partnerInvitationRouter,
+  partnerBanking: partnerBankingRouter,
   ai: aiRouter,
   promoCode: promoCodeRouter,
   shopSettings: shopSettingsRouter,
@@ -57,6 +64,7 @@ export const appRouter = router({
   customerDataChange: customerDataChangeRouter,
   dashboard: dashboardRouter,
   internalBarcode: internalBarcodeRouter,
+  adminChangeLog: adminChangeLogRouter,
 });
 
 export type AppRouter = typeof appRouter;
