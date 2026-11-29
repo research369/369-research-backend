@@ -302,6 +302,9 @@ export const createOrderRouter = (rppIntegration?: RppOrderIntegration) => route
       await checkCustomerCreationMaintenance('order.create','mutation',await getPool());
       const communicationLanguage = normalizeCommunicationLanguage(input.communicationLanguage);
 
+      // Only used by a server-injected RPP quote validator. Keep the request
+      // projection before the established pricing pipeline mutates the items.
+      const rppRequestedItems = input.rppCheckoutProof ? input.items.map(item => ({ ...item })) : [];
       const isRequestedWawiManualSale = input.orderSource === "wawi_manual";
       const isAuthenticatedWawiManualSale = isRequestedWawiManualSale && Boolean(ctx.user);
       // Existing manual pickup is shipment-free; a public label cannot opt out of shipping.
@@ -2021,10 +2024,17 @@ export const createOrderRouter = (rppIntegration?: RppOrderIntegration) => route
       // The production router does not supply this integration. Quote validation
       // and provider claim are required to use the SAME tx as stock/order/receipt.
       const integration = rppIntegration!;
+      if (resolvedPublicPartnerCode || authenticatedPartner || input.partnerCode || input.partnerNumber || creditUsed) throw new Error('RPP_PARTNER_CREATOR_EXCLUDED');
+      if (hasKwkRequest) throw new Error('RPP_KWK_EXCLUDED');
+      // Match the normal checkout's contact-lock order before the candidate's
+      // broader catalog/history locks. The repeated check in commitOrder is safe.
+      await assertNoActiveCheckoutBlock(tx, input.customer);
       const quotePolicy = await integration.lockAndValidateQuote(tx, {
+        requestItems: rppRequestedItems, country: input.customer.country, coldShippingRequested,
         items: input.items.map(item => ({ ...item })), subtotal: input.subtotal, shipping: input.shipping,
         automaticGlobalDiscount: automaticGlobalDiscountAmount, promotionDiscount: authoritativePromoDiscount,
         globalCampaign: activeGlobalDiscount, promotionCodeId: resolvedPromoCodeRecord?.id ?? null,
+        promotionCode: resolvedPromoCodeRecord?.code ?? null,
       });
       const result = await runRppCheckoutInTransaction({ enabled: true, tx,
         serverContext: { proof: input.rppCheckoutProof, request: ctx.req,

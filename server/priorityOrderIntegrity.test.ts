@@ -7,6 +7,7 @@ import {ENV} from './env.js';
 import {getDb,getPool,closeDb} from './db.js';
 import {orderRouter,createOrderRouter} from './orderRouter.js';
 import type {RppOrderIntegration} from './rppOrderIntegration.js';
+import {createConcreteRppOrderIntegration, type RppTrustedIdentityAdapter} from './rppConcreteProvider.js';
 import {readRppAggregate} from './rppReadRouter.js';
 import {ensureGoodieSchema} from './goodieSchema.js';
 import {ensureAdminChangeLogSchema} from './adminChangeLogService.js';
@@ -48,6 +49,7 @@ before(async()=>{
   await ensureCustomerDataChangeSchema();
   await ensurePriorityOrderIntegritySchema(); // idempotent migration repeat
   await pool.query('CREATE TABLE rpp_test_claims(proof_id text UNIQUE NOT NULL, order_id text PRIMARY KEY, snapshot jsonb NOT NULL)');
+  await pool.query(await readFile(new URL('../drizzle/migrations/rpp_candidate_checkout_snapshot_20261129.sql', import.meta.url),'utf8'));
 });
 beforeEach(async()=>{
  external=0;
@@ -56,7 +58,7 @@ beforeEach(async()=>{
    DROP TRIGGER IF EXISTS priority_fail_delete ON orders;
    DROP TRIGGER IF EXISTS priority_fail_kwk_cancel ON kwk_ledger;
    DROP TRIGGER IF EXISTS priority_fail_cache ON kwk_accounts;
-   TRUNCATE rpp_test_claims,customer_data_change_confirmations,customer_data_change_events,goodie_assignments,priority_stock_returns,priority_order_actions,priority_order_tasks,priority_checkout_receipts,stock_history,order_items,orders,customers,articles,partners,partner_programs,kwk_accounts,partner_transactions,kwk_ledger,kwk_referrals,invoices,shop_settings CASCADE;
+   TRUNCATE rpp_checkout_snapshots_v1,rpp_test_claims,customer_data_change_confirmations,customer_data_change_events,goodie_assignments,priority_stock_returns,priority_order_actions,priority_order_tasks,priority_checkout_receipts,stock_history,order_items,orders,customers,articles,partners,partner_programs,kwk_accounts,partner_transactions,kwk_ledger,kwk_referrals,invoices,shop_settings,promo_codes CASCADE;
    INSERT INTO articles(id,sku,name,shop_product_id,stock,is_active,shop_visible,category,selling_price,sale_price,variants)
    VALUES(9001,'SYNTHETIC-10MG','Synthetic (10 mg)','synthetic',10,1,1,'Peptide',20,0,'[]'),
    (9002,'SUBSTITUTED-5MG','Actual replacement (5 mg)','replacement',4,1,1,'Peptide',10,0,'[]'),
@@ -628,4 +630,168 @@ test('COMBINED synthetic checkout and WaWi read: rollback is invisible, committe
   assert.equal(result.threshold_reached,false);assert(!JSON.stringify(result).includes(rppProof));
   assert.deepEqual((await pool.query('SELECT order_id,customer_id,status,subtotal,discount,shipping,total,paid_at,shipped_at FROM orders')).rows,before);
   assert.equal(await count('orders'),1);assert.equal(await count('rpp_test_claims'),1);assert.equal(await stock(),9);assert.equal(external,0);
+});
+
+// This adapter is synthetic ONLY. It stands in for a future independent,
+// server-side identity system; it is never injected into the exported router.
+function syntheticIdentity(options: {kind?:'new'|'self'; proofId?:string; failFinal?:boolean; changePrice?:boolean; gate?:()=>Promise<void>} = {}): RppTrustedIdentityAdapter {
+  return {
+    async verifyAndLock(tx, context) {
+      if (context.proof !== rppProof) return null;
+      if (options.gate) await options.gate();
+      const common = {partnerId:'local-partner',consentId:'local-consent',consentActive:true as const,activePartner:true as const,commissionPercent:10};
+      const eligibility = options.kind === 'self'
+        ? {...common,kind:'partner_self_order' as const,authenticatedPartnerId:'local-partner',sessionVerified:true as const}
+        : {...common,kind:'referred_new_customer' as const,customerIdentityId:'local-identity',attributionProofId:options.proofId || 'local-proof-id',attributionValidUntil:'2100-01-01T00:00:00Z',attributionVerified:true as const,notSelfReferral:true as const,firstQualifyingPurchase:true as const};
+      return {eligibility,verifiedAliases:{emails:['synthetic@example.test'],phones:['+41790000000'],customerIds:[9001]},identityBindingVerified:true,allKnownAliasesLocked:true};
+    },
+    async assertStillValid(tx) {
+      if (options.changePrice) await tx.execute(sql`UPDATE articles SET selling_price=22 WHERE id=9001`);
+      if (options.failFinal) throw Error('LOCAL_IDENTITY_REVOKED');
+    },
+  };
+}
+function concreteCaller(options: Parameters<typeof syntheticIdentity>[0] = {}) {
+  return createOrderRouter(createConcreteRppOrderIntegration(syntheticIdentity(options))).createCaller({req:{headers:{}},res:{},user:{id:1,username:'local-admin',role:'admin'}} as any);
+}
+async function syntheticCampaign(percentage:number) {
+  await pool.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1)",[JSON.stringify({enabled:true,percentage,expiresAt:'2100-01-01T00:00:00Z',labelDe:'Synthetic',labelEn:'Synthetic'})]);
+}
+
+test('CONCRETE provider: no adapter cannot be constructed; real router remains unbound',async()=>{
+  assert.throws(()=>createConcreteRppOrderIntegration(null as any),/RPP_IDENTITY_ADAPTER_REQUIRED/);
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await assert.rejects(caller().create(rppInput()),/RPP_CHECKOUT_UNAVAILABLE/);
+  assert.equal(await count('orders'),0);
+});
+
+test('CONCRETE provider: new customer has 10%, atomic durable immutable snapshot and no secret',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  const r=await concreteCaller().create(rppInput());
+  assert.equal(r.total,36);assert.equal(await stock(),9);
+  const row=(await pool.query('SELECT snapshot,quote_evidence FROM rpp_checkout_snapshots_v1 WHERE order_id=$1',[r.orderId])).rows[0];
+  assert.equal(row.snapshot.discountPercentage,10);assert.equal(row.snapshot.discountAmount,2);
+  assert.equal(row.snapshot.commissionAmount,1.8);assert.equal(row.quote_evidence.policy,'cart-effective-explicit-multibuy-v1');
+  assert(!JSON.stringify(row).includes(rppProof));
+  await assert.rejects(pool.query("UPDATE rpp_checkout_snapshots_v1 SET snapshot='{}'"),/RPP_SNAPSHOT_IMMUTABLE/);
+  await assert.rejects(pool.query('DELETE FROM rpp_checkout_snapshots_v1'),/RPP_SNAPSHOT_IMMUTABLE/);
+  assert.equal((await concreteCaller().create(rppInput())).orderId,r.orderId);assert.equal(await count('orders'),1);assert.equal(external,0);
+});
+
+test('CONCRETE provider: exactly 25% retains 15%; 30% gives 7.5% and halves commission',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';await syntheticCampaign(25);
+  await concreteCaller({kind:'self'}).create(rppInput());
+  let s=(await pool.query('SELECT snapshot FROM rpp_checkout_snapshots_v1')).rows[0].snapshot;
+  assert.equal(s.discountPercentage,15);assert.equal(s.commissionHalved,false);assert.equal(s.total,30.75);
+  await pool.query('TRUNCATE rpp_checkout_snapshots_v1,priority_order_tasks,priority_checkout_receipts,stock_history,order_items,orders CASCADE');
+  await pool.query('UPDATE articles SET stock=10 WHERE id=9001');
+  await pool.query("UPDATE shop_settings SET value=$1 WHERE key='global_automatic_discount'",[JSON.stringify({enabled:true,percentage:30,expiresAt:'2100-01-01T00:00:00Z',labelDe:'Synthetic',labelEn:'Synthetic'})]);
+  await concreteCaller({kind:'self'}).create(rppInput({checkoutIdempotencyKey:'b'.repeat(64)}));
+  s=(await pool.query('SELECT snapshot FROM rpp_checkout_snapshots_v1')).rows[0].snapshot;
+  assert.equal(s.discountPercentage,7.5);assert.equal(s.commissionHalved,true);assert.equal(s.commissionAmount,0.65);assert.equal(s.total,30.95);assert.equal(external,0);
+});
+
+test('CONCRETE provider: general fixed promotion stacks, last permitted redemption succeeds and effective 30% halves',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await pool.query("INSERT INTO promo_codes(code,discount_type,fixed_amount,max_uses,current_uses) VALUES('LOCAL6','fixed',6,1,0)");
+  const r=await concreteCaller({kind:'self'}).create(rppInput({discountCode:'LOCAL6'}));
+  const s=(await pool.query('SELECT snapshot FROM rpp_checkout_snapshots_v1')).rows[0].snapshot;
+  assert.equal(s.shopActionPercentage,30);assert.equal(s.discountPercentage,7.5);assert.equal(s.discountAmount,1.05);assert.equal(r.total,30.95);
+  assert.equal((await pool.query("SELECT current_uses FROM promo_codes WHERE code='LOCAL6'")).rows[0].current_uses,1);assert.equal(external,0);
+});
+
+test('CONCRETE provider: ordinary promotion and global discount combine using the versioned effective-cart policy',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';await syntheticCampaign(20);
+  await pool.query("INSERT INTO promo_codes(code,discount_type,percentage) VALUES('LOCAL10','percent',10)");
+  await concreteCaller().create(rppInput({discountCode:'LOCAL10'}));
+  const s=(await pool.query('SELECT snapshot FROM rpp_checkout_snapshots_v1')).rows[0].snapshot;
+  assert.equal(s.shopActionPercentage,28);assert.equal(s.discountPercentage,10);assert.equal(s.commissionHalved,true);assert.equal(s.discountAmount,1.44);assert.equal(s.total,30.96);assert.equal(external,0);
+});
+
+test('CONCRETE provider: unsupported catalog sale and identity contact mismatch fail closed',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await pool.query('UPDATE articles SET sale_price=10 WHERE id=9001');
+  await assert.rejects(concreteCaller().create(rppInput()),/RPP_POLICY_CATALOG_SALE_REVIEW_REQUIRED/);
+  await pool.query('UPDATE articles SET sale_price=0 WHERE id=9001');
+  await assert.rejects(concreteCaller().create(rppInput({customer:{...input().customer,email:'other@example.test',phone:'+41880000000'}})),/RPP_IDENTITY_BINDING_REQUIRED/);
+  assert.equal(await count('orders'),0);assert.equal(await count('rpp_checkout_snapshots_v1'),0);assert.equal(await stock(),10);assert.equal(external,0);
+});
+
+test('CONCRETE provider: final proof revocation or quote change rolls back stock/order/receipt/claim',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await assert.rejects(concreteCaller({failFinal:true}).create(rppInput()),/LOCAL_IDENTITY_REVOKED/);
+  await assert.rejects(concreteCaller({changePrice:true}).create(rppInput()),/RPP_QUOTE_CHANGED/);
+  for (const table of ['orders','order_items','stock_history','priority_checkout_receipts','rpp_checkout_snapshots_v1']) assert.equal(await count(table),0);
+  assert.equal(await stock(),10);assert.equal((await pool.query('SELECT selling_price FROM articles WHERE id=9001')).rows[0].selling_price,'20.00');assert.equal(external,0);
+});
+
+test('CONCRETE provider: prior order in any status/store or linked verified alias blocks first purchase',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await seedOrder('HISTORIC',{email:'old@fixture.invalid',phone:'',customerId:9001,status:'storniert',storeKey:'peps4pets'});
+  await assert.rejects(concreteCaller().create(rppInput()),/RPP_NOT_FIRST_PURCHASE/);
+  assert.equal(await count('orders'),1);assert.equal(await count('rpp_checkout_snapshots_v1'),0);assert.equal(await stock(),10);assert.equal(external,0);
+});
+
+test('CONCRETE provider: different RPP checkout intents serialize first purchase',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  const result=await Promise.allSettled([concreteCaller().create(rppInput()),concreteCaller().create(rppInput({checkoutIdempotencyKey:'b'.repeat(64)}))]);
+  assert.equal(result.filter(r=>r.status==='fulfilled').length,1);assert.equal(result.filter(r=>r.status==='rejected').length,1);
+  assert.equal(await count('orders'),1);assert.equal(await count('rpp_checkout_snapshots_v1'),1);assert.equal(await stock(),9);assert.equal(external,0);
+});
+
+test('CONCRETE provider: normal checkout waits behind RPP first-purchase table lock',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  let entered!:()=>void, release!:()=>void;
+  const inside=new Promise<void>(r=>entered=r), gate=new Promise<void>(r=>release=r);
+  const rpp=concreteCaller({gate:async()=>{entered();await gate;}}).create(rppInput());
+  await inside;
+  let finished=false;
+  const normal=caller().create(input({checkoutIdempotencyKey:'b'.repeat(64)})).finally(()=>{finished=true;});
+  await new Promise(r=>setTimeout(r,100));assert.equal(finished,false);
+  release();const [a,b]=await Promise.all([rpp,normal]);
+  assert.notEqual(a.orderId,b.orderId);assert.equal(await count('orders'),2);assert.equal(await count('rpp_checkout_snapshots_v1'),1);assert.equal(await stock(),8);assert.equal(external,0);
+});
+
+test('CONCRETE provider: an already-in-flight alternate SQL order wins and blocks RPP first purchase',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  const client=await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query(`INSERT INTO orders(order_id,first_name,last_name,email,phone,street,house_number,zip,city,country,subtotal,discount,shipping,shipping_country,total,payment_method,order_date)
+      VALUES('ALT-LOCAL','Synthetic','Owner','synthetic@example.test','+41790000000','Local','1','8000','Local','CH',20,0,18,'ch',38,'SEPA',now())`);
+    const rpp=concreteCaller().create(rppInput());
+    await new Promise(r=>setTimeout(r,100));await client.query('COMMIT');
+    await assert.rejects(rpp,/RPP_NOT_FIRST_PURCHASE/);
+  } finally {client.release();}
+  assert.equal(await count('orders'),1);assert.equal(await count('rpp_checkout_snapshots_v1'),0);assert.equal(await stock(),10);assert.equal(external,0);
+});
+
+test('CONCRETE provider: authorized 2+1 general promotion counts its gift in the action threshold',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await pool.query("INSERT INTO shop_settings(key,value) VALUES('promo_2for3_enabled','true')");
+  const paid={...input().items[0],quantity:2};
+  const gift={...input().items[0],quantity:1,isFreeGift:true,price:0};
+  const r=await concreteCaller({kind:'self'}).create(rppInput({items:[paid,gift],subtotal:40,total:58}));
+  const s=(await pool.query('SELECT snapshot,quote_evidence FROM rpp_checkout_snapshots_v1')).rows[0];
+  assert.equal(s.quote_evidence.multiBuyValue,20);assert(s.snapshot.shopActionPercentage>25);
+  assert.equal(s.snapshot.discountPercentage,7.5);assert.equal(s.snapshot.discountAmount,3);assert.equal(r.total,55);
+  assert.equal(await stock(),7);assert.equal(external,0);
+});
+
+test('CONCRETE provider: same referral proof cannot be reused with a different verified identity',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await concreteCaller().create(rppInput());
+  const otherIdentity: RppTrustedIdentityAdapter = {
+    async verifyAndLock() {
+      return {identityBindingVerified:true,allKnownAliasesLocked:true,
+        verifiedAliases:{emails:['second@fixture.invalid'],phones:['+41791111111'],customerIds:[]},
+        eligibility:{kind:'referred_new_customer',partnerId:'local-partner',consentId:'local-consent',consentActive:true,activePartner:true,commissionPercent:10,
+          customerIdentityId:'different-identity',attributionProofId:'local-proof-id',attributionValidUntil:'2100-01-01T00:00:00Z',attributionVerified:true,notSelfReferral:true,firstQualifyingPurchase:true}};
+    },
+    async assertStillValid() {},
+  };
+  const c=createOrderRouter(createConcreteRppOrderIntegration(otherIdentity)).createCaller({req:{headers:{}},res:{},user:{id:1,username:'local-admin',role:'admin'}} as any);
+  await assert.rejects(c.create(rppInput({checkoutIdempotencyKey:'b'.repeat(64),customer:{...input().customer,email:'second@fixture.invalid',phone:'+41791111111'}})),/Failed query|duplicate key/);
+  assert.equal(await count('orders'),1);assert.equal(await count('rpp_checkout_snapshots_v1'),1);assert.equal(await count('priority_checkout_receipts'),1);
+  assert.equal(await stock(),9);assert.equal(external,0);
 });

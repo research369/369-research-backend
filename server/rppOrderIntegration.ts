@@ -15,14 +15,23 @@ export type RppOrderContext = {
   request: unknown;
   customer: { email: string | null; phone: string };
 };
+export type RppQuoteItem = Readonly<{
+  name: string; type: string; shopProductId?: string; dosage?: string; variant?: string;
+  price: number; quantity: number; isFreeGift?: boolean; isPlugPlay?: boolean;
+  isNasalSpray?: boolean; isNasalDiySet?: boolean;
+}>;
 export type RppPreflightQuote = {
-  items: ReadonlyArray<Readonly<{ shopProductId?: string; dosage?: string; price: number; quantity: number; isFreeGift?: boolean; isPlugPlay?: boolean; isNasalDiySet?: boolean }>>;
+  requestItems: ReadonlyArray<RppQuoteItem>;
+  items: ReadonlyArray<RppQuoteItem>;
+  country: string;
+  coldShippingRequested: boolean;
   subtotal: number;
   shipping: number;
   automaticGlobalDiscount: number;
   promotionDiscount: number;
   globalCampaign: ActiveGlobalAutomaticDiscount | null;
   promotionCodeId: number | null;
+  promotionCode: string | null;
 };
 export type RppOrderIntegration = {
   provider: RppCheckoutProvider<any, RppOrderContext>;
