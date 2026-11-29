@@ -1,0 +1,50 @@
+name: Isolated database fixtures
+on:
+  pull_request:
+    paths: ['server/**','scripts/**','tests/**','drizzle/**','package*.json','.github/workflows/**']
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        suite:
+          - test-account-security.sh
+          - test-campaign-account-permissions.sh
+          - test-operations-permissions-cleanup.sh
+          - test-order-recipient-correction.sh
+          - test-partner-banking.sh
+          - test-partner-code-replacement.sh
+          - test-partner-invitation.sh
+          - test-priority-integrity.sh
+          - test-product-draft-finalization.sh
+          - test-product-draft.sh
+          - test-product-family.sh
+          - test-product-variant-release.sh
+          - test-rpp-read.sh
+          - test-screenshot-order.sh
+          - extra:permissions
+          - extra:ledger
+          - extra:invitation-read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Install local throwaway PostgreSQL binaries
+        run: sudo apt-get update -qq && sudo apt-get install -y postgresql-16 postgresql-client-16
+      - name: Run secret-free isolated fixture
+        env:
+          FIXTURE_SUITE: ${{ matrix.suite }}
+        run: |
+          case "$FIXTURE_SUITE" in
+            extra:*) bash scripts/test-ci-extra-fixture.sh "${FIXTURE_SUITE#extra:}" ;;
+            test-*.sh) bash "scripts/$FIXTURE_SUITE" ;;
+            *) exit 1 ;;
+          esac

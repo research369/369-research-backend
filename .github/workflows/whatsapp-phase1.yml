@@ -16,6 +16,8 @@ jobs:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
           - 55439:5432
+        volumes:
+          - /tmp/369-whatsapp-hardening-pg/socket:/var/run/postgresql
         options: >-
           --health-cmd "pg_isready -U postgres"
           --health-interval 5s
@@ -31,4 +33,12 @@ jobs:
       - run: npx tsc --noEmit
       - run: npx tsx --test server/whatsappOrderPhase1.integration.ts server/whatsappWawiAdapter.integration.ts server/pepgptOffers.test.ts server/botPromoPolicy.test.ts server/kwkCheckoutPricing.test.ts server/jarvyOrderContract.test.ts server/orderConfirmationPolicy.test.ts server/orderItemIdentity.test.ts
         env:
+          NODE_ENV: test
+          DOTENV_CONFIG_PATH: /dev/null
+          WOP_TEST_DB_HOST: /tmp/369-whatsapp-hardening-pg/socket
+          WOP_TEST_DB_PORT: '5432'
           WOP_TEST_DB_USER: postgres
+          DATABASE_URL: postgresql:///whatsapp_phase1_test_native?host=/tmp/369-whatsapp-hardening-pg/socket&port=5432&user=postgres
+          RAILWAY_DB_URL: ''
+          RESEND_API_KEY: ''
+          BUNQ_API_KEY: ''
