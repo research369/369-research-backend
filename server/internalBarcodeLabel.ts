@@ -1,8 +1,8 @@
 import bwipjs from "bwip-js/node";
 
-const BARCODE_VALUE_PATTERN = /^369[0-9A-F]{16}$/;
+const BARCODE_VALUE_PATTERN = /^(?:23|36)[A-Z]{2}\d+(?:\.\d+)?[A-Z]{2}$/;
 
-/** Vector artwork sized for one 50 x 30 mm NIIMBOT M2 label. */
+/** Vector artwork sized for one 40 x 20 mm NIIMBOT M2 label. */
 export function renderInternalBarcodeLabelSvg(barcodeValue: string): string {
   if (!BARCODE_VALUE_PATTERN.test(barcodeValue)) {
     throw new Error("Ungültiger interner Barcodewert");
@@ -21,13 +21,13 @@ export function renderInternalBarcodeLabelSvg(barcodeValue: string): string {
 
   const embeddedBarcode = barcode.replace(
     rootTag[0],
-    `<svg x="2mm" y="2mm" width="46mm" height="23mm" viewBox="${viewBox[1]}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">`,
+    `<svg x="1.5mm" y="1mm" width="37mm" height="15mm" viewBox="${viewBox[1]}" preserveAspectRatio="xMidYMid meet" xmlns="http://www.w3.org/2000/svg">`,
   );
   const barcodeContent = embeddedBarcode.replace(/^<svg\b[^>]*>/, "").replace(/<\/svg>\s*$/, "");
 
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="50mm" height="30mm" viewBox="0 0 50 30">
-  <rect x="0" y="0" width="50" height="30" fill="#fff"/>
-  <svg x="2" y="2" width="46" height="23" viewBox="${viewBox[1]}" preserveAspectRatio="xMidYMid meet">${barcodeContent}</svg>
-  <text x="25" y="28.5" text-anchor="middle" font-family="monospace" font-size="2.8" fill="#000">${barcodeValue}</text>
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="20mm" viewBox="0 0 40 20">
+  <rect x="0" y="0" width="40" height="20" fill="#fff"/>
+  <svg x="1.5" y="1" width="37" height="15" viewBox="${viewBox[1]}" preserveAspectRatio="xMidYMid meet">${barcodeContent}</svg>
+  <text x="20" y="19" text-anchor="middle" font-family="monospace" font-size="2.2" fill="#000">${barcodeValue}</text>
 </svg>`;
 }
