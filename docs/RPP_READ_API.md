@@ -1,4 +1,6 @@
-# RPP-WaWi-Lesevertrag v1 – Implementierung, nicht deployed
+# RPP-WaWi-Lesevertrag v1
+
+**Produktionsstand 29.11.2026:** Der read-only Router wurde aus Commit `3976b26a53de551999148307c9a66b63832a57e3` mit Railway-Deployment `04d29b1d-156a-4286-9deb-7920a7668144` gezielt ausgerollt und startete erfolgreich. Ohne die folgenden Schlüssel bleibt der Endpunkt gesperrt; ein anonymer GET antwortete `503 rpp_not_configured`. Die RPP-Anbindung und ein echter Abruf mit einem verifizierten Kundenkonto sind damit noch **nicht** aktiviert oder getestet. Die vorhandenen fremden vorgemerkten Railway-Änderungen wurden nicht übernommen.
 
 ## Zweck und Grenzen
 
@@ -80,4 +82,4 @@ Die Cent-Summe und Bestellanzahl sind Dezimal-Strings, um Überläufe/Fließkomm
 
 `scripts/test-rpp-read.sh` benötigt installierte Node-Abhängigkeiten und lokale PostgreSQL-16-Binaries. Es erzeugt eine neue temporäre Instanz nur auf einem privaten Unix-Socket ohne TCP-Listener, ausschließlich synthetische Daten und löscht sie anschließend. Nie gegen echte Kunden-/Produktivdaten umstellen. Danach `npx tsc --noEmit`.
 
-Für den tatsächlichen Anschluss fehlen insbesondere: RPP-seitiger Aufrufer mit verlässlicher persönlicher Mailbestätigung, Zugriffskontrolle und JWT-Signatur; sichere Provisionierung beider neuen Secrets/TLS/Gateway-Rate-Limit; belastbare EUR-/Brutto- und historische Datenprüfung; fachliche Festlegung der 150-Euro-Basis inklusive Erstattungen und Vollständigkeit; manueller Prüfprozess sowie gesonderte Owner-Freigabe. Änderungen prüfen, separat freigeben und erst anschließend gegebenenfalls deployen. Es wurde nichts committed oder deployed.
+Für den tatsächlichen Anschluss fehlen insbesondere: der in den Produktivstand integrierte RPP-seitige Aufrufer mit verlässlicher persönlicher Mailbestätigung, Zugriffskontrolle und JWT-Signatur; sichere Provisionierung beider neuen Secrets/TLS/Gateway-Rate-Limit; belastbare EUR-/Brutto- und historische Datenprüfung; manueller Prüfprozess sowie gesonderte Owner-Freigabe. Der oben beschriebene Router ist bereits deployed, aber weiterhin unkonfiguriert und nicht zum Zugriff freigeschaltet. Ein isolierter RPP-Bewerbungskandidat mit Mock-Integration ist vorhanden, jedoch noch nicht produktiv zusammengeführt. Die Nutzerregel lautet mindestens 150 Euro insgesamt, bezahlt und versendet; die erkannten Datenmodellgrenzen sind im manuellen Review offenzulegen, nicht stillschweigend als vollständige Historie zu behandeln.
