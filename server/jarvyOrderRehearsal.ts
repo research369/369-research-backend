@@ -11,6 +11,9 @@ process.env.RESEND_API_KEY='';process.env.BUNQ_API_KEY='';process.env.JARVY_WRIT
 const db=new pg.Pool({connectionString});
 assert.equal((await db.query("SELECT count(*)::int n FROM information_schema.tables WHERE table_schema='public'")).rows[0].n,0,'Fresh empty database required');
 await db.query(await readFile('/tmp/jarvy-wawi-schema.sql','utf8'));
+// Native checkout queues durable tasks; this migration is part of its actual
+// schema and must exist in the empty disposable fixture as well.
+await db.query(await readFile(new URL('../drizzle/migrations/priority_0032_order_integrity.sql',import.meta.url),'utf8'));
 await db.query("CREATE SEQUENCE rehearsal_order_seq; CREATE FUNCTION next_order_id() RETURNS text LANGUAGE sql AS $$ SELECT 'TEST-' || nextval('rehearsal_order_seq')::text $$;");
 await db.query("INSERT INTO users(username,password_hash,role) VALUES('isolated-operator','not-a-login','admin')");
 await db.query("INSERT INTO customers(name,first_name,last_name,email,phone,street,house_number,zip,city,country) VALUES('Test Person','Test','Person','test@example.test','000','Teststraße','1','1010','Wien','AT')");

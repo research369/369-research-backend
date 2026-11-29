@@ -10,7 +10,9 @@ const enabled = process.env.OPS_ISOLATED_REHEARSAL === "true";
 test("reviewed island postcodes: actual handler permanently refuses cold before writes, normal shipping survives", { skip: !enabled }, async () => {
   assert.equal(process.env.DATABASE_URL, isolatedOperationsDatabase());
   const pool=await getPool();assert(pool);assert(REVIEWED_ISLAND_POSTAL_RULES.length>0,"No reviewed rules loaded");
-  for(const [sku,name,category] of [["POSTAL-NASAL","Synthetic Nasenspray (10 mg)","Nasensprays"],["POSTAL-VIAL","Synthetic Vial (10 mg)","Peptide"]])
+  // Cold-route coverage uses a currently sellable catalogue form, not a ready
+  // nasal spray whose sale is independently forbidden by nasalSalesPolicy.
+  for(const [sku,name,category] of [["POSTAL-NASAL","Synthetic Plug&Play Patrone (10 mg)","Peptide"],["POSTAL-VIAL","Synthetic Vial (10 mg)","Peptide"]])
     await pool.query('INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category,is_active) VALUES($1,$2,100,$1,1,200,$3,1)',[sku,name,category]);
   await pool.query("INSERT INTO shop_settings(key,value) VALUES('address_validation_enabled','false') ON CONFLICT(key) DO UPDATE SET value='false'");
   const config={...defaultGlobalAutomaticDiscountConfig,percentage:36.9,startsAt:"2020-01-01T00:00:00.000Z",expiresAt:"2099-01-01T00:00:00.000Z",exclusiveCampaign:true,freeShippingEnabled:true,freeShippingMinOrder:150,freeShippingRegions:["de","eu","ch"],coldShippingSurcharge:15,freeBacWaterPerPaidVial:true,stackWithPromotionCodes:false,stackWithPartnerCreatorCodes:false,stackWithKwk:false};

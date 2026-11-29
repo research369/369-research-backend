@@ -25,6 +25,7 @@ test("real checkout handler: BF prices, no-code enforcement, island refusal, exp
       [`${id.toUpperCase()}-${isBio ? "20" : "10"}MG`, `Synthetic ${id} (${isBio ? "20" : "10"} mg)`, id, isBio ? 39 : 100, category, JSON.stringify(categories)]);
   }
   await pool.query("INSERT INTO shop_settings(key,value) VALUES('address_validation_enabled','false') ON CONFLICT(key) DO UPDATE SET value='false'");
+  await pool.query("INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category,is_active) VALUES('BAC-10ML','BAC Wasser 10 ml',100,'bac-wasser',1,5,'Zubehör',1)");
   await upsert(base);
   const caller = orderRouter.createCaller({ req: { headers: {} }, res: {}, user: null, operationsPreview: {} } as any);
   const make = (sku: string, country = "DE", zip = "10115", city = "Berlin") => ({
@@ -52,11 +53,9 @@ test("real checkout handler: BF prices, no-code enforcement, island refusal, exp
     assert.equal(tagged.operationsPreview.shipping, 8); // below 150: base only, never +15 cooling
     assert.equal(tagged.operationsPreview.items.filter((line: any) => taggedBioIds.includes(line.shopProductId)).length, 3);
     assert(tagged.operationsPreview.items.every((line: any) => line.price === 39));
-    const manipulated: any = await withReadOnlyDatabase(() => caller.create({
+    await assert.rejects(withReadOnlyDatabase(() => caller.create({
       ...taggedCart, items: taggedCart.items.map((line) => ({ ...line, isNasalSpray: true, isNasalDiySet: true })),
-    }));
-    assert.equal(manipulated.operationsPreview.subtotal, 117);
-    assert.equal(manipulated.operationsPreview.shipping, 8);
+    })), /NASAL_DIY_OPTION_UNAVAILABLE|READY_NASAL_SALE_DISABLED/);
     // An availability tag must not activate cooling even on an island route.
     const taggedIsland: any = await withReadOnlyDatabase(() => caller.create({
       ...taggedCart, customer: make("bronchogen", "GB", "SW1A 1AA", "London").customer,
@@ -72,15 +71,16 @@ test("real checkout handler: BF prices, no-code enforcement, island refusal, exp
       const plain: any = await withReadOnlyDatabase(() => caller.create(make(id)));
       assert.equal(plain.operationsPreview.subtotal, 100);
       assert.equal(plain.operationsPreview.shipping, 8);
-      const diy: any = await withReadOnlyDatabase(() => caller.create({
+      await assert.rejects(withReadOnlyDatabase(() => caller.create({
         ...make(id), items: [{ ...make(id).items[0], isNasalSpray: true, isNasalDiySet: true, isPlugPlay: true }],
+      })), /PRODUCT_FORM_UNAVAILABLE/);
+      const diy: any = await withReadOnlyDatabase(() => caller.create({
+        ...make(id), items: [{ ...make(id).items[0], isNasalSpray: true, isNasalDiySet: true, isPlugPlay: false }],
       }));
       assert.equal(diy.operationsPreview.subtotal, 107); // only existing allowlisted +7 DIY option
       assert.equal(diy.operationsPreview.shipping, 8); // unmixed kit, not a ready spray
     }
-    const readyNasal: any = await withReadOnlyDatabase(() => caller.create(make("BF-NASAL")));
-    assert.equal(readyNasal.operationsPreview.subtotal, 200);
-    assert.equal(readyNasal.operationsPreview.shipping, 15); // true catalogue spray is still mandatory cold
+    await assert.rejects(withReadOnlyDatabase(() => caller.create(make("BF-NASAL"))), /READY_NASAL_SALE_DISABLED/);
     await assert.rejects(withReadOnlyDatabase(() => caller.create({ ...make("BF-VIAL"), items: [...make("BF-VIAL").items, { ...make("BF-VIAL").items[0], price: 0, isFreeGift: true }] })), /SHOP_GRATISPOSITION_NICHT_AUTORISIERT/);
     const pen: any = await withReadOnlyDatabase(() => caller.create(make("BF-PEN")));
     assert.equal(pen.operationsPreview.subtotal, 30);
@@ -99,15 +99,15 @@ test("real checkout handler: BF prices, no-code enforcement, island refusal, exp
     for (const attempt of [{ discountCode: "OTHER" }, { partnerCode: "CREATOR" }, { kwkCode: "REF" }, { kwkCreditUsed: 1 }, { creditUsed: 1 }]) {
       await assert.rejects(withReadOnlyDatabase(() => caller.create({ ...make("BF-VIAL"), ...attempt })), /exklusiv/);
     }
-    await assert.rejects(withReadOnlyDatabase(() => caller.create(make("BF-NASAL", "GB", "SW1A 1AA", "London"))), /KUEHLVERSAND_INSEL_AUSGESCHLOSSEN/);
+    await assert.rejects(withReadOnlyDatabase(() => caller.create(make("BF-READY", "GB", "SW1A 1AA", "London"))), /KUEHLVERSAND_INSEL_AUSGESCHLOSSEN/);
     const standardIsland: any = await withReadOnlyDatabase(() => caller.create(make("BF-VIAL", "GB", "SW1A 1AA", "London")));
     assert.equal(standardIsland.operationsPreview.total, 126.2);
     const admin = orderRouter.createCaller({ req: { headers: {} }, res: {}, user: { id: 99999, role: "admin", username: "local-test" }, operationsPreview: {} } as any);
-    const pickupInput = { ...make("BF-NASAL", "GB", "SW1A 1AA", "London"), orderSource: "wawi_manual" as const, shippingCountry: "Abholung", subtotal: 200, total: 200, items: [{ ...make("BF-NASAL").items[0], price: 200 }] };
+    const pickupInput = { ...make("BF-READY", "GB", "SW1A 1AA", "London"), orderSource: "wawi_manual" as const, shippingCountry: "Abholung", subtotal: 200, total: 200, items: [{ ...make("BF-READY").items[0], price: 200 }] };
     const pickup: any = await withReadOnlyDatabase(() => admin.create(pickupInput));
     assert.equal(pickup.operationsPreview.shipping, 0);
     assert.equal(pickup.operationsPreview.total, 126.2);
-    await assert.rejects(withReadOnlyDatabase(() => caller.create({ ...make("BF-NASAL", "GB", "SW1A 1AA", "London"), shippingCountry: "Abholung" })), /KUEHLVERSAND_INSEL_AUSGESCHLOSSEN/);
+    await assert.rejects(withReadOnlyDatabase(() => caller.create({ ...make("BF-READY", "GB", "SW1A 1AA", "London"), shippingCountry: "Abholung" })), /KUEHLVERSAND_INSEL_AUSGESCHLOSSEN/);
     // A public flag must not grant free shipping outside the campaign.
     await upsert({ ...base, expiresAt: "2020-01-02T00:00:00.000Z" });
     const expired: any = await withReadOnlyDatabase(() => caller.create({ ...make("BF-VIAL"), freeBaseShippingRequested: true }));
