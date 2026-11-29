@@ -30,6 +30,7 @@ import { qrCampaignRouter } from "./qrCampaignRouter.js";
 import { goodieRouter } from "./goodieRouter.js";
 import { customerDataChangeRouter } from "./customerDataChangeRouter.js";
 import { dashboardRouter } from "./dashboardRouter.js";
+import { internalBarcodeRouter } from "./internalBarcodeRouter.js";
 import { adminChangeLogRouter } from "./adminChangeLogRouter.js";
 import { screenshotOrderRouter } from "./screenshotOrderRouter.js";
 
@@ -62,6 +63,7 @@ export const appRouter = router({
   goodie: goodieRouter,
   customerDataChange: customerDataChangeRouter,
   dashboard: dashboardRouter,
+  internalBarcode: internalBarcodeRouter,
   adminChangeLog: adminChangeLogRouter,
 });
 
