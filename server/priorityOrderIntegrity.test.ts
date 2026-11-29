@@ -5,7 +5,8 @@ import {readFile} from 'node:fs/promises';
 import {sql} from 'drizzle-orm';
 import {ENV} from './env.js';
 import {getDb,getPool,closeDb} from './db.js';
-import {orderRouter} from './orderRouter.js';
+import {orderRouter,createOrderRouter} from './orderRouter.js';
+import type {RppOrderIntegration} from './rppOrderIntegration.js';
 import {ensureGoodieSchema} from './goodieSchema.js';
 import {ensureAdminChangeLogSchema} from './adminChangeLogService.js';
 import {ensureCustomerOrderBlockSchema} from './customerOrderBlockService.js';
@@ -42,14 +43,16 @@ before(async()=>{
   await ensurePermissionsSchema();await ensureAccountSecuritySchema();await ensurePartnerFinancialSchema();
   await ensureCustomerDataChangeSchema();
   await ensurePriorityOrderIntegritySchema(); // idempotent migration repeat
+  await pool.query('CREATE TABLE rpp_test_claims(proof_id text UNIQUE NOT NULL, order_id text PRIMARY KEY, snapshot jsonb NOT NULL)');
 });
 beforeEach(async()=>{
  external=0;
+ process.env.RPP_CHECKOUT_ENABLED='';
  await pool.query(`DROP TRIGGER IF EXISTS priority_fail_item ON order_items;
    DROP TRIGGER IF EXISTS priority_fail_delete ON orders;
    DROP TRIGGER IF EXISTS priority_fail_kwk_cancel ON kwk_ledger;
    DROP TRIGGER IF EXISTS priority_fail_cache ON kwk_accounts;
-   TRUNCATE customer_data_change_confirmations,customer_data_change_events,goodie_assignments,priority_stock_returns,priority_order_actions,priority_order_tasks,priority_checkout_receipts,stock_history,order_items,orders,customers,articles,partners,partner_programs,kwk_accounts,partner_transactions,kwk_ledger,kwk_referrals,invoices,shop_settings CASCADE;
+   TRUNCATE rpp_test_claims,customer_data_change_confirmations,customer_data_change_events,goodie_assignments,priority_stock_returns,priority_order_actions,priority_order_tasks,priority_checkout_receipts,stock_history,order_items,orders,customers,articles,partners,partner_programs,kwk_accounts,partner_transactions,kwk_ledger,kwk_referrals,invoices,shop_settings CASCADE;
    INSERT INTO articles(id,sku,name,shop_product_id,stock,is_active,shop_visible,category,selling_price,sale_price,variants)
    VALUES(9001,'SYNTHETIC-10MG','Synthetic (10 mg)','synthetic',10,1,1,'Peptide',20,0,'[]'),
    (9002,'SUBSTITUTED-5MG','Actual replacement (5 mg)','replacement',4,1,1,'Peptide',10,0,'[]'),
@@ -455,4 +458,138 @@ test('ACTUAL order.update: derived partner discount, explicit override and prote
  await assert.rejects(caller().update({...p,discountBreakdown:[]}),conflict('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED'));
  await seedOrder('PAID-ZERO',{status:'bezahlt',paidAt:new Date(),discount:'20',shipping:'0',total:'0'});p=await editPayload('PAID-ZERO');assert((await caller().update(p)).unchanged);
  await assert.rejects(caller().update({...p,discount:19,total:1}),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
+});
+
+// RPP exercises the real order.create handler against this script's dedicated
+// throwaway PostgreSQL. This provider is a test double, NOT a real identity bridge.
+const rppProof = 'r'.repeat(48);
+function mockRppIntegration(options:{kind?:'new'|'self'; failClaim?:boolean; failQuote?:boolean}={}): RppOrderIntegration {
+  return {
+    async lockAndValidateQuote(tx, q) {
+      if (options.failQuote) throw Error('RPP_QUOTE_CHANGED');
+      const r:any = await tx.execute(sql`SELECT selling_price, is_active FROM articles WHERE id=9001 FOR UPDATE`);
+      if (Number(r.rows[0]?.selling_price)!==20 || Number(r.rows[0]?.is_active)!==1 || q.subtotal!==20) throw Error('RPP_QUOTE_CHANGED');
+      return {shopActionPercentage:q.globalCampaign?.percentage ?? 0,shopActionPolicyId:'synthetic-test-only',campaignAllowsRpp:true};
+    },
+    provider: {
+      async lockAndResolve(tx, context) {
+        if (context.proof!==rppProof || context.customer.email!=='synthetic@example.test') return null;
+        // Mock-only serialisation: real identity, alias history and ALL other
+        // checkout paths must use the same locks before this can ever go live.
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('rpp-synthetic-test',0))`);
+        const claimed:any=await tx.execute(sql`SELECT order_id FROM rpp_test_claims WHERE proof_id='test-proof'`);
+        if (claimed.rows.length) throw Error('RPP_PROOF_ALREADY_USED');
+        if (options.kind!=='self') {
+          const old:any=await tx.execute(sql`SELECT order_id FROM orders WHERE lower(email)='synthetic@example.test' LIMIT 1`);
+          if (old.rows.length) throw Error('RPP_NOT_FIRST_PURCHASE');
+        }
+        const common={partnerId:'test-partner',consentId:'test-consent',consentActive:true as const,activePartner:true as const,commissionPercent:10};
+        return options.kind==='self'
+          ? {...common,kind:'partner_self_order' as const,authenticatedPartnerId:'test-partner',sessionVerified:true as const}
+          : {...common,kind:'referred_new_customer' as const,customerIdentityId:'test-customer',attributionProofId:'test-proof',attributionValidUntil:'2100-01-01T00:00:00Z',attributionVerified:true as const,notSelfReferral:true as const,firstQualifyingPurchase:true as const};
+      },
+      async persistAndClaim(tx,id,snapshot) {
+        await tx.execute(sql`INSERT INTO rpp_test_claims(proof_id,order_id,snapshot) VALUES('test-proof',${id},${JSON.stringify(snapshot)}::jsonb)`);
+        if(options.failClaim) throw Error('RPP_LOCAL_CLAIM_FAILURE');
+      },
+    },
+  };
+}
+function rppCaller(options:Parameters<typeof mockRppIntegration>[0]={}) {
+  return createOrderRouter(mockRppIntegration(options)).createCaller({req:{headers:{}},res:{},user:{id:1,username:'local-admin',role:'admin'}} as any);
+}
+const rppInput=(extra:any={})=>input({rppCheckoutProof:rppProof,...extra});
+
+test('ACTUAL RPP handler: disabled or unbound production router fails closed; legacy checkout is unchanged',async()=>{
+  await assert.rejects(rppCaller().create(rppInput()),/RPP_CHECKOUT_UNAVAILABLE/);
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await assert.rejects(caller().create(rppInput()),/RPP_CHECKOUT_UNAVAILABLE/);
+  await assert.rejects(rppCaller().create(rppInput({checkoutIdempotencyKey:undefined})),/RPP_CHECKOUT_INTENT_REQUIRED/);
+  assert.equal(await count('orders'),0);assert.equal(await stock(),10);
+  await caller().create(input());assert.equal(await count('orders'),1);assert.equal(await stock(),9);assert.equal(external,0);
+});
+
+test('ACTUAL RPP handler: 10% first purchase, one receipt/claim/stock under same-key race; no secret in response',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  const data=rppInput({subtotal:0.01,discount:0,shipping:0,total:0.01});
+  const [a,b]=await Promise.all([rppCaller().create(data),rppCaller().create(data)]);
+  assert.equal(a.orderId,b.orderId);assert.equal(await count('orders'),1);assert.equal(await count('rpp_test_claims'),1);
+  assert.equal(await count('priority_checkout_receipts'),1);assert.equal(await count('stock_history'),1);assert.equal(await stock(),9);
+  const o=(await pool.query('SELECT subtotal,discount,shipping,total,partner_discount,kwk_credit_used,discount_breakdown FROM orders')).rows[0];
+  assert.equal(o.subtotal,'20.00');assert.equal(o.discount,'2.00');assert.equal(o.shipping,'18.00');assert.equal(o.total,'36.00');
+  assert.equal(o.partner_discount,'0.00');assert.equal(o.kwk_credit_used,'0.00');assert.equal(o.discount_breakdown[0].source,'rpp_discount');
+  assert(!JSON.stringify(a).includes(rppProof));assert(!JSON.stringify((await pool.query('SELECT response FROM priority_checkout_receipts')).rows).includes(rppProof));
+  process.env.RPP_CHECKOUT_ENABLED=''; const replay=await rppCaller().create(data);assert.equal(replay.orderId,a.orderId);assert.equal(await stock(),9);assert.equal(external,0);
+});
+
+test('ACTUAL RPP handler: self 15% becomes 7.5% above 25% and synthetic snapshot rounds commission',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await pool.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1)",[JSON.stringify({enabled:true,percentage:30,expiresAt:'2100-01-01T00:00:00Z',labelDe:'Synthetic',labelEn:'Synthetic'})]);
+  const response=await rppCaller({kind:'self'}).create(rppInput());
+  const o=(await pool.query('SELECT discount,total,discount_breakdown FROM orders WHERE order_id=$1',[response.orderId])).rows[0];
+  assert.equal(o.discount,'7.05');assert.equal(o.total,'30.95');assert.deepEqual(o.discount_breakdown.map((x:any)=>x.amount),[6,1.05]);
+  const snapshot=(await pool.query('SELECT snapshot FROM rpp_test_claims')).rows[0].snapshot;
+  assert.equal(snapshot.discountPercentage,7.5);assert.equal(snapshot.commissionHalved,true);assert.equal(snapshot.commissionAmount,0.65);assert.equal(external,0);
+});
+
+test('ACTUAL RPP handler: a late claim failure rolls order, receipt, stock and claim back together',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await assert.rejects(rppCaller({failClaim:true}).create(rppInput()),/RPP_LOCAL_CLAIM_FAILURE/);
+  for(const table of ['orders','order_items','stock_history','priority_checkout_receipts','rpp_test_claims'])assert.equal(await count(table),0);
+  assert.equal(await stock(),10);
+  const retry=await rppCaller().create(rppInput());assert(retry.success);assert.equal(await stock(),9);assert.equal(external,0);
+});
+
+test('ACTUAL RPP handler: quote/identity rejections and prior non-RPP order do not create RPP orders',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await assert.rejects(rppCaller({failQuote:true}).create(rppInput()),/RPP_QUOTE_CHANGED/);
+  await assert.rejects(rppCaller().create(rppInput({rppCheckoutProof:'x'.repeat(48)})),/RPP_NOT_ELIGIBLE/);
+  await caller().create(input());
+  await assert.rejects(rppCaller().create(rppInput({checkoutIdempotencyKey:'b'.repeat(64)})),/RPP_NOT_FIRST_PURCHASE/);
+  assert.equal(await count('orders'),1);assert.equal(await count('rpp_test_claims'),0);assert.equal(await stock(),9);assert.equal(external,0);
+});
+
+test('ACTUAL RPP handler: concurrent different intents cannot both claim one synthetic proof',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  const values=await Promise.allSettled([rppCaller().create(rppInput()),rppCaller().create(rppInput({checkoutIdempotencyKey:'b'.repeat(64)}))]);
+  assert.equal(values.filter(x=>x.status==='fulfilled').length,1);assert.equal(values.filter(x=>x.status==='rejected').length,1);
+  assert.equal(await count('orders'),1);assert.equal(await count('rpp_test_claims'),1);assert.equal(await stock(),9);assert.equal(external,0);
+});
+
+test('ACTUAL RPP handler: incomplete financial lifecycle blocks cancellation, paid status and delete without writes',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  const c=rppCaller();const r=await c.create(rppInput());
+  await assert.rejects(c.cancel({orderId:r.orderId,restock:true,reason:'Synthetic cancellation'}),/RPP_FINANCIAL_RECONCILIATION_UNAVAILABLE/);
+  await assert.rejects(c.updateStatus({orderId:r.orderId,status:'bezahlt'}),/RPP_FINANCIAL_RECONCILIATION_UNAVAILABLE/);
+  await assert.rejects(c.delete({orderId:r.orderId}),/RPP_FINANCIAL_RECONCILIATION_UNAVAILABLE/);
+  assert.equal(await count('orders'),1);assert.equal(await count('rpp_test_claims'),1);assert.equal(await stock(),9);assert.equal(external,0);
+});
+
+test('ACTUAL RPP handler: exactly 25% preserves the full 15% self rate and commission',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await pool.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1)",[JSON.stringify({enabled:true,percentage:25,expiresAt:'2100-01-01T00:00:00Z',labelDe:'Synthetic',labelEn:'Synthetic'})]);
+  await rppCaller({kind:'self'}).create(rppInput());
+  const o=(await pool.query('SELECT discount,total FROM orders')).rows[0];assert.deepEqual(o,{discount:'7.25',total:'30.75'});
+  const s=(await pool.query('SELECT snapshot FROM rpp_test_claims')).rows[0].snapshot;
+  assert.equal(s.discountPercentage,15);assert.equal(s.commissionHalved,false);assert.equal(s.commissionAmount,1.28);
+});
+
+test('ACTUAL RPP handler: KWK credit and creator benefit cannot combine with RPP',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await seedCheckoutCredit();
+  await assert.rejects(rppCaller().create(rppInput({kwkCreditUsed:10,kwkCreditToken:createKwkToken(1)})),/RPP_KWK_EXCLUDED/);
+  await pool.query(`INSERT INTO partner_programs(key,label,customer_discount_policy,commission_policy,settlement_method,allow_self_order_credit,active) VALUES
+    ('creator','Creator','each_valid_code_use','each_paid_code_order','payout',false,true);
+    INSERT INTO partners(id,name,email,code,partner_number,program_key) VALUES(9,'Synthetic Creator','creator@example.invalid','OTHER','OWN9','creator');
+    INSERT INTO partner_codes(partner_id,display_code,code_normalized,commission_percent,customer_discount_percent) VALUES(9,'OTHER','OTHER',5,10)`);
+  await assert.rejects(rppCaller().create(rppInput({partnerCode:'OTHER'})),/RPP_PARTNER_CREATOR_EXCLUDED/);
+  assert.equal(await count('orders'),0);assert.equal(await count('rpp_test_claims'),0);assert.equal(await count('stock_history'),0);assert.equal(await stock(),10);
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM kwk_ledger WHERE type='redeemed'")).rows[0].n,0);assert.equal(external,0);
+});
+
+test('ACTUAL RPP handler: exclusive global campaign is not combined with RPP',async()=>{
+  process.env.RPP_CHECKOUT_ENABLED='true';
+  await pool.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1)",[JSON.stringify({enabled:true,percentage:30,exclusiveCampaign:true,expiresAt:'2100-01-01T00:00:00Z',labelDe:'Synthetic',labelEn:'Synthetic'})]);
+  await assert.rejects(rppCaller().create(rppInput()),/RPP_CAMPAIGN_EXCLUDED/);
+  assert.equal(await count('orders'),0);assert.equal(await count('rpp_test_claims'),0);assert.equal(await stock(),10);
 });

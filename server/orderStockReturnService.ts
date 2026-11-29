@@ -2,6 +2,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { articles, orders, orderItems, stockHistory } from '../drizzle/schema.js';
 import { applyStockMovement } from './stockMovementService.js';
 import { resultRows } from './priorityOrderIntegrity.js';
+import { assertNoUnreconciledRppOrder } from './rppOrderProtection.js';
 export async function lockOrder(tx: any, orderId: string) {
   const [order] = await tx.select().from(orders).where(eq(orders.orderId, orderId)).for('update');
   if (!order) throw Error('ORDER_NOT_FOUND');
@@ -11,6 +12,7 @@ export function assertUnshipped(order: any) {
   if (order.shippedAt || order.deliveredAt || ['versendet','zugestellt','abgeholt'].includes(order.status)) throw Error('ORDER_RETURN_MANUAL_REVIEW_REQUIRED');
 }
 export async function assertOrderFinanciallyEditable(tx: any, order: any) {
+  assertNoUnreconciledRppOrder(order);
   assertUnshipped(order);
   if (order.paidAt || order.bunqPaymentId || order.bunqMatchedAt || !['offen','storniert'].includes(order.status))
     throw Error('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED');
@@ -30,6 +32,7 @@ export async function assertOrderFinanciallyEditable(tx: any, order: any) {
  * even when entries were subsequently reversed or an order was cancelled.
  */
 export async function assertOrderDeletable(tx: any, order: any) {
+  assertNoUnreconciledRppOrder(order);
   assertUnshipped(order);
   const zeroPaidMarker = order.status === 'bezahlt' && !!order.paidAt && Number(order.total) === 0
     && !order.cancelledAt && !order.partnerSourceId && !order.partnerCodeIdSnapshot && !order.partnerCode && !order.partnerNumber

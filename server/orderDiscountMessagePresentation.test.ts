@@ -104,3 +104,12 @@ test('partial with no classified product discount does not assert a complete zer
   assert.match(result.text, /vollständige Warenrabattquote ist unbekannt/);
   assert.doesNotMatch(result.text, /🎉/);
 });
+
+test('server-generated RPP discount is a product discount, not unallocated credit', () => {
+  const result = buildOrderDiscountMessagePresentation({ subtotal: 20, discount: 2, shipping: 18, total: 36,
+    discountBreakdown: [{ source: 'rpp_discount', label: 'RPP-Neukundenrabatt', amount: 2, percentage: 10 }] });
+  assert.equal(result.state, 'complete');
+  assert.equal(result.productDiscountCents, 200);
+  assert.equal(result.unallocatedCents, 0);
+  assert.equal(result.totalCents, 3600);
+});

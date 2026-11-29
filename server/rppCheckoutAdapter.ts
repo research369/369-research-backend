@@ -3,7 +3,7 @@ import { calculateProgramDiscount } from "./partnerProgramService.js";
 import { calculateCommissionAmount } from "./partnerCreditService.js";
 import { calculateAuthoritativeShopCheckoutPricing } from "./shopCheckoutPricing.js";
 
-/** No router imports this adapter yet. Enabling the flag without the real binding is an error. */
+/** Production orderRouter has no real provider; an RPP attempt fails closed. */
 export function isRppCheckoutEnabled(env: Record<string, string | undefined> = process.env): boolean {
   return env.RPP_CHECKOUT_ENABLED === "true";
 }
