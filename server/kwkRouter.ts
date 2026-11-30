@@ -32,6 +32,7 @@ import { assertNoExclusiveCampaignBenefitFromDb } from "./exclusiveCampaignPolic
 import bcrypt from "bcryptjs";
 import { router, publicProcedure, adminProcedure, middleware } from "./trpc.js";
 import { getPool } from "./db.js";
+import { isCustomerPartnerBenefitBlocked, PARTNER_BENEFITS_BLOCKED } from "./customerPartnerBenefitBlock.js";
 import { ENV } from "./env.js";
 import {
   isKwkEnabled,
@@ -223,6 +224,9 @@ export const kwkRouter = router({
       const pool = await getPool();
       if (!pool) throw new Error("Database not available");
 
+      if (await isCustomerPartnerBenefitBlocked(input, pool)) {
+        throw new Error(PARTNER_BENEFITS_BLOCKED);
+      }
       // Passwort hashen (bcrypt, gleiche Methode wie Partner-Auth)
       const passwordHash = await bcrypt.hash(input.password, 12);
       const client = await pool.connect();

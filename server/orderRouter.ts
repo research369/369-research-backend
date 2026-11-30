@@ -6,6 +6,7 @@ import { updateOrderAtomically } from './orderEditService.js';
 import { orderCleanupPreview, orderCleanupError } from './orderCleanupPreview.js';
 import { reverseOrderFinancesInTransaction } from './priorityOrderFinancialAdapter.js';
 import { canonicalizeOrderPickupCustomer } from './orderPickupAddressContract.js';
+import { assertCustomerPartnerBenefitsAllowed } from './customerPartnerBenefitBlock.js';
 import { previewCustomerOrderRecipient, applyCustomerOrderRecipientCorrection } from './orderRecipientCorrectionService.js';
 import {nextCustomerNumber} from './customerNumberService.js';
 import {checkCustomerCreationMaintenance} from './customerCreationMaintenance.js';
@@ -276,6 +277,7 @@ export const orderRouter = router({
       assertNoMixedPartnerOrderInput(input);
       assertManualSaleRole(input.orderSource, ctx.user);
       input.customer = canonicalizeOrderPickupCustomer(input.customer);
+      await assertCustomerPartnerBenefitsAllowed(input);
       if (ctx.screenshotOrder && (ctx.user?.role !== 'admin' || input.orderSource !== 'wawi_manual' || input.storeKey !== '369research' || input.stockOverride || input.partnerCode || input.partnerNumber || input.kwkCode || input.creditUsed || input.kwkCreditUsed || input.qrAttributionToken || input.sendOrderConfirmation)) throw Error('SCREENSHOT_ORDER_SCOPE');
       const db = await getDb();
       if (!db) throw new Error("Database not available");
