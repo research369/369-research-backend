@@ -33,9 +33,11 @@ import { dashboardRouter } from "./dashboardRouter.js";
 import { internalBarcodeRouter } from "./internalBarcodeRouter.js";
 import { adminChangeLogRouter } from "./adminChangeLogRouter.js";
 import { screenshotOrderRouter } from "./screenshotOrderRouter.js";
+import { checkoutRecoveryRouter } from './checkoutRecoveryRouter.js';
 
 export const appRouter = router({
   order: orderRouter,
+  checkoutRecovery: checkoutRecoveryRouter,
   screenshotOrder: screenshotOrderRouter,
   article: articleRouter,
   customer: customerRouter,
