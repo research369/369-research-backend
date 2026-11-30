@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { getPool, closeDb, withReadOnlyDatabase } from "./db.js";
 import { searchOperations } from "./operationsSearch.js";
 import { simulateCheckout } from "./operationsSimulation.js";
+import {orderRouter} from "./orderRouter.js";
 test(
   "isolated canonical simulation: discount and stock, no writes or external calls",
   { skip: process.env.OPS_ISOLATED_REHEARSAL !== "true" },
@@ -432,3 +433,29 @@ test(
     }
   },
 );
+
+test("public Peptidpen preview reuses actual checkout in READ ONLY with no orders, inventory, customer or communication writes", {skip:process.env.OPS_ISOLATED_REHEARSAL!=="true"}, async()=>{
+  assert.equal(process.env.DATABASE_URL,isolatedOperationsDatabase());
+  const pool=await getPool();assert(pool);
+  const sku="PEN-PREVIEW-"+randomUUID().slice(0,8);
+  const cartridgeSku="CARTRIDGE-PREVIEW-"+randomUUID().slice(0,8);
+  await pool.query("INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category,is_active) VALUES($1,'Synthetic Pen mit Case',3,'forscherpen',1,49,'Zubehör',1),($2,'Synthetic 369 Plug&Play Patrone',3,'unreleased-cartridge-fixture',1,80,'369 Plug&Play Patronen',1)",[sku,cartridgeSku]);
+  await pool.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1),('address_validation_enabled','false') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",[JSON.stringify({enabled:false})]);
+  const counts=async()=>(await pool.query("SELECT (SELECT COUNT(*) FROM orders) orders,(SELECT COUNT(*) FROM customers) customers,(SELECT COUNT(*) FROM stock_history) stock_history,(SELECT COUNT(*) FROM customer_communications) communications")).rows[0];
+  const before=await counts();
+  const originalFetch=globalThis.fetch;globalThis.fetch=async()=>{throw Error("External calls forbidden");};
+  const caller=orderRouter.createCaller({req:{headers:{}},res:{},user:null} as any);
+  const request={communicationLanguage:"en" as const,items:[{reference:sku,quantity:1}],customer:{firstName:"Synthetic",lastName:"Fixture",email:"preview@example.invalid",phone:"+49123456789",street:"Fixture",houseNumber:"1",zip:"10115",city:"Berlin",country:"DE" as const,deliveryType:"home" as const}};
+  try {
+    const result=await caller.peptidpenPreview(request);
+    assert.equal(result.subtotal,49);assert.equal(result.discount,0);assert.equal(result.shipping,8);assert.equal(result.total,57);assert.equal(result.checkoutEnabled,false);
+    assert(!JSON.stringify(result).includes("preview@example.invalid"));
+    assert(!("orderId" in result));assert(!("paymentInstructions" in result));
+    await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:sku,quantity:4}]}),/UNAVAILABLE/);
+    await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:cartridgeSku,quantity:1}]}),/PROFILE_NOT_RELEASED/);
+    const authenticated=orderRouter.createCaller({req:{headers:{authorization:"Bearer synthetic-not-a-token"}},res:{},user:null} as any);
+    await assert.rejects(authenticated.peptidpenPreview(request),/ANONYMOUS_PREVIEW_ONLY/);
+    assert.deepEqual(await counts(),before);
+    assert.equal((await pool.query("SELECT stock FROM articles WHERE sku=$1",[sku])).rows[0].stock,3);
+  }finally{globalThis.fetch=originalFetch;await closeDb();}
+});

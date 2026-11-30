@@ -25,7 +25,7 @@ test("foreign domains, random previews, suffix attacks and ports stay denied", (
   }
 });
 test("only exact public routes/methods pass, including preflight", () => {
-  for (const [path, method] of [["article.shopProducts", "GET"], ["article.shopArticle", "GET"], ["shopSettings.getShopStatus", "GET"], ["shopSettings.getBankTransferPresentation", "GET"], ["order.checkoutStatus", "GET"], ["order.create", "POST"]]) {
+  for (const [path, method] of [["article.shopProducts", "GET"], ["article.shopArticle", "GET"], ["shopSettings.getShopStatus", "GET"], ["shopSettings.getBankTransferPresentation", "GET"], ["order.checkoutStatus", "GET"], ["order.create", "POST"], ["order.peptidpenPreview", "POST"]]) {
     const route = `/api/trpc/${path}`;
     assert.equal(isPeptidpenPublicRequest(request(shop, route, method)), true);
     assert.equal(isPeptidpenPublicRequest(request(staging, route, "OPTIONS", {"access-control-request-method":method,"access-control-request-headers":"content-type"})), true);
@@ -35,6 +35,7 @@ test("only exact public routes/methods pass, including preflight", () => {
   }
   for (const method of ["POST", "PUT", "DELETE", "HEAD"]) assert.equal(isPeptidpenPublicRequest(request(shop, undefined, method)), false);
   assert.equal(isPeptidpenPublicRequest(request(shop, "/api/trpc/order.create", "GET")), false);
+  assert.equal(isPeptidpenPublicRequest(request(shop, "/api/trpc/order.peptidpenPreview", "GET")), false);
 });
 test("authorization/internal headers and unapproved preflights stay denied", () => {
   assert.equal(isPeptidpenPublicRequest(request(shop, undefined, "GET", {authorization:"Bearer synthetic-test"})), false);
