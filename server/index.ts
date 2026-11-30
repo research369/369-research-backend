@@ -1,5 +1,6 @@
 import {ensurePriorityOrderIntegritySchema,isPriorityOrderIntegrityReady} from './priorityOrderIntegrity.js';
 import { ensureAccountSecuritySchema, isAccountSecuritySchemaReady } from "./accountSecuritySchema.js";
+import { applyManuelPartnerBenefitBlock } from './partnerBenefitBlockMigration.js';
 import {customerCreationActivity} from './customerCreationMaintenance.js';
 import { allHardeningSchemasReady, releaseHardeningReadiness } from './releaseHardeningReadiness.js';
 // Zeitzone auf Deutschland setzen (muss vor allen anderen Imports stehen)
@@ -1365,6 +1366,9 @@ async function start() {
   // Financial invariants are mandatory and run AFTER the existing KWK base tables.
   // Duplicates fail readiness visibly; never repair historical balances automatically.
   await ensurePartnerFinancialSchema();
+  // Owner-authorized block of exactly Manuel's partner features; no role grant,
+  // financial adjustment, historical order rewrite or notification is performed.
+  await applyManuelPartnerBenefitBlock();
 }
 
 const server = app.listen(port, "0.0.0.0", () => {
