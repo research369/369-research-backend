@@ -6,7 +6,7 @@ ALTER TABLE operations_account_capability_grants
   DROP CONSTRAINT IF EXISTS operations_account_capability_grants_capability_check;
 ALTER TABLE operations_account_capability_grants
   ADD CONSTRAINT operations_account_capability_grants_capability_check
-  CHECK (capability IN ('operations_read','partner_credit_adjust','order_cleanup','campaign_settings')) NOT VALID;
+  CHECK (capability IN ('operations_read','partner_credit_adjust','order_cleanup','campaign_settings','order_edit')) NOT VALID;
 ALTER TABLE operations_account_capability_grants
   VALIDATE CONSTRAINT operations_account_capability_grants_capability_check;
 

@@ -1,8 +1,8 @@
 import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
-import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically, assertOrderFinanciallyEditable } from './orderStockReturnService.js';
-import { editMoneyCents, editBreakdownShape, validateEditAmounts, matchEditItems, orderEditError } from './orderEditValidation.js';
-import { orderEditDerivedTerms } from './orderEditPartnerTerms.js';
+import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically } from './orderStockReturnService.js';
+import { orderEditError } from './orderEditValidation.js';
+import { updateOrderAtomically } from './orderEditService.js';
 import { orderCleanupPreview, orderCleanupError } from './orderCleanupPreview.js';
 import { reverseOrderFinancesInTransaction } from './priorityOrderFinancialAdapter.js';
 import { canonicalizeOrderPickupCustomer } from './orderPickupAddressContract.js';
@@ -25,7 +25,7 @@ import {applyStockMovement} from "./stockMovementService.js";
 import {orderHash} from "./jarvyOrderContract.js";
 import { screenshotHash } from "./screenshotOrderContract.js";
 import { eq, desc, inArray, and, or, getTableColumns } from "drizzle-orm";
-import { router, publicProcedure, adminProcedure, scopedOperationsReadProcedure, scopedOrderCleanupProcedure } from "./trpc.js";
+import { router, publicProcedure, adminProcedure, scopedOperationsReadProcedure, scopedOrderCleanupProcedure, scopedOrderEditProcedure } from "./trpc.js";
 import { getDb, getPool } from "./db.js";
 import { orders, orderItems, articles, stockHistory, customers, customerCommunications, promoCodes, shopSettings } from "../drizzle/schema.js";
 import { getIncomingPayments, matchPaymentToOrder, intelligentMatch, type MatchResult } from "./bunqService.js";
@@ -2577,7 +2577,7 @@ export const orderRouter = router({
     }),
 
   // ADMIN: Update order (edit items, discount, shipping, total)
-  update: adminProcedure
+  update: scopedOrderEditProcedure
     .input(z.object({
       orderId: z.string(),
       items: z.array(z.object({
@@ -2588,7 +2588,7 @@ export const orderRouter = router({
         price: z.number().finite().nonnegative(),
         quantity: z.number().int().positive(),
         type: z.string(),
-        articleId: z.number().int().positive().optional(),
+        articleId: z.number().int().positive().nullable().optional().transform(value => value ?? undefined),
       })),
       subtotal: z.number().finite().nonnegative(),
       discount: z.number().finite().nonnegative(),
@@ -2597,90 +2597,11 @@ export const orderRouter = router({
       shipping: z.number().finite().nonnegative(),
       total: z.number().finite().nonnegative(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
-
-      try { return await db.transaction(async tx => {
-      const db=tx;
-      const order=await lockOrder(tx,input.orderId);
-      validateEditAmounts(input); // Before any stock/header write AND before no-op.
-      const oldItems=await tx.select().from(orderItems).where(eq(orderItems.orderId,input.orderId));
-      const itemMatch=matchEditItems(input.items,oldItems);
-      const sameAmounts=['subtotal','discount','shipping','total'].every(key => editMoneyCents((order as any)[key]) === editMoneyCents((input as any)[key]));
-      const sameCode=(order.discountCode || null) === (input.discountCode || null);
-      const sameBreakdown=input.discountBreakdown === undefined || editBreakdownShape(order.discountBreakdown) === editBreakdownShape(input.discountBreakdown);
-      if (sameAmounts && sameCode && sameBreakdown && itemMatch.unchanged) return { success:true, unchanged:true };
-      await assertOrderFinanciallyEditable(tx,order);
-      if (order.status === 'storniert' || order.cancelledAt) throw Error('ORDER_CANCELLED_EDIT_REVIEW_REQUIRED');
-      const derivedTerms=await orderEditDerivedTerms(tx,order,input);
-      const history=await tx.select().from(stockHistory).where(eq(stockHistory.orderId,input.orderId));
-      const returns=resultRows(await tx.execute(sql`SELECT original_movement_id,return_movement_id FROM priority_stock_returns WHERE order_id=${input.orderId}`));
-      const reversedOriginals=new Set(returns.map(r=>r.original_movement_id));
-      const returnMovements=new Set(returns.map(r=>r.return_movement_id));
-      const activeSales=history.filter(h=>h.quantityChange<0 && h.changeType==='verkauf' && !reversedOriginals.has(h.id));
-      const unresolvedHistory=history.filter(h=>!reversedOriginals.has(h.id) && !returnMovements.has(h.id));
-      const stockShape=(items:any[]) => JSON.stringify(items.map(i => ({name:i.name,dosage:i.dosage || '',variant:i.variant || '',type:i.type,quantity:i.quantity,articleId:i.articleId || null})).sort((a,b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
-      // Unproven historical positions are not reconstructed from names. Monetary-only
-      // unpaid/unlinked edits remain available; item changes require explicit article IDs.
-      if (stockShape(oldItems) !== stockShape(input.items)) {
-        if (oldItems.some(i => !i.articleId) || input.items.some(i => !i.articleId) || unresolvedHistory.some(h => h.changeType !== 'verkauf' || h.quantityChange >= 0)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
-        const demand=(items:any[]) => {const m=new Map<number,number>(); for(const i of items)m.set(i.articleId,(m.get(i.articleId) || 0)+i.quantity);return m;};
-        const before=demand(oldItems),after=demand(input.items);
-        const sold=new Map<number,number>(); for(const h of activeSales)sold.set(h.articleId,(sold.get(h.articleId) || 0)-h.quantityChange);
-        if ([...before].some(([id,qty]) => sold.get(id)!==qty) || [...sold].some(([id,qty]) => before.get(id)!==qty)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
-        const ids=[...new Set([...before.keys(),...after.keys()])].sort((a,b)=>a-b);
-        const catalog=ids.length ? await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update') : [];
-        // Reverse original movements, then record a replacement sale plan. A later
-        // cancellation sees only unreturned originals, even for removed positions.
-        await returnOrderStock(tx,order,'Explicit unpaid order item edit','Admin');
-        for(const id of ids) {
-          const [article]=await tx.select().from(articles).where(eq(articles.id,id));
-          if(!article)throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
-          const qty=after.get(id) || 0;
-          if(qty)await applyStockMovement(tx,{articleId:id,sku:article.sku,expectedStock:article.stock,change:-qty,type:'verkauf',reason:'Explicit unpaid order item edit',orderId:input.orderId,actor:'Admin'});
-        }
-      }
-
-      // Update order financials
-      await db.update(orders).set({
-        subtotal: (editMoneyCents(input.subtotal)/100).toFixed(2),
-        discount: (editMoneyCents(input.discount)/100).toFixed(2),
-        discountCode: input.discountCode || null,
-        ...(input.discountBreakdown !== undefined ? { discountBreakdown: input.discountBreakdown.map(entry=>({...entry,amount:editMoneyCents(entry.amount)/100})) } : {}),
-        shipping: (editMoneyCents(input.shipping)/100).toFixed(2),
-        total: (editMoneyCents(input.total)/100).toFixed(2),
-        ...derivedTerms,
-        updatedAt: new Date(),
-      }).where(eq(orders.orderId, input.orderId));
-
-      // Existing positions retain identity, flags and createdAt. Only explicit
-      // removals are deleted; new rows receive the established stock-shape flags.
-      const retained=new Set(itemMatch.matches.filter(Boolean).map(old => old.id));
-      const removed=oldItems.filter(old => !retained.has(old.id));
-      if (removed.length) await db.delete(orderItems).where(and(eq(orderItems.orderId,input.orderId),inArray(orderItems.id,removed.map(old=>old.id))));
-      for (const [index,item] of input.items.entries()) {
-        const values={
-          name: item.name,
-          dosage: item.dosage || null,
-          variant: item.variant || null,
-          type: item.type,
-          price: (editMoneyCents(item.price)/100).toFixed(2),
-          quantity: item.quantity,
-          articleId: item.articleId || null,
-        };
-        const matched=itemMatch.matches[index];
-        if (matched) await db.update(orderItems).set(values).where(and(eq(orderItems.orderId,input.orderId),eq(orderItems.id,matched.id)));
-        else {
-          const previous=oldItems.find(old => stockShape([old])===stockShape([item]));
-          await db.insert(orderItems).values({orderId:input.orderId,...values,isNasalSpray:previous?.isNasalSpray || false,isNasalDiySet:previous?.isNasalDiySet || false,isPlugPlay:previous?.isPlugPlay || false});
-        }
-      }
-
-      console.log(`[Orders] Updated order ${input.orderId} – ${input.total.toFixed(2)} EUR – ${input.items.length} items`);
-
-      return { success: true, unchanged:false };
-      }); } catch (error) { orderEditError(error); }
+      try { return await updateOrderAtomically(db,input,ctx.user.username || 'Admin'); }
+      catch (error) { orderEditError(error); }
     }),
 
   // Send packing notification to customer (WhatsApp link + Email)

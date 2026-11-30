@@ -85,6 +85,14 @@ export const scopedPartnerCreditProcedure = scopedOperationsProcedure(OPERATIONS
 export const scopedOrderCleanupProcedure = scopedOperationsProcedure(OPERATIONS_CAPABILITIES.orderCleanup);
 export const scopedCampaignProcedure = scopedOperationsProcedure(OPERATIONS_CAPABILITIES.campaignSettings);
 
+// Normal order.update; admin unchanged, non-admin only a DB-bound explicit order grant.
+// Service owns an atomic before/after audit for every real change, including PM.
+export const scopedOrderEditProcedure = tracked.use(isAuthed).use(middleware(async ({ctx,getRawInput,next}) => {
+  const input=await getRawInput() as {orderId?:unknown} | null;
+  await assertOperationsAccountCapability(ctx.user,OPERATIONS_CAPABILITIES.orderEdit,typeof input?.orderId==='string' ? input.orderId : undefined);
+  return next({ctx:{...ctx,user:ctx.user!}});
+})).use(auditAdminMutation);
+
 // Product Manager: role = "admin" OR role = "product_manager"
 // Kein Zugriff auf orders, customers, invoices, payments, checkout, users, migrations
 const isProductManager = middleware(({ ctx, next }) => {

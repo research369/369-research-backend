@@ -1,0 +1,73 @@
+import { createHash } from 'node:crypto';
+import { and, eq, inArray, sql } from 'drizzle-orm';
+import { orders, orderItems } from '../drizzle/schema.js';
+import { lockOrder, assertOrderFinanciallyEditable, recordOrderAction } from './orderStockReturnService.js';
+import { editMoneyCents, editBreakdownShape, editItemShape, validateEditAmounts, matchEditItems } from './orderEditValidation.js';
+import { orderEditDerivedTerms } from './orderEditPartnerTerms.js';
+import { editOrderStock } from './orderEditStock.js';
+import { resultRows } from './priorityOrderIntegrity.js';
+
+export type OrderEditInput = {
+  orderId: string;
+  items: {id?:number;name:string;dosage?:string;variant?:string;price:number;quantity:number;type:string;articleId?:number}[];
+  subtotal:number;discount:number;shipping:number;total:number;discountCode?:string|null;
+  discountBreakdown?: {source:string;label:string;amount:number;percentage?:number;code?:string}[];
+};
+const amounts = (o:any) => Object.fromEntries(['subtotal','discount','shipping','total'].map(key=>[key,(editMoneyCents(o[key])/100).toFixed(2)]));
+/** Internal trusted service. Public access stays on adminProcedure; no role impersonation.
+ * The caller must authenticate/authorize before invocation. All order/stock/audit
+ * writes share one transaction, including a controlled owner-authorized maintenance call.
+ */
+export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:string) {
+  if (!actor?.trim()) throw Error('ORDER_EDIT_ACTOR_REQUIRED');
+  return db.transaction(async(tx:any)=>{
+    const order=await lockOrder(tx,input.orderId);
+    validateEditAmounts(input);
+    const oldItems:any[]=await tx.select().from(orderItems).where(eq(orderItems.orderId,input.orderId));
+    const itemMatch=matchEditItems(input.items,oldItems);
+    const sameAmounts=['subtotal','discount','shipping','total'].every(key=>editMoneyCents(order[key])===editMoneyCents((input as any)[key]));
+    const sameCode=(order.discountCode||null)===(input.discountCode||null);
+    const sameBreakdown=input.discountBreakdown===undefined || editBreakdownShape(order.discountBreakdown)===editBreakdownShape(input.discountBreakdown);
+    if (sameAmounts && sameCode && sameBreakdown && itemMatch.unchanged) return {success:true,unchanged:true};
+    await assertOrderFinanciallyEditable(tx,order);
+    const derivedTerms=await orderEditDerivedTerms(tx,order,input);
+    // Existing issued invoices remain immutable original artifacts; no rewrite,
+    // reissue or send. Audit binds their exact contents to this amendment.
+    const invoices=resultRows(await tx.execute(sql`SELECT id,invoice_number,order_number,total_gross,html FROM invoices WHERE order_number=${order.orderId} OR order_number=${order.externalOrderReference ?? null} ORDER BY id FOR UPDATE`));
+    const priorEdits=resultRows(await tx.execute(sql`SELECT reason FROM priority_order_actions WHERE order_id=${order.orderId} AND action LIKE 'edit:%' ORDER BY created_at,action`));
+    const firstPaidEdit=priorEdits.map(r=>JSON.parse(r.reason)).find(e=>e.kind==='order_terms_edit' && e.paymentMarkers?.paidAt);
+    const originalPaidOrderTotalSnapshot=order.paidAt ? firstPaidEdit?.originalPaidOrderTotalSnapshot ?? firstPaidEdit?.before.total ?? amounts(order).total : null;
+    const stockUnits=await editOrderStock(tx,order,input.items,oldItems,itemMatch.matches,actor);
+    await tx.update(orders).set({
+      ...amounts(input),discountCode:input.discountCode||null,
+      ...(input.discountBreakdown!==undefined ? {discountBreakdown:input.discountBreakdown.map(entry=>({...entry,amount:editMoneyCents(entry.amount)/100}))} : {}),
+      ...derivedTerms,updatedAt:new Date(),
+    }).where(eq(orders.orderId,input.orderId));
+    const retained=new Set(itemMatch.matches.filter(Boolean).map(old=>old.id));
+    const removed=oldItems.filter(old=>!retained.has(old.id));
+    if (removed.length) await tx.delete(orderItems).where(and(eq(orderItems.orderId,input.orderId),inArray(orderItems.id,removed.map(old=>old.id))));
+    for(const [index,item] of input.items.entries()){
+      const matched=itemMatch.matches[index];
+      if (matched && editItemShape(matched)===editItemShape(item)) continue; // unchanged legacy rows: not even UPDATE
+      const values={name:item.name,dosage:item.dosage||null,variant:item.variant||null,type:item.type,price:(editMoneyCents(item.price)/100).toFixed(2),quantity:item.quantity,articleId:item.articleId||null};
+      if(matched) await tx.update(orderItems).set(values).where(and(eq(orderItems.orderId,input.orderId),eq(orderItems.id,matched.id)));
+      else await tx.insert(orderItems).values({orderId:input.orderId,...values,isNasalSpray:false,isNasalDiySet:false,isPlugPlay:false});
+    }
+    // A terms amendment is NOT a receipt/refund. Preserve original payment markers
+    // and the prior amount in durable evidence; never claim the delta was paid.
+    const evidence={version:1,kind:'order_terms_edit',before:amounts(order),after:amounts(input),
+      paymentMarkers:{status:order.status,paidAt:order.paidAt,bunqPaymentId:order.bunqPaymentId,bunqMatchedAt:order.bunqMatchedAt},
+      totalDeltaCents:editMoneyCents(input.total)-editMoneyCents(order.total),paymentOrRefundInitiated:false,
+      originalPaidOrderTotalSnapshot,
+      unconfirmedTermsDeltaCents:originalPaidOrderTotalSnapshot===null ? null : editMoneyCents(input.total)-editMoneyCents(originalPaidOrderTotalSnapshot),
+      originalInvoices:invoices.map(i=>({id:i.id,invoiceNumber:i.invoice_number,orderNumber:i.order_number,totalGross:i.total_gross,htmlSha256:createHash('sha256').update(i.html).digest('hex')})),
+      beforeItems:oldItems.map(i=>({id:i.id,shape:JSON.parse(editItemShape(i))})),
+      afterItems:input.items.map((i,index)=>({id:itemMatch.matches[index]?.id ?? null,shape:JSON.parse(editItemShape(i))})),
+      beforeDiscountCode:order.discountCode||null,afterDiscountCode:input.discountCode||null,
+      beforeDerivedTerms:{partnerCommission:order.partnerCommission,partnerCommissionBaseSnapshot:order.partnerCommissionBaseSnapshot},afterDerivedTerms:derivedTerms,
+      beforeDiscountBreakdown:order.discountBreakdown||[],afterDiscountBreakdown:input.discountBreakdown??order.discountBreakdown??[]};
+    const key=createHash('sha256').update(JSON.stringify({updatedAt:order.updatedAt,evidence})).digest('hex').slice(0,27);
+    await recordOrderAction(tx,input.orderId,`edit:${key}`,JSON.stringify(evidence),actor,stockUnits);
+    return {success:true,unchanged:false};
+  });
+}

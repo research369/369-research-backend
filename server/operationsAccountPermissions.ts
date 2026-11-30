@@ -7,12 +7,13 @@ export const OPERATIONS_CAPABILITIES = {
   partnerCredit: "partner_credit_adjust",
   orderCleanup: "order_cleanup",
   campaignSettings: "campaign_settings",
+  orderEdit: "order_edit",
 } as const;
 export type OperationsCapability = typeof OPERATIONS_CAPABILITIES[keyof typeof OPERATIONS_CAPABILITIES];
 type OperationsPrincipal = { id: number; username: string; role: string } | null;
 
 /** Pakko's 2026-11-09 authorization is for one existing account, never a role-wide grant. */
-export async function assertOperationsAccountCapability(user: OperationsPrincipal, capability: OperationsCapability): Promise<void> {
+export async function assertOperationsAccountCapability(user: OperationsPrincipal, capability: OperationsCapability, orderId?: string): Promise<void> {
   if (!user) throw new TRPCError({ code: "UNAUTHORIZED", message: "Bitte anmelden" });
   // Existing admin access is unchanged, including its startup/readiness contract.
   if (user.role === "admin") return;
@@ -24,6 +25,7 @@ export async function assertOperationsAccountCapability(user: OperationsPrincipa
   if (!isPermissionsSchemaReady()) throw new TRPCError({ code: "FORBIDDEN", message: "Berechtigungsschema nicht bereit" });
   const pool = await getPool();
   if (!pool) throw new TRPCError({ code: "FORBIDDEN", message: "Berechtigungsdatenbank nicht verfügbar" });
+  if (capability === 'order_edit' && !orderId) throw new TRPCError({code:'FORBIDDEN',message:'Keine bestellgebundene Berechtigung'});
   try {
     const result = await pool.query(`
       SELECT 1 FROM operations_account_capability_grants AS grant_record
@@ -32,8 +34,9 @@ export async function assertOperationsAccountCapability(user: OperationsPrincipa
         AND grant_record.required_role = $3 AND grant_record.capability = $4
         AND grant_record.revoked_at IS NULL
         AND account.username = $2 AND account.role::text = $3
+        ${capability === 'order_edit' ? 'AND grant_record.order_id = $5' : ''}
       LIMIT 1
-    `, [user.id, user.username, user.role, capability]);
+    `, [user.id, user.username, user.role, capability, ...(capability === 'order_edit' ? [orderId] : [])]);
     if (result.rows.length === 1) return;
   } catch {
     // Never fall back to role access, cache a grant, or expose DB errors.

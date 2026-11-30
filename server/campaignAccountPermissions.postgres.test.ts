@@ -86,7 +86,9 @@ after(async () => {
 
 test("additive migration adds exactly one campaign grant, preserves old rights and rejects arbitrary capabilities", async () => {
   const before = (await pool.query("SELECT * FROM operations_account_capability_grants WHERE capability <> 'campaign_settings' ORDER BY capability")).rows;
-  assert.equal(before.length, 3);
+  assert.equal(before.length, 4);
+  const editGrant=before.find((grant:any)=>grant.capability==='order_edit');
+  assert.equal(editGrant.order_id,'369-11389');
   await pool.query("UPDATE operations_account_capability_grants SET revoked_at='2026-11-10T10:00:00Z' WHERE capability='order_cleanup'");
   const unchanged = (await pool.query("SELECT * FROM operations_account_capability_grants WHERE capability <> 'campaign_settings' ORDER BY capability")).rows;
   await ensurePermissionsSchema(); await ensurePermissionsSchema();
@@ -98,7 +100,7 @@ test("additive migration adds exactly one campaign grant, preserves old rights a
   assert.match(grants[0].grant_reason, /2026-11-12 Userauthorize at 13:42:36/);
   assert.match(grants[0].grant_reason, /permanently read\/save global campaign and promotion presets ONLY/);
   await assert.rejects(pool.query("INSERT INTO operations_account_capability_grants(user_id,username,required_role,capability,grant_reason) VALUES(2,'product_manager','product_manager','full_admin','forbidden')"), /check constraint/);
-  assert.equal((await pool.query("SELECT count(*)::int n FROM operations_account_capability_grants")).rows[0].n, 4);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM operations_account_capability_grants")).rows[0].n, 5);
 });
 
 test("all four actual campaign endpoints reject unauthenticated, wrong id/name/role and other managers with same username", async () => {
