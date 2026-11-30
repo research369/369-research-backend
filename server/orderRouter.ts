@@ -69,7 +69,7 @@ import {
 import { calculateAuthoritativeWawiManualOrder, normalizeDiscountCodeForOrderSource } from "./manualWawiPricing.js";
 import { calculateAuthoritativeShopCheckoutPricing } from "./shopCheckoutPricing.js";
 import { shouldSendOrderConfirmation } from "./orderConfirmationPolicy.js";
-import { resolveSubstitutionProductFamily } from "./orderItemIdentity.js";
+import { findOrderVariantArticles, resolveSubstitutionProductFamily } from "./orderItemIdentity.js";
 import { serializeKwkFraudFlags } from "./kwkReferralPayload.js";
 import { getAuthenticatedPartnerFromRequest } from "./partnerAuth.js";
 import { isPromoCodeExpired } from "./promoCodeRouter.js";
@@ -1388,56 +1388,27 @@ export const orderRouter = router({
       // Helper: find articles matching a shop item by direct variant SKU or canonical
       // shop product ID plus dosage. Bundle items carry the selected variant SKU; it must
       // take precedence so stock and display metadata remain exact.
-      const getArticleDosage = (article: typeof allArticlesForCheck[number]): string => {
-        const parenMatch = article.name.match(/\(([^)]+)\)\s*$/);
-        const noParenMatch = article.name.match(/\b(\d+(?:\.\d+)?\s*(?:mg|IU|ml|mcg|iu))\s*$/i);
-        const nameDosage = parenMatch ? parenMatch[1].trim().toLowerCase() : noParenMatch ? noParenMatch[1].trim().toLowerCase() : '';
-        const skuDosage = extractDosageMg(article.sku);
-        return nameDosage || (skuDosage !== null ? `${skuDosage} mg` : '');
-      };
-      const dosageMatches = (article: typeof allArticlesForCheck[number], dosageNorm: string): boolean =>
-        !dosageNorm || getArticleDosage(article) === dosageNorm;
       const findMatchingArticles = (item: { name: string; dosage?: string; shopProductId?: string }, allArts: typeof allArticlesForCheck) => {
         if(ctx.jarvyOrder || ctx.screenshotOrder) {
           const exact=allArts.filter(a=>a.sku===item.shopProductId);
           if(exact.length!==1||exact[0].name!==item.name)throw new Error('JARVY_ARTICLE_CHANGED');
           return exact;
         }
-        const dosageNorm = (item.dosage || '').toLowerCase().trim();
-        const itemShopId = (item.shopProductId || '').toLowerCase().trim();
-
-        if (itemShopId) {
-          // A selected bundle variant is submitted as its inventory SKU (for example
-          // RETATRUTIDE-5MG), while all 3G records share the canonical shopProductId.
-          // Resolve that exact SKU first; never broaden a missing dosage to every variant.
-          const directVariantMatches = allArts.filter(article =>
-            article.sku.toLowerCase() === itemShopId && dosageMatches(article, dosageNorm)
-          );
-          if (directVariantMatches.length > 0) return directVariantMatches;
-
-          return allArts.filter(article =>
-            Boolean(article.shopProductId) &&
-            article.shopProductId!.toLowerCase() === itemShopId &&
-            dosageMatches(article, dosageNorm)
-          );
-        }
-
-        // Fallback: Name + Dosage match (manuelle WaWi-Bestellungen ohne shopProductId)
-        const itemNameNorm = item.name.replace(/\s*\[.*?\]\s*/g, '').trim().toLowerCase();
-        return allArts.filter(article => {
-          const articleNameBase = article.name.replace(/\s*\(.*?\)\s*$/, '').trim().toLowerCase();
-          return (articleNameBase.includes(itemNameNorm) || itemNameNorm.includes(articleNameBase)) &&
-            dosageMatches(article, dosageNorm);
-        });
+        return findOrderVariantArticles(item, allArts);
       };
-
+      // Reserve against a private snapshot so cart lines cannot reuse substitute stock.
+      const availableForPlan = allArticlesForCheck.map(a => ({ ...a }));
       // Map: item-Index → SubstitutionResult (für späteren Bestandsabzug)
       const substitutionMap = new Map<number, import('./substitutionService.js').SubstitutionResult>();
 
       for (let itemIdx = 0; itemIdx < input.items.length; itemIdx++) {
         const item = input.items[itemIdx];
         if (ctx.screenshotOrder || item.type !== 'peptide') continue;
-        const matchingArticles = findMatchingArticles(item, allArticlesForCheck);
+        const matchingArticles = findMatchingArticles(item, availableForPlan);
+        if (!matchingArticles.length) {
+          outOfStockItems.push(`${item.name} (${item.dosage || "unbekannte Stärke"})`);
+          continue;
+        }
         // Ein leerer Stärkenwert ist bei einer Variantenfamilie fachlich nicht
         // bestimmbar. Die Bestellung wird abgebrochen, statt Bestand über alle
         // Varianten zu aggregieren und eine unbrauchbare WaWi-Position zu speichern.
@@ -1461,17 +1432,19 @@ export const orderRouter = router({
                   effectiveShopProductId,
                   dosageMg,
                   item.quantity,
-                  allArticlesForCheck.map(a => ({
+                  availableForPlan.map(a => ({
                     id: a.id,
                     name: a.name,
                     sku: a.sku,
                     stock: a.stock,
                     shopProductId: a.shopProductId,
                     category: a.category,
-                  }))
+                  })),
+                  matchingArticles[0],
                 );
                 if (sub.possible) {
                   substitutionMap.set(itemIdx, sub);
+                  sub.components.forEach(c => { availableForPlan.find(a => a.id === c.articleId)!.stock -= c.quantity; });
                   console.log(`[Orders] Smart Substitution: ${sub.internalNote} (order ${orderId})`);
                 } else {
                   outOfStockItems.push(`${item.name}${item.dosage ? ` (${item.dosage})` : ''} (Bestand: ${totalStock}, keine Substitution möglich)`);
@@ -1481,6 +1454,13 @@ export const orderRouter = router({
               }
             } else {
               outOfStockItems.push(`${item.name}${item.dosage ? ` (${item.dosage})` : ''} (Bestand: ${totalStock})`);
+            }
+          } else {
+            let remaining = item.quantity;
+            for (const article of matchingArticles) {
+              const quantity = Math.min(remaining, Math.max(0, article.stock ?? 0));
+              article.stock -= quantity;
+              remaining -= quantity;
             }
           }
         }
@@ -1543,6 +1523,31 @@ export const orderRouter = router({
         const fresh = resolveNasalBacComponent(await db.select().from(articles));
         if (fresh.id !== diyBacArticle.id) throw Error('COMPONENT_INVENTORY_UNAVAILABLE');
         if (fresh.stock < diyBacDemand && !stockOverrideAuthorized) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
+      }
+      if (!ctx.screenshotOrder && !stockOverrideAuthorized) {
+        const demand = new Map<number, number>();
+        const addDemand = (id: number, quantity: number) => demand.set(id, (demand.get(id) ?? 0) + quantity);
+        if (diyBacArticle) addDemand(diyBacArticle.id, diyBacDemand);
+        for (let index = 0; index < input.items.length; index++) {
+          const item = input.items[index];
+          if (item.type !== 'peptide' || paidDiyBacItems.includes(item)) continue;
+          const sub = substitutionMap.get(index);
+          if (sub?.possible) {
+            for (const component of sub.components) addDemand(component.articleId, component.quantity);
+          } else {
+            let remaining = item.quantity;
+            for (const a of findMatchingArticles(item, allArticlesForCheck)) {
+              const quantity = Math.min(remaining, Math.max(0, (a.stock ?? 0) - (demand.get(a.id) ?? 0)));
+              if (quantity > 0) addDemand(a.id, quantity);
+              remaining -= quantity;
+            }
+            if (remaining > 0) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
+          }
+        }
+        for (const [id, quantity] of demand) {
+          const a = lockedInventory.find(a => a.id === id);
+          if (!a || a.stock < quantity) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
+        }
       }
       // Dedicated screenshot aggregate: every physical row exactly once, all
       // billable forms/types and tracked native components, same stock journal.
