@@ -3,7 +3,7 @@ import {calculateAuthoritativeShipping} from "./kwkCheckoutPricing.js";
 /** New cartridge policy, not the legacy prepared-product option. Pure preparation
  * only: does not authorize an order, create gift SKUs or reserve/deduct stock. */
 export type PeptidpenCommercialArticle={id:number;sku:string;shopProductId:string|null;name:string;
-  category?:string|null;categories?:unknown;sellingPrice:string|null;stock:number;isActive:number;shopVisible:number};
+  category?:string|null;categories?:unknown;variants?:unknown;sellingPrice:string|null;stock:number;isActive:number;shopVisible:number};
 export function is369PlugPlayCartridge(article:Pick<PeptidpenCommercialArticle,"category"|"categories">):boolean {
   const categories=[article.category,...(Array.isArray(article.categories)?article.categories:[])];
   return categories.some(value=>typeof value==="string"&&/^(369)?plug(and)?playpatrone(n)?$/.test(value.toLowerCase().replace(/[^a-z0-9]/g,"")));
@@ -29,6 +29,7 @@ export function preparePeptidpenCommercialProfile(selection:ReadonlyArray<{refer
     if(matches.length!==1)throw Error("PEPTIDPEN_SELECTION_UNAVAILABLE");
     const article=matches[0];const cartridge=is369PlugPlayCartridge(article);
     if((!cartridge&&article.shopProductId!=="forscherpen")||(cartridge&&article.shopProductId==="forscherpen")||!article.sku.trim())throw Error("PEPTIDPEN_SELECTION_UNAVAILABLE");
+    if(cartridge&&Array.isArray(article.variants)&&article.variants.length>0)throw Error("PEPTIDPEN_VARIANT_REQUIRES_EXACT_ARTICLE");
     const quantity=(demand.get(article.id)??0)+line.quantity;demand.set(article.id,quantity);
     if(!Number.isSafeInteger(article.stock)||article.stock<quantity)throw Error("PEPTIDPEN_SELECTION_UNAVAILABLE");
     const priceCents=cents(article.sellingPrice);subtotalCents+=priceCents*line.quantity;

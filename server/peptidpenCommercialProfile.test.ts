@@ -30,6 +30,7 @@ test("tier counts cartridge units, applies to merchandise as approved, not shipp
 test("exact identities and aggregated inventory reject alias double-spending and ambiguous families",()=>{
   assert.throws(()=>preparePeptidpenCommercialProfile([{reference:cartridge.sku,quantity:2},{reference:cartridge.shopProductId,quantity:2}],[{...cartridge,stock:3}],"DE"));
   assert.throws(()=>preparePeptidpenCommercialProfile([{reference:cartridge.shopProductId,quantity:1}],[cartridge,{...cartridge,id:3,sku:"SECOND"}],"DE"));
+  assert.throws(()=>preparePeptidpenCommercialProfile([{reference:cartridge.sku,quantity:1}],[{...cartridge,variants:[{sku:"CHILD",price:1,dosage:"10mg"}]}],"DE"),/EXACT_ARTICLE/);
   for(const patch of [{stock:0},{stock:0.5},{isActive:0},{shopVisible:0},{sku:""}])assert.throws(()=>preparePeptidpenCommercialProfile([{reference:cartridge.shopProductId,quantity:1}],[{...cartridge,...patch}],"DE"));
 });
 test("money uses integer cents and one rounding; missing/invalid prices and malformed requests fail closed",()=>{
