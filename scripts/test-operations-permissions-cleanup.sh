@@ -15,5 +15,6 @@ trap cleanup EXIT
 "$PG_BIN/pg_ctl" -D "$TEST_ROOT/data" -l "$TEST_ROOT/postgres.log" -o "-k $TEST_ROOT/socket -h 127.0.0.1 -p 56440" start >/dev/null
 ./node_modules/.bin/tsx scripts/export-ledger-test-schema.ts "$TEST_ROOT/schema.sql"
 "$PG_BIN/psql" -h "$TEST_ROOT/socket" -p 56440 -U operations_local -d postgres -v ON_ERROR_STOP=1 -f "$TEST_ROOT/schema.sql" >/dev/null
+"$PG_BIN/psql" -h "$TEST_ROOT/socket" -p 56440 -U operations_local -d postgres -v ON_ERROR_STOP=1 -f drizzle/migrations/0040_manuel_partner_benefit_block.sql >/dev/null
 export OPERATIONS_TEST_PG_SOCKET="$TEST_ROOT/socket"
 ./node_modules/.bin/tsx --test server/operationsPermissionsCleanup.postgres.test.ts
