@@ -439,7 +439,8 @@ test("public Peptidpen preview reuses actual checkout in READ ONLY with no order
   const pool=await getPool();assert(pool);
   const sku="PEN-PREVIEW-"+randomUUID().slice(0,8);
   const cartridgeSku="CARTRIDGE-PREVIEW-"+randomUUID().slice(0,8);
-  await pool.query("INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category,is_active) VALUES($1,'Synthetic Pen mit Case',3,'forscherpen',1,49,'Zubehör',1),($2,'Synthetic 369 Plug&Play Patrone',3,'unreleased-cartridge-fixture',1,80,'369 Plug&Play Patronen',1)",[sku,cartridgeSku]);
+  const vialSku="VIAL-PREVIEW-"+randomUUID().slice(0,8);
+  await pool.query("INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category,is_active) VALUES($1,'Synthetic Pen mit Case',3,'forscherpen',1,49,'Zubehör',1),($2,'Synthetic 369 Plug&Play Patrone',50,'cartridge-fixture',1,80,'369 Plug&Play Patronen',1),($3,'Synthetic ordinary peptide',3,'ordinary-fixture',1,80,'Peptide',1)",[sku,cartridgeSku,vialSku]);
   await pool.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1),('address_validation_enabled','false') ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",[JSON.stringify({enabled:false})]);
   const counts=async()=>(await pool.query("SELECT (SELECT COUNT(*) FROM orders) orders,(SELECT COUNT(*) FROM customers) customers,(SELECT COUNT(*) FROM stock_history) stock_history,(SELECT COUNT(*) FROM customer_communications) communications")).rows[0];
   const before=await counts();
@@ -454,10 +455,19 @@ test("public Peptidpen preview reuses actual checkout in READ ONLY with no order
     const shopIdResult=await caller.peptidpenPreview({...request,items:[{reference:"forscherpen",quantity:1}]});
     assert.equal(shopIdResult.items[0].shopProductId,"forscherpen");assert.equal(shopIdResult.total,57);
     await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:sku,quantity:4}]}),/UNAVAILABLE/);
-    await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:cartridgeSku,quantity:1}]}),/PROFILE_NOT_RELEASED/);
+    const cartridges=await caller.peptidpenPreview({...request,items:[{reference:cartridgeSku,quantity:5}]});
+    assert.equal(cartridges.subtotal,400);assert.equal(cartridges.discount,60);assert.equal(cartridges.shipping,8);assert.equal(cartridges.total,348);assert.equal(cartridges.freeTravelTubeCount,5);assert.equal(cartridges.checkoutEnabled,false);assert.equal(cartridges.items.length,1);
+    const mixed=await caller.peptidpenPreview({...request,items:[{reference:cartridgeSku,quantity:5},{reference:sku,quantity:1}]});
+    assert.equal(mixed.subtotal,449);assert.equal(mixed.discount,67.35);assert.equal(mixed.total,389.65);assert.equal(mixed.freeTravelTubeCount,5);
+    const swiss=await caller.peptidpenPreview({...request,customer:{...request.customer,country:"CH"},items:[{reference:cartridgeSku,quantity:1}]});
+    assert.equal(swiss.shipping,18);assert.equal(swiss.total,98);
+    await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:cartridgeSku,quantity:51}]}),/UNAVAILABLE/);
+    await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:vialSku,quantity:1}]}),/PROFILE_NOT_RELEASED/);
+    await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:cartridgeSku,quantity:1},{reference:vialSku,quantity:1}]}),/UNAVAILABLE/);
     const authenticated=orderRouter.createCaller({req:{headers:{authorization:"Bearer synthetic-not-a-token"}},res:{},user:null} as any);
     await assert.rejects(authenticated.peptidpenPreview(request),/ANONYMOUS_PREVIEW_ONLY/);
     assert.deepEqual(await counts(),before);
     assert.equal((await pool.query("SELECT stock FROM articles WHERE sku=$1",[sku])).rows[0].stock,3);
+    assert.equal((await pool.query("SELECT stock FROM articles WHERE sku=$1",[cartridgeSku])).rows[0].stock,50);
   }finally{globalThis.fetch=originalFetch;await closeDb();}
 });

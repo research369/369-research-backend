@@ -21,6 +21,7 @@ import { hasOtherPaidCodeOrder, partnerPaidCodeContactKey } from "./partnerCodeH
 import {assertKwkNewCustomer,assertKwkCreditAvailable} from './kwkCheckoutEligibility.js';
 import { z } from "zod";
 import {peptidpenPreviewSchema,preparePeptidpenNativePreview,publicPeptidpenPreview} from "./peptidpenPreview.js";
+import {is369PlugPlayCartridge,preparePeptidpenCommercialProfile} from "./peptidpenCommercialProfile.js";
 import {withReadOnlyDatabase} from "./db.js";
 import { assertManualSaleRole } from "./manualSaleAuthorization.js";
 import { reassignOrderCustomer } from "./orderCustomerAssignmentService.js";
@@ -273,11 +274,22 @@ const updateStatusSchema = z.object({
 export const orderRouter = router({
   // POST avoids placing personal address/contact data in URLs. Database-enforced
   // READ ONLY reuses the native price engine; no order, payment or stock writes.
-  peptidpenPreview: publicProcedure.input(peptidpenPreviewSchema).mutation(async ({input,ctx}):Promise<ReturnType<typeof publicPeptidpenPreview>> => {
+  peptidpenPreview: publicProcedure.input(peptidpenPreviewSchema).mutation(async ({input,ctx}):Promise<ReturnType<typeof publicPeptidpenPreview>&{freeTravelTubeCount?:number;discountPercent?:number}> => {
     if(ctx.user||ctx.req.headers.authorization||ctx.req.headers.cookie)throw Error("PEPTIDPEN_ANONYMOUS_PREVIEW_ONLY");
     return withReadOnlyDatabase(async()=>{
       const db=await getDb();if(!db)throw Error("Database not available");
       const catalog=await db.select().from(articles);
+      const hasCartridge=input.items.some(line=>catalog.some(article=>(article.sku===line.reference||article.shopProductId===line.reference)&&is369PlugPlayCartridge(article)));
+      if(hasCartridge){
+        // The new explicit WaWi form has its own policy; never feed it through
+        // legacy prepared-product cooling, +15 options or unrelated campaigns.
+        // This is a read-only display calculation, NOT an order authorization.
+        const profile=preparePeptidpenCommercialProfile(input.items,catalog,input.customer.country);
+        const preview=publicPeptidpenPreview({operationsPreview:{...profile,
+          items:profile.items.map(line=>({shopProductId:line.reference,name:line.name,quantity:line.quantity,price:line.price})),
+          addressValidation:await validateGermanAddress(input.customer)}});
+        return {...preview,freeTravelTubeCount:profile.freeTravelTubeCount,discountPercent:profile.discountPercent};
+      }
       const native=preparePeptidpenNativePreview(input,catalog);
       const result:unknown=await orderRouter.createCaller({req:ctx.req,res:ctx.res,user:null,operationsPreview:{}}).create(native);
       return publicPeptidpenPreview(result,input.items.map((line,index)=>({reference:line.reference,nativeReference:native.items[index].shopProductId,quantity:line.quantity})));
