@@ -1,0 +1,73 @@
+import { eq, inArray, sql } from 'drizzle-orm';
+import { articles, stockHistory } from '../drizzle/schema.js';
+import { resultRows } from './priorityOrderIntegrity.js';
+import { applyStockMovement } from './stockMovementService.js';
+import { returnOrderStock } from './orderStockReturnService.js';
+
+const identity = (i: any) => JSON.stringify({ name:i.name, dosage:i.dosage || '', variant:i.variant || '', type:i.type });
+const shape = (items: any[]) => JSON.stringify(items.map(i => ({ identity:identity(i), quantity:i.quantity, articleId:i.articleId || null })).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))));
+
+/** Caller owns the order lock. Unchanged legacy/DIY rows never need reconstruction. */
+export async function editOrderStock(tx: any, order: any, inputItems: any[], oldItems: any[], matches: any[], actor: string) {
+  if (shape(oldItems) === shape(inputItems) && inputItems.every((item,index)=>matches[index] && identity(item)===identity(matches[index]) && (item.articleId||null)===(matches[index].articleId||null))) return 0;
+  const history = await tx.select().from(stockHistory).where(eq(stockHistory.orderId,order.orderId));
+  const returns = resultRows(await tx.execute(sql`SELECT original_movement_id,return_movement_id FROM priority_stock_returns WHERE order_id=${order.orderId}`));
+  const reversed = new Set(returns.map(r=>r.original_movement_id));
+  const returnIds = new Set(returns.map(r=>r.return_movement_id));
+  const unresolved = history.filter((h:any)=>!reversed.has(h.id) && !returnIds.has(h.id));
+  const sales = unresolved.filter((h:any)=>h.changeType==='verkauf' && h.quantityChange<0);
+  if (unresolved.some((h:any)=>h.changeType!=='verkauf' || h.quantityChange>=0 || !Number.isSafeInteger(h.quantityChange) || h.quantityAfter-h.quantityBefore!==h.quantityChange)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+
+  // Pure additions/increments can be applied independently of unrelated legacy rows.
+  const retained = new Set(matches.filter(Boolean).map(i=>i.id));
+  const additive = retained.size===oldItems.length && inputItems.every((item,index)=> {
+    const old=matches[index];
+    return !old ? !!item.articleId : identity(old)===identity(item) && (old.articleId || null)===(item.articleId || null) && item.quantity>=old.quantity;
+  });
+  if (additive) {
+    const changes = inputItems.map((item,index)=>({item,old:matches[index],quantity:item.quantity-(matches[index]?.quantity || 0)})).filter(c=>c.quantity>0);
+    const saleIds:number[]=[...new Set<number>(sales.map((h:any)=>h.articleId))];
+    const catalog:any[]=saleIds.length ? await tx.select().from(articles).where(inArray(articles.id,saleIds)) : [];
+    const demand=new Map<number,number>();
+    for (const {item,old,quantity} of changes) {
+      let id=item.articleId;
+      if (old) {
+        // Increasing a compound/DIY row would require its component plan, not one vial.
+        if (old.isNasalSpray || old.isNasalDiySet || old.isPlugPlay) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+        if (!id) {
+          // Exact catalog identity PLUS this order's original sales, never family/fuzzy
+          // matching or a reconstruction of unchanged free gifts/components.
+          const names=new Set([old.name, ...(old.dosage ? [`${old.name} (${old.dosage})`] : [])]);
+          const dosageSku=typeof old.dosage==='string' && /^\d+(?:\.\d+)?\s*(?:mg|mcg|iu|ml)$/i.test(old.dosage) ? old.dosage.replace(/\s/g,'').toUpperCase() : null;
+          const candidates=catalog.filter(a=>names.has(a.name) || (dosageSku && old.name===`${a.name} (${old.dosage})` && a.sku.endsWith(`-${dosageSku}`)));
+          if (candidates.length!==1 || old.type!=='peptide' || oldItems.filter(i=>identity(i)===identity(old)).length!==1) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+          id=candidates[0].id;
+        }
+        const sold=sales.filter((h:any)=>h.articleId===id).reduce((sum:number,h:any)=>sum-h.quantityChange,0);
+        const known=oldItems.filter(i=>i.articleId===id).reduce((sum,i)=>sum+i.quantity,0);
+        // Legacy identity must account for the whole article's sale quantity; known
+        // IDs likewise require exact historical demand, not arbitrary order evidence.
+        if (sold !== known+(old.articleId ? 0 : old.quantity)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+      }
+      demand.set(id,(demand.get(id) || 0)+quantity);
+    }
+    const ids=[...demand.keys()].sort((a,b)=>a-b);
+    const locked:any[]=ids.length ? await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update') : [];
+    if (locked.length!==ids.length) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+    for (const article of locked) await applyStockMovement(tx,{articleId:article.id,sku:article.sku,expectedStock:article.stock,change:-demand.get(article.id)!,type:'verkauf',reason:'Admin order item increment',orderId:order.orderId,actor});
+    return [...demand.values()].reduce((sum,n)=>sum+n,0);
+  }
+
+  // Existing strict complete-plan path remains for removals/replacements. Never
+  // infer missing IDs for legacy rows or introduce unmatched positive corrections.
+  if (oldItems.some(i=>!i.articleId) || inputItems.some(i=>!i.articleId)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+  const demand=(items:any[])=>{const m=new Map<number,number>();for(const i of items)m.set(i.articleId,(m.get(i.articleId)||0)+i.quantity);return m;};
+  const before=demand(oldItems),after=demand(inputItems),sold=new Map<number,number>();
+  for(const h of sales)sold.set(h.articleId,(sold.get(h.articleId)||0)-h.quantityChange);
+  if ([...before].some(([id,n])=>sold.get(id)!==n) || [...sold].some(([id,n])=>before.get(id)!==n)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+  const ids=[...new Set([...before.keys(),...after.keys()])].sort((a,b)=>a-b);
+  if (ids.length) await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update');
+  await returnOrderStock(tx,order,'Admin order item edit',actor);
+  for(const id of ids){const [article]=await tx.select().from(articles).where(eq(articles.id,id));if(!article)throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');const qty=after.get(id)||0;if(qty)await applyStockMovement(tx,{articleId:id,sku:article.sku,expectedStock:article.stock,change:-qty,type:'verkauf',reason:'Admin order item edit',orderId:order.orderId,actor});}
+  return [...after.values()].reduce((sum,n)=>sum+n,0)-[...before.values()].reduce((sum,n)=>sum+n,0);
+}

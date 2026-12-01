@@ -1,11 +1,12 @@
 import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
-import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically, assertOrderFinanciallyEditable } from './orderStockReturnService.js';
-import { editMoneyCents, editBreakdownShape, validateEditAmounts, matchEditItems, orderEditError } from './orderEditValidation.js';
-import { orderEditDerivedTerms } from './orderEditPartnerTerms.js';
+import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically } from './orderStockReturnService.js';
+import { orderEditError } from './orderEditValidation.js';
+import { updateOrderAtomically } from './orderEditService.js';
 import { orderCleanupPreview, orderCleanupError } from './orderCleanupPreview.js';
 import { reverseOrderFinancesInTransaction } from './priorityOrderFinancialAdapter.js';
 import { canonicalizeOrderPickupCustomer } from './orderPickupAddressContract.js';
+import { assertCustomerPartnerBenefitsAllowed } from './customerPartnerBenefitBlock.js';
 import { previewCustomerOrderRecipient, applyCustomerOrderRecipientCorrection } from './orderRecipientCorrectionService.js';
 import {nextCustomerNumber} from './customerNumberService.js';
 import {checkCustomerCreationMaintenance} from './customerCreationMaintenance.js';
@@ -27,7 +28,7 @@ import {applyStockMovement} from "./stockMovementService.js";
 import {orderHash} from "./jarvyOrderContract.js";
 import { screenshotHash } from "./screenshotOrderContract.js";
 import { eq, desc, inArray, and, or, getTableColumns } from "drizzle-orm";
-import { router, publicProcedure, adminProcedure, scopedOperationsReadProcedure, scopedOrderCleanupProcedure } from "./trpc.js";
+import { router, publicProcedure, adminProcedure, scopedOperationsReadProcedure, scopedOrderCleanupProcedure, scopedOrderEditProcedure } from "./trpc.js";
 import { getDb, getPool } from "./db.js";
 import { orders, orderItems, articles, stockHistory, customers, customerCommunications, promoCodes, shopSettings } from "../drizzle/schema.js";
 import { getIncomingPayments, matchPaymentToOrder, intelligentMatch, type MatchResult } from "./bunqService.js";
@@ -70,7 +71,7 @@ import {
 import { calculateAuthoritativeWawiManualOrder, normalizeDiscountCodeForOrderSource } from "./manualWawiPricing.js";
 import { calculateAuthoritativeShopCheckoutPricing } from "./shopCheckoutPricing.js";
 import { shouldSendOrderConfirmation } from "./orderConfirmationPolicy.js";
-import { resolveSubstitutionProductFamily } from "./orderItemIdentity.js";
+import { findOrderVariantArticles, resolveSubstitutionProductFamily } from "./orderItemIdentity.js";
 import { serializeKwkFraudFlags } from "./kwkReferralPayload.js";
 import { getAuthenticatedPartnerFromRequest } from "./partnerAuth.js";
 import { isPromoCodeExpired } from "./promoCodeRouter.js";
@@ -290,6 +291,7 @@ export const orderRouter = router({
       assertNoMixedPartnerOrderInput(input);
       assertManualSaleRole(input.orderSource, ctx.user);
       input.customer = canonicalizeOrderPickupCustomer(input.customer);
+      await assertCustomerPartnerBenefitsAllowed(input);
       if (ctx.screenshotOrder && (ctx.user?.role !== 'admin' || input.orderSource !== 'wawi_manual' || input.storeKey !== '369research' || input.stockOverride || input.partnerCode || input.partnerNumber || input.kwkCode || input.creditUsed || input.kwkCreditUsed || input.qrAttributionToken || input.sendOrderConfirmation)) throw Error('SCREENSHOT_ORDER_SCOPE');
       const db = await getDb();
       if (!db) throw new Error("Database not available");
@@ -1400,56 +1402,27 @@ export const orderRouter = router({
       // Helper: find articles matching a shop item by direct variant SKU or canonical
       // shop product ID plus dosage. Bundle items carry the selected variant SKU; it must
       // take precedence so stock and display metadata remain exact.
-      const getArticleDosage = (article: typeof allArticlesForCheck[number]): string => {
-        const parenMatch = article.name.match(/\(([^)]+)\)\s*$/);
-        const noParenMatch = article.name.match(/\b(\d+(?:\.\d+)?\s*(?:mg|IU|ml|mcg|iu))\s*$/i);
-        const nameDosage = parenMatch ? parenMatch[1].trim().toLowerCase() : noParenMatch ? noParenMatch[1].trim().toLowerCase() : '';
-        const skuDosage = extractDosageMg(article.sku);
-        return nameDosage || (skuDosage !== null ? `${skuDosage} mg` : '');
-      };
-      const dosageMatches = (article: typeof allArticlesForCheck[number], dosageNorm: string): boolean =>
-        !dosageNorm || getArticleDosage(article) === dosageNorm;
       const findMatchingArticles = (item: { name: string; dosage?: string; shopProductId?: string }, allArts: typeof allArticlesForCheck) => {
         if(ctx.jarvyOrder || ctx.screenshotOrder) {
           const exact=allArts.filter(a=>a.sku===item.shopProductId);
           if(exact.length!==1||exact[0].name!==item.name)throw new Error('JARVY_ARTICLE_CHANGED');
           return exact;
         }
-        const dosageNorm = (item.dosage || '').toLowerCase().trim();
-        const itemShopId = (item.shopProductId || '').toLowerCase().trim();
-
-        if (itemShopId) {
-          // A selected bundle variant is submitted as its inventory SKU (for example
-          // RETATRUTIDE-5MG), while all 3G records share the canonical shopProductId.
-          // Resolve that exact SKU first; never broaden a missing dosage to every variant.
-          const directVariantMatches = allArts.filter(article =>
-            article.sku.toLowerCase() === itemShopId && dosageMatches(article, dosageNorm)
-          );
-          if (directVariantMatches.length > 0) return directVariantMatches;
-
-          return allArts.filter(article =>
-            Boolean(article.shopProductId) &&
-            article.shopProductId!.toLowerCase() === itemShopId &&
-            dosageMatches(article, dosageNorm)
-          );
-        }
-
-        // Fallback: Name + Dosage match (manuelle WaWi-Bestellungen ohne shopProductId)
-        const itemNameNorm = item.name.replace(/\s*\[.*?\]\s*/g, '').trim().toLowerCase();
-        return allArts.filter(article => {
-          const articleNameBase = article.name.replace(/\s*\(.*?\)\s*$/, '').trim().toLowerCase();
-          return (articleNameBase.includes(itemNameNorm) || itemNameNorm.includes(articleNameBase)) &&
-            dosageMatches(article, dosageNorm);
-        });
+        return findOrderVariantArticles(item, allArts);
       };
-
+      // Reserve against a private snapshot so cart lines cannot reuse substitute stock.
+      const availableForPlan = allArticlesForCheck.map(a => ({ ...a }));
       // Map: item-Index → SubstitutionResult (für späteren Bestandsabzug)
       const substitutionMap = new Map<number, import('./substitutionService.js').SubstitutionResult>();
 
       for (let itemIdx = 0; itemIdx < input.items.length; itemIdx++) {
         const item = input.items[itemIdx];
         if (ctx.screenshotOrder || item.type !== 'peptide') continue;
-        const matchingArticles = findMatchingArticles(item, allArticlesForCheck);
+        const matchingArticles = findMatchingArticles(item, availableForPlan);
+        if (!matchingArticles.length) {
+          outOfStockItems.push(`${item.name} (${item.dosage || "unbekannte Stärke"})`);
+          continue;
+        }
         // Ein leerer Stärkenwert ist bei einer Variantenfamilie fachlich nicht
         // bestimmbar. Die Bestellung wird abgebrochen, statt Bestand über alle
         // Varianten zu aggregieren und eine unbrauchbare WaWi-Position zu speichern.
@@ -1473,17 +1446,19 @@ export const orderRouter = router({
                   effectiveShopProductId,
                   dosageMg,
                   item.quantity,
-                  allArticlesForCheck.map(a => ({
+                  availableForPlan.map(a => ({
                     id: a.id,
                     name: a.name,
                     sku: a.sku,
                     stock: a.stock,
                     shopProductId: a.shopProductId,
                     category: a.category,
-                  }))
+                  })),
+                  matchingArticles[0],
                 );
                 if (sub.possible) {
                   substitutionMap.set(itemIdx, sub);
+                  sub.components.forEach(c => { availableForPlan.find(a => a.id === c.articleId)!.stock -= c.quantity; });
                   console.log(`[Orders] Smart Substitution: ${sub.internalNote} (order ${orderId})`);
                 } else {
                   outOfStockItems.push(`${item.name}${item.dosage ? ` (${item.dosage})` : ''} (Bestand: ${totalStock}, keine Substitution möglich)`);
@@ -1493,6 +1468,13 @@ export const orderRouter = router({
               }
             } else {
               outOfStockItems.push(`${item.name}${item.dosage ? ` (${item.dosage})` : ''} (Bestand: ${totalStock})`);
+            }
+          } else {
+            let remaining = item.quantity;
+            for (const article of matchingArticles) {
+              const quantity = Math.min(remaining, Math.max(0, article.stock ?? 0));
+              article.stock -= quantity;
+              remaining -= quantity;
             }
           }
         }
@@ -1555,6 +1537,31 @@ export const orderRouter = router({
         const fresh = resolveNasalBacComponent(await db.select().from(articles));
         if (fresh.id !== diyBacArticle.id) throw Error('COMPONENT_INVENTORY_UNAVAILABLE');
         if (fresh.stock < diyBacDemand && !stockOverrideAuthorized) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
+      }
+      if (!ctx.screenshotOrder && !stockOverrideAuthorized) {
+        const demand = new Map<number, number>();
+        const addDemand = (id: number, quantity: number) => demand.set(id, (demand.get(id) ?? 0) + quantity);
+        if (diyBacArticle) addDemand(diyBacArticle.id, diyBacDemand);
+        for (let index = 0; index < input.items.length; index++) {
+          const item = input.items[index];
+          if (item.type !== 'peptide' || paidDiyBacItems.includes(item)) continue;
+          const sub = substitutionMap.get(index);
+          if (sub?.possible) {
+            for (const component of sub.components) addDemand(component.articleId, component.quantity);
+          } else {
+            let remaining = item.quantity;
+            for (const a of findMatchingArticles(item, allArticlesForCheck)) {
+              const quantity = Math.min(remaining, Math.max(0, (a.stock ?? 0) - (demand.get(a.id) ?? 0)));
+              if (quantity > 0) addDemand(a.id, quantity);
+              remaining -= quantity;
+            }
+            if (remaining > 0) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
+          }
+        }
+        for (const [id, quantity] of demand) {
+          const a = lockedInventory.find(a => a.id === id);
+          if (!a || a.stock < quantity) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
+        }
       }
       // Dedicated screenshot aggregate: every physical row exactly once, all
       // billable forms/types and tracked native components, same stock journal.
@@ -2591,7 +2598,7 @@ export const orderRouter = router({
     }),
 
   // ADMIN: Update order (edit items, discount, shipping, total)
-  update: adminProcedure
+  update: scopedOrderEditProcedure
     .input(z.object({
       orderId: z.string(),
       items: z.array(z.object({
@@ -2602,7 +2609,7 @@ export const orderRouter = router({
         price: z.number().finite().nonnegative(),
         quantity: z.number().int().positive(),
         type: z.string(),
-        articleId: z.number().int().positive().optional(),
+        articleId: z.number().int().positive().nullable().optional().transform(value => value ?? undefined),
       })),
       subtotal: z.number().finite().nonnegative(),
       discount: z.number().finite().nonnegative(),
@@ -2611,90 +2618,11 @@ export const orderRouter = router({
       shipping: z.number().finite().nonnegative(),
       total: z.number().finite().nonnegative(),
     }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
-
-      try { return await db.transaction(async tx => {
-      const db=tx;
-      const order=await lockOrder(tx,input.orderId);
-      validateEditAmounts(input); // Before any stock/header write AND before no-op.
-      const oldItems=await tx.select().from(orderItems).where(eq(orderItems.orderId,input.orderId));
-      const itemMatch=matchEditItems(input.items,oldItems);
-      const sameAmounts=['subtotal','discount','shipping','total'].every(key => editMoneyCents((order as any)[key]) === editMoneyCents((input as any)[key]));
-      const sameCode=(order.discountCode || null) === (input.discountCode || null);
-      const sameBreakdown=input.discountBreakdown === undefined || editBreakdownShape(order.discountBreakdown) === editBreakdownShape(input.discountBreakdown);
-      if (sameAmounts && sameCode && sameBreakdown && itemMatch.unchanged) return { success:true, unchanged:true };
-      await assertOrderFinanciallyEditable(tx,order);
-      if (order.status === 'storniert' || order.cancelledAt) throw Error('ORDER_CANCELLED_EDIT_REVIEW_REQUIRED');
-      const derivedTerms=await orderEditDerivedTerms(tx,order,input);
-      const history=await tx.select().from(stockHistory).where(eq(stockHistory.orderId,input.orderId));
-      const returns=resultRows(await tx.execute(sql`SELECT original_movement_id,return_movement_id FROM priority_stock_returns WHERE order_id=${input.orderId}`));
-      const reversedOriginals=new Set(returns.map(r=>r.original_movement_id));
-      const returnMovements=new Set(returns.map(r=>r.return_movement_id));
-      const activeSales=history.filter(h=>h.quantityChange<0 && h.changeType==='verkauf' && !reversedOriginals.has(h.id));
-      const unresolvedHistory=history.filter(h=>!reversedOriginals.has(h.id) && !returnMovements.has(h.id));
-      const stockShape=(items:any[]) => JSON.stringify(items.map(i => ({name:i.name,dosage:i.dosage || '',variant:i.variant || '',type:i.type,quantity:i.quantity,articleId:i.articleId || null})).sort((a,b) => JSON.stringify(a).localeCompare(JSON.stringify(b))));
-      // Unproven historical positions are not reconstructed from names. Monetary-only
-      // unpaid/unlinked edits remain available; item changes require explicit article IDs.
-      if (stockShape(oldItems) !== stockShape(input.items)) {
-        if (oldItems.some(i => !i.articleId) || input.items.some(i => !i.articleId) || unresolvedHistory.some(h => h.changeType !== 'verkauf' || h.quantityChange >= 0)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
-        const demand=(items:any[]) => {const m=new Map<number,number>(); for(const i of items)m.set(i.articleId,(m.get(i.articleId) || 0)+i.quantity);return m;};
-        const before=demand(oldItems),after=demand(input.items);
-        const sold=new Map<number,number>(); for(const h of activeSales)sold.set(h.articleId,(sold.get(h.articleId) || 0)-h.quantityChange);
-        if ([...before].some(([id,qty]) => sold.get(id)!==qty) || [...sold].some(([id,qty]) => before.get(id)!==qty)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
-        const ids=[...new Set([...before.keys(),...after.keys()])].sort((a,b)=>a-b);
-        const catalog=ids.length ? await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update') : [];
-        // Reverse original movements, then record a replacement sale plan. A later
-        // cancellation sees only unreturned originals, even for removed positions.
-        await returnOrderStock(tx,order,'Explicit unpaid order item edit','Admin');
-        for(const id of ids) {
-          const [article]=await tx.select().from(articles).where(eq(articles.id,id));
-          if(!article)throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
-          const qty=after.get(id) || 0;
-          if(qty)await applyStockMovement(tx,{articleId:id,sku:article.sku,expectedStock:article.stock,change:-qty,type:'verkauf',reason:'Explicit unpaid order item edit',orderId:input.orderId,actor:'Admin'});
-        }
-      }
-
-      // Update order financials
-      await db.update(orders).set({
-        subtotal: (editMoneyCents(input.subtotal)/100).toFixed(2),
-        discount: (editMoneyCents(input.discount)/100).toFixed(2),
-        discountCode: input.discountCode || null,
-        ...(input.discountBreakdown !== undefined ? { discountBreakdown: input.discountBreakdown.map(entry=>({...entry,amount:editMoneyCents(entry.amount)/100})) } : {}),
-        shipping: (editMoneyCents(input.shipping)/100).toFixed(2),
-        total: (editMoneyCents(input.total)/100).toFixed(2),
-        ...derivedTerms,
-        updatedAt: new Date(),
-      }).where(eq(orders.orderId, input.orderId));
-
-      // Existing positions retain identity, flags and createdAt. Only explicit
-      // removals are deleted; new rows receive the established stock-shape flags.
-      const retained=new Set(itemMatch.matches.filter(Boolean).map(old => old.id));
-      const removed=oldItems.filter(old => !retained.has(old.id));
-      if (removed.length) await db.delete(orderItems).where(and(eq(orderItems.orderId,input.orderId),inArray(orderItems.id,removed.map(old=>old.id))));
-      for (const [index,item] of input.items.entries()) {
-        const values={
-          name: item.name,
-          dosage: item.dosage || null,
-          variant: item.variant || null,
-          type: item.type,
-          price: (editMoneyCents(item.price)/100).toFixed(2),
-          quantity: item.quantity,
-          articleId: item.articleId || null,
-        };
-        const matched=itemMatch.matches[index];
-        if (matched) await db.update(orderItems).set(values).where(and(eq(orderItems.orderId,input.orderId),eq(orderItems.id,matched.id)));
-        else {
-          const previous=oldItems.find(old => stockShape([old])===stockShape([item]));
-          await db.insert(orderItems).values({orderId:input.orderId,...values,isNasalSpray:previous?.isNasalSpray || false,isNasalDiySet:previous?.isNasalDiySet || false,isPlugPlay:previous?.isPlugPlay || false});
-        }
-      }
-
-      console.log(`[Orders] Updated order ${input.orderId} – ${input.total.toFixed(2)} EUR – ${input.items.length} items`);
-
-      return { success: true, unchanged:false };
-      }); } catch (error) { orderEditError(error); }
+      try { return await updateOrderAtomically(db,input,ctx.user.username || 'Admin'); }
+      catch (error) { orderEditError(error); }
     }),
 
   // Send packing notification to customer (WhatsApp link + Email)

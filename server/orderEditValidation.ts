@@ -66,7 +66,7 @@ export function orderEditError(error: unknown): never {
     ORDER_NOT_FOUND: 'Bestellung nicht gefunden.',
     ORDER_EDIT_AMOUNTS_INVALID: 'Ungültige Beträge: Artikelpreise, Zwischensumme, Rabatt, Versand und Gesamtbetrag müssen endlich, nicht negativ und centgenau übereinstimmen.',
     ORDER_ITEM_ID_CONFLICT: 'Die Artikelpositionen sind veraltet oder enthalten doppelte/fremde IDs. Bestellung neu laden und erneut prüfen.',
-    ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED: 'Finanzielle Änderung nicht möglich: bezahlte oder bereits gebuchte Bestellung. Eine nachvollziehbare finanzielle Korrektur ist erforderlich.',
+    ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED: 'Bestellung ist mit Partner-/KWK-Buchungen verknüpft. Diese bestehenden Buchungen benötigen eine gemeinsame Korrektur; die Zahlung allein verhindert keine Bearbeitung.',
     ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED: 'Finanzielle Änderung benötigt eine Guthabenprüfung: gespeicherter Guthabeneinsatz ist nicht eindeutig als ungebuchte Absicht nachgewiesen. Einlösung und Rabatt müssen gemeinsam korrigiert werden.',
     ORDER_PARTNER_TERMS_EDIT_REVIEW_REQUIRED: 'Finanzielle Änderung benötigt eine Partnerprüfung: historische Provisions-/Rabattbedingungen sind nicht vollständig oder ein manueller Guthaben-Override besteht. Verifizierte Partner-Korrektur erforderlich.',
     ORDER_CANCELLED_EDIT_REVIEW_REQUIRED: 'Stornierte Bestellung: finanzielle Änderung erfordert eine geprüfte Korrektur; keine automatische Wiederherstellung.',

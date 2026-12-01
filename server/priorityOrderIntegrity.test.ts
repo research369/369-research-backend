@@ -164,12 +164,16 @@ test('actual router: no-restock delete also rolls back item removal when header 
  await seedOrder();await pool.query('CREATE TRIGGER priority_fail_delete BEFORE DELETE ON orders FOR EACH ROW EXECUTE FUNCTION priority_fail()');
  await assert.rejects(caller().deleteNoRestock({orderId:'RETURN'}));assert.equal(await count('order_items'),1);
 });
-test('actual router: edit item failure rolls financial header and positions back; paid edits guarded',async()=>{
+test('actual router: edit item failure rolls financial header and positions back also when paid; paid edit succeeds after failure clears',async()=>{
  await seedOrder();await pool.query(`CREATE TRIGGER priority_fail_item BEFORE INSERT OR UPDATE ON order_items FOR EACH ROW EXECUTE FUNCTION priority_fail()`);
  await assert.rejects(caller().update({orderId:'RETURN',items:[{name:'Original requested variant',type:'peptide',price:30,quantity:1}],subtotal:30,discount:0,shipping:18,total:48}));
  assert.equal((await pool.query("SELECT total FROM orders WHERE order_id='RETURN'")).rows[0].total,'38.00');assert.equal(await count('order_items'),1);
  await pool.query("UPDATE orders SET paid_at=now() WHERE order_id='RETURN'");
- await assert.rejects(caller().update({orderId:'RETURN',items:[{name:'Original requested variant',type:'peptide',price:30,quantity:1}],subtotal:30,discount:0,shipping:18,total:48}),/FINANCIAL_CORRECTION_REVIEW/);
+ await assert.rejects(caller().update({orderId:'RETURN',items:[{name:'Original requested variant',type:'peptide',price:30,quantity:1}],subtotal:30,discount:0,shipping:18,total:48}),/Failed query|LOCAL_INJECTED/);
+ assert.equal((await pool.query("SELECT total FROM orders WHERE order_id='RETURN'")).rows[0].total,'38.00');assert.equal(await count('priority_order_actions'),0);
+ await pool.query('DROP TRIGGER priority_fail_item ON order_items');
+ assert.equal((await caller().update({orderId:'RETURN',items:[{name:'Original requested variant',type:'peptide',price:30,quantity:1}],subtotal:30,discount:0,shipping:18,total:48})).success,true);
+ assert.equal((await pool.query("SELECT total FROM orders WHERE order_id='RETURN'")).rows[0].total,'48.00');assert.equal(await count('priority_order_actions'),1);
 });
 
 test('actual router: positive local correction never becomes an automatic second return',async()=>{
@@ -375,10 +379,10 @@ test('ACTUAL order.update: legacy missing IDs, item and breakdown reordering, om
  assert((await caller().update({...p,items:p.items.map(({id,...item}:any)=>item),discountBreakdown:undefined})).unchanged);
  assert.deepEqual(await editSnapshot(),before);
  const swapped=p.items.map((item:any,index:number)=>({...item,id:p.items[1-index].id}));
- await assert.rejects(caller().update({...p,items:swapped}),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
+ await assert.rejects(caller().update({...p,items:swapped}),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));
  await assert.rejects(caller().update({...p,items:[{...p.items[0],id:999999},p.items[1]]}),conflict('ORDER_ITEM_ID_CONFLICT'));
  await assert.rejects(caller().update({...p,items:p.items.map((item:any)=>({...item,id:p.items[0].id}))}),conflict('ORDER_ITEM_ID_CONFLICT'));
- for(const change of [{discountCode:'CHANGED'},{discountBreakdown:[{source:'unattributed',label:'changed',amount:0}]},{items:[{...p.items[0],dosage:'changed'},p.items[1]]}])await assert.rejects(caller().update({...p,...change}),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
+ await assert.rejects(caller().update({...p,items:[{...p.items[0],dosage:'changed'},p.items[1]]}),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));
  assert.deepEqual(await editSnapshot(),before);
 });
 test('ACTUAL order.update: all amounts finite/nonnegative before no-op or stock writes, no one-cent tolerance; valid zero and decimal arithmetic',async()=>{
@@ -404,12 +408,13 @@ test('ACTUAL order.update: unpaid unbooked metadata allows base-neutral edits; c
  await assert.rejects(caller().update({...p,discount:3,total:35}),conflict('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED'));
  for(const key of ['creditUsed','kwkCreditUsed']){const id=`UNCLEAR-${key}`;await seedOrder(id,{[key]:'3'});p=await editPayload(id);await assert.rejects(caller().update({...p,shipping:19,total:39}),conflict('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED'));}
 });
-test('ACTUAL order.update: real paid/partner/KWK/referral/external invoice and shipped/cancelled changes conflict with actionable copy; no writes',async()=>{
+test('ACTUAL order.update: real partner/KWK/referral/external invoice and shipped/cancelled remain protected; paid/bank markers permit normal edits',async()=>{
  await pool.query("INSERT INTO partners(id,name,email,code,partner_number) VALUES(9,'Synthetic','p@example.test','P9','OWN9')");
  for(const [id,extra] of [['PAID-EDIT',{status:'bezahlt',paidAt:new Date()}],['BANK-EDIT',{bunqPaymentId:'local'}],['MATCH-EDIT',{bunqMatchedAt:new Date()}],['LEDGER-EDIT',{}],['KWK-EDIT',{}],['REFERRAL-EDIT',{}],['INVOICE-EDIT',{externalOrderReference:'EXTERNAL'}],['SHIP-EDIT',{status:'versendet',shippedAt:new Date()}],['CANCEL-EDIT',{status:'storniert'}]] as any)await seedOrder(id,extra);
  await pool.query("INSERT INTO partner_transactions(partner_id,order_id,type,amount,balance_after,status) VALUES(9,'LEDGER-EDIT','provision',0,0,'storniert'); INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(1,'KWK-EDIT','redeemed',0,'confirmed'); INSERT INTO kwk_referrals(kwk_id,order_id) VALUES(1,'REFERRAL-EDIT'); INSERT INTO invoices(invoice_number,order_number,date,date_iso,total_gross,html) VALUES('EDIT-INVOICE','EXTERNAL','20.11.2026','2026-11-20',0,'local')");
- const before=await editSnapshot();for(const id of ['PAID-EDIT','BANK-EDIT','MATCH-EDIT','LEDGER-EDIT','KWK-EDIT','REFERRAL-EDIT','INVOICE-EDIT','SHIP-EDIT','CANCEL-EDIT'])await assert.rejects(caller().update(await editPayload(id,{shipping:19,total:39})),(e:any)=>e.code==='CONFLICT' && /Korrektur|Prüfung/.test(e.message));
+ const before=await editSnapshot();for(const id of ['LEDGER-EDIT','KWK-EDIT','REFERRAL-EDIT','SHIP-EDIT','CANCEL-EDIT'])await assert.rejects(caller().update(await editPayload(id,{shipping:19,total:39})),(e:any)=>e.code==='CONFLICT' && /Korrektur|Prüfung|korrigiert/.test(e.message));
  assert.deepEqual(await editSnapshot(),before);
+ for(const id of ['PAID-EDIT','BANK-EDIT','MATCH-EDIT','INVOICE-EDIT'])assert.equal((await caller().update(await editPayload(id,{shipping:19,total:39}))).unchanged,false);
 });
 test('ACTUAL order.update: successful ordinary monetary edit keeps item IDs and all flags; replacement-stock rollback is atomic',async()=>{
  await seedOrder('STABLE');await pool.query("UPDATE order_items SET article_id=9002,is_nasal_spray=true,is_nasal_diy_set=true,is_plug_play=true WHERE order_id='STABLE'");await movement('STABLE',9002,-1);
@@ -432,7 +437,7 @@ test('ACTUAL order.update: duplicate identical legacy rows compare as a multiset
  const p=await editPayload('DUPLICATE');const before=await editSnapshot();
  await pool.query('CREATE TRIGGER priority_fail_item BEFORE INSERT OR UPDATE OR DELETE ON order_items FOR EACH ROW EXECUTE FUNCTION priority_fail()');
  assert((await caller().update({...p,items:p.items.map(({id,...i}:any)=>i)})).unchanged);assert.deepEqual(await editSnapshot(),before);
- await assert.rejects(caller().update({...p,items:p.items.map((i:any)=>({...i,price:20.01})),subtotal:40.02,total:58.02}),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
+ await assert.rejects(caller().update({...p,items:p.items.map((i:any)=>({...i,price:20.01})),subtotal:40.02,total:58.02}),/LOCAL_INJECTED|Failed query/);
  assert.deepEqual(await editSnapshot(),before);
 });
 test('ACTUAL order.update: unbooked metadata item edit with explicit ID preserves flags and ID with exact stock replacement; requested KWK base unchanged',async()=>{
@@ -444,7 +449,7 @@ test('ACTUAL order.update: unbooked metadata item edit with explicit ID preserve
  assert.equal(await stock(9002),4);assert.equal(await stock(9001),8);assert.equal(await count('priority_stock_returns'),1);assert.equal(await count('partner_transactions'),0);assert.equal(await count('kwk_ledger'),0);
  assert.equal((await pool.query("SELECT kwk_credit_requested FROM orders WHERE order_id='METADATA-ITEM'")).rows[0].kwk_credit_requested,'3.00');
 });
-test('ACTUAL order.update: derived partner discount, explicit override and protected credit breakdown need granular review; zero paid true edit still conflicts',async()=>{
+test('ACTUAL order.update: derived partner discount, explicit override and protected credit breakdown need granular review; zero paid true edit is permitted',async()=>{
  await seedOrder('DERIVED-DISCOUNT',{partnerSourceId:9,partnerCode:'P9',partnerDiscount:'2',partnerCommission:'2',partnerProgramSnapshot:'partner',partnerCommissionPolicySnapshot:'each_paid_code_order',partnerCommissionPercentSnapshot:'10',partnerCommissionBaseSnapshot:'20'});
  let p=await editPayload('DERIVED-DISCOUNT');await caller().update({...p,shipping:19,total:39});
  await assert.rejects(caller().update({...p,items:[{...p.items[0],price:30}],subtotal:30,total:48}),conflict('ORDER_PARTNER_TERMS_EDIT_REVIEW_REQUIRED'));
@@ -454,5 +459,62 @@ test('ACTUAL order.update: derived partner discount, explicit override and prote
  await seedOrder('BREAKDOWN-CREDIT',{discountBreakdown:[{source:'kwk_credit',label:'Intent',amount:0}]});p=await editPayload('BREAKDOWN-CREDIT');
  await assert.rejects(caller().update({...p,discountBreakdown:[]}),conflict('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED'));
  await seedOrder('PAID-ZERO',{status:'bezahlt',paidAt:new Date(),discount:'20',shipping:'0',total:'0'});p=await editPayload('PAID-ZERO');assert((await caller().update(p)).unchanged);
- await assert.rejects(caller().update({...p,discount:19,total:1}),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
+ assert.equal((await caller().update({...p,discount:19,total:1})).unchanged,false);
+});
+
+async function seedPaidLegacyIncrement(id='PAID-INCREMENT') {
+  await seedOrder(id,{status:'bezahlt',paidAt:new Date('2026-11-28T08:03:12.512Z'),bunqPaymentId:'original-payment',bunqMatchedAt:new Date('2026-11-28T08:03:12.512Z'),subtotal:'273',discount:'40.95',shipping:'8',total:'240.05',discountCode:'NEWNOV15',discountBreakdown:[{source:'promotion_code',code:'NEWNOV15',label:'Aktionscode: NEWNOV15',percentage:15,amount:40.95}]});
+  await pool.query(`UPDATE articles SET name='3G-TRIPLE G / R3ta',sku='RETATRUTIDE-10MG',selling_price=70,variants='[{"label":"10 mg","sku":"RETATRUTIDE-10MG","inventoryArticleId":9001}]' WHERE id=9001`);
+  await pool.query(`UPDATE order_items SET name='3G-TRIPLE G / R3ta (10 mg)',dosage='10 mg',variant='Bundle: Lean Bundle',price=70 WHERE order_id=$1`,[id]);
+  await db.insert(orderItems).values([
+    {orderId:id,name:'MOTS-c',dosage:'10 mg',type:'peptide',price:'29',quantity:3},
+    {orderId:id,name:'Selank [Nasal-DIY-Set · ungemischt]',dosage:'10 mg',type:'peptide',price:'32',quantity:1,isNasalSpray:true,isNasalDiySet:true},
+    {orderId:id,name:'BPC-157 (10 mg)',type:'peptide',price:'39',quantity:1},
+    {orderId:id,name:'TB-500 (10 mg)',type:'peptide',price:'45',quantity:1},
+    {orderId:id,name:'BAC Wasser 3ml (GRATIS)',variant:'3ml',type:'accessory',price:'0',quantity:3},
+    {orderId:id,name:'DIY BAC',type:'accessory',price:'0',quantity:1,articleId:9003,isNasalDiySet:true},
+    {orderId:id,name:'DIY bottle',type:'accessory',price:'0',quantity:1,isNasalDiySet:true},
+    {orderId:id,name:'DIY syringe',type:'accessory',price:'0',quantity:1,isNasalDiySet:true},
+  ]);
+  await movement(id,9001,-1);await movement(id,9002,-3);await movement(id,9003,-1);
+  const p=await editPayload(id);return {...p,items:p.items.map((i:any,index:number)=>({...i,articleId:i.articleId ?? null,...(index===0 ? {quantity:2} : {})})),subtotal:343,discount:51.45,total:299.55,discountBreakdown:p.discountBreakdown.map((e:any)=>({...e,amount:51.45}))};
+}
+test('ACTUAL order.update: paid legacy 3G increment and historical15% promo: only delta stock, exact row identity, every unchanged DIY/free row untouched; concurrent and retry no-op; cancellation once',async()=>{
+  const p=await seedPaidLegacyIncrement();const before=await editSnapshot();
+  const results=await Promise.all([caller().update(p),caller().update(p)]);
+  assert.equal(results.filter(r=>r.unchanged).length,1);
+  assert.equal(await stock(9001),8);assert.equal(await stock(9002),1);assert.equal(await stock(9003),9);
+  const after=await editSnapshot();assert.equal(after.stock_history.length,before.stock_history.length+1);assert.deepEqual(after.stock_history.slice(0,before.stock_history.length),before.stock_history);assert.equal(after.priority_stock_returns.length,0);
+  assert.deepEqual(after.order_items.slice(1),before.order_items.slice(1));assert.deepEqual({...after.order_items[0],quantity:1},before.order_items[0]);
+  assert.equal(after.orders[0].subtotal,'343.00');assert.equal(after.orders[0].discount,'51.45');assert.equal(after.orders[0].total,'299.55');assert.deepEqual(after.orders[0].paid_at,before.orders[0].paid_at);assert.equal(after.orders[0].bunq_payment_id,before.orders[0].bunq_payment_id);assert.deepEqual(after.orders[0].bunq_matched_at,before.orders[0].bunq_matched_at);assert.equal(after.orders[0].status,'bezahlt');
+  const audit=JSON.parse(after.priority_order_actions[0].reason);assert.equal(audit.before.total,'240.05');assert.equal(audit.after.total,'299.55');assert.equal(audit.totalDeltaCents,5950);assert.equal(audit.paymentOrRefundInitiated,false);assert.equal(audit.beforeDiscountBreakdown[0].percentage,15);assert.equal(audit.afterDiscountBreakdown[0].amount,51.45);
+  assert.equal((await caller().update(p)).unchanged,true);assert.deepEqual(await editSnapshot(),after);assert.equal(external,0);
+  const cancellations=await Promise.all([caller().cancel({orderId:p.orderId,restock:true,reason:'Synthetic explicit cancellation'}),caller().cancel({orderId:p.orderId,restock:true,reason:'Synthetic explicit cancellation'})]);
+  assert.equal(await stock(9001),10);assert.equal(await stock(9002),4);assert.equal(await stock(9003),10);assert.equal(await count('priority_stock_returns'),4);
+  await caller().cancel({orderId:p.orderId,restock:true,reason:'Synthetic explicit cancellation'});assert.equal(await stock(9001),10);assert.equal(await count('priority_stock_returns'),4);
+});
+test('ACTUAL order.update: paid legacy increment failure rolls stock/header/items/atomic audit back; safe retry moves only delta',async()=>{
+  const p=await seedPaidLegacyIncrement('PAID-INCREMENT-ROLLBACK');
+  await pool.query('CREATE TRIGGER priority_fail_item BEFORE UPDATE ON order_items FOR EACH ROW EXECUTE FUNCTION priority_fail()');const before=await editSnapshot();
+  await assert.rejects(caller().update(p),/LOCAL_INJECTED|Failed query/);assert.deepEqual(await editSnapshot(),before);
+  await pool.query('DROP TRIGGER priority_fail_item ON order_items');await caller().update(p);assert.equal(await stock(9001),8);assert.equal(await count('stock_history'),4);assert.equal(await count('priority_order_actions'),1);
+});
+test('ACTUAL order.update: paid legacy ambiguous variant, missing journal and compound increment fail without stock/header/audit writes',async()=>{
+  const p=await seedPaidLegacyIncrement('PAID-LEGACY-UNPROVEN');
+  await pool.query("UPDATE articles SET sku='RETATRUTIDE-5MG',variants='[]' WHERE id=9001");let before=await editSnapshot();await assert.rejects(caller().update(p),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);
+  await pool.query("UPDATE articles SET name='3G-TRIPLE G / R3ta (10 mg)' WHERE id=9001; DELETE FROM stock_history WHERE order_id='PAID-LEGACY-UNPROVEN' AND article_id=9001");before=await editSnapshot();await assert.rejects(caller().update(p),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);
+  await movement(p.orderId,9001,-1);await pool.query("UPDATE order_items SET is_nasal_diy_set=true WHERE order_id='PAID-LEGACY-UNPROVEN' AND name='3G-TRIPLE G / R3ta (10 mg)'");before=await editSnapshot();await assert.rejects(caller().update(p),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);
+});
+
+test('ACTUAL order.update: paid invoice remains immutable archive, amendment binds contents and original paid terms across later edits; audit failure rolls everything back',async()=>{
+  const p=await seedPaidLegacyIncrement('PAID-INVOICE');
+  await pool.query("INSERT INTO invoices(invoice_number,order_number,date,date_iso,total_gross,html) VALUES('ORIGINAL-INV','PAID-INVOICE','28.11.2026','2026-11-28',240.05,'<p>original immutable paid invoice</p>')");
+  const originalInvoices=(await pool.query('SELECT * FROM invoices')).rows;
+  await caller().update(p);assert.deepEqual((await pool.query('SELECT * FROM invoices')).rows,originalInvoices);
+  let audits=(await pool.query("SELECT reason FROM priority_order_actions WHERE order_id='PAID-INVOICE' ORDER BY created_at")).rows.map((r:any)=>JSON.parse(r.reason));
+  assert.equal(audits[0].originalInvoices[0].invoiceNumber,'ORIGINAL-INV');assert.equal(audits[0].originalInvoices[0].htmlSha256.length,64);assert.equal(audits[0].originalPaidOrderTotalSnapshot,'240.05');assert.equal(audits[0].unconfirmedTermsDeltaCents,5950);
+  const next={...p,shipping:9,total:300.55};await caller().update(next);
+  audits=(await pool.query("SELECT reason FROM priority_order_actions WHERE order_id='PAID-INVOICE' ORDER BY created_at")).rows.map((r:any)=>JSON.parse(r.reason));assert.equal(audits.length,2);assert.equal(audits[1].originalPaidOrderTotalSnapshot,'240.05');assert.equal(audits[1].unconfirmedTermsDeltaCents,6050);assert.equal(audits[1].paymentOrRefundInitiated,false);assert.deepEqual((await pool.query('SELECT * FROM invoices')).rows,originalInvoices);
+  await pool.query('CREATE TRIGGER priority_fail_audit BEFORE INSERT ON priority_order_actions FOR EACH ROW EXECUTE FUNCTION priority_fail()');const before=await editSnapshot();
+  try{await assert.rejects(caller().update({...next,shipping:10,total:301.55}),/LOCAL_INJECTED|Failed query/);assert.deepEqual(await editSnapshot(),before);}finally{await pool.query('DROP TRIGGER priority_fail_audit ON priority_order_actions');}
 });

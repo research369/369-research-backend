@@ -80,7 +80,7 @@ after(async () => { assert.equal(external, 0); await closeDb(); ENV.databaseUrl 
 
 test('mandatory schema grants exactly account 2; audit reason retained; migration replay never unrevokes', async () => {
   const grants = (await pool.query('SELECT * FROM operations_account_capability_grants ORDER BY capability')).rows;
-  assert.equal(grants.length, 4);
+  assert.equal(grants.length, 5);
   assert(grants.every((g: any) => g.user_id === 2 && g.username === 'product_manager' && g.required_role === 'product_manager'));
   const oldGrants = grants.filter((g: any) => ['operations_read', 'partner_credit_adjust', 'order_cleanup'].includes(g.capability));
   assert.equal(oldGrants.length, 3);
@@ -290,4 +290,22 @@ test('ACTUAL permissions: no-op order.update remains admin-only; cleanupPreview 
  const before=await cleanupState();assert((await adminCaller().order.update(input)).unchanged);assert.deepEqual(await cleanupState(),before);
  for(const principal of [null,{...user,id:3},{...user,role:'packing'},{...user,role:'user'}])await assert.rejects(caller(principal).order.cleanupPreview({orderId:'ROLES'}),forbidden);
  await pool.query("UPDATE operations_account_capability_grants SET revoked_at=NOW() WHERE capability='operations_read'");await assert.rejects(caller().order.cleanupPreview({orderId:'ROLES'}),forbidden);
+});
+
+
+test('ACTUAL order.update: explicit user2 grant only369-11389, no role impersonation or other order/status/payment rights; revocation and identity fail closed; replay never unrevokes',async()=>{
+  await seedOrder('369-11389',{status:'bezahlt',paidAt:new Date('2026-11-28T08:03:12.512Z')});
+  const [row]=(await pool.query("SELECT id FROM order_items WHERE order_id='369-11389'")).rows;
+  const input={orderId:'369-11389',items:[{id:row.id,name:'Original requested variant',type:'peptide',price:20,quantity:1}],subtotal:20,discount:3,shipping:18,total:35};
+  const grant=(await pool.query("SELECT * FROM operations_account_capability_grants WHERE capability='order_edit'")).rows[0];assert.equal(grant.order_id,'369-11389');assert.equal(grant.user_id,2);assert.match(grant.grant_reason,/2026-11-30 Userauthorize/);
+  for(const principal of [null,{...user,id:3},{...user,username:'other_manager'},{...user,role:'packing'},{...user,role:'user'}])await assert.rejects(caller(principal).order.update(input),forbidden);
+  await assert.rejects(caller().order.update({...input,orderId:'OTHER-ORDER'}),forbidden);
+  await pool.query("UPDATE operations_account_capability_grants SET revoked_at=NOW() WHERE capability='order_edit'");await ensurePermissionsSchema();assert((await pool.query("SELECT revoked_at FROM operations_account_capability_grants WHERE capability='order_edit'")).rows[0].revoked_at);await assert.rejects(caller().order.update(input),forbidden);
+  await pool.query("UPDATE operations_account_capability_grants SET revoked_at=NULL WHERE capability='order_edit'; UPDATE users SET username='renamed' WHERE id=2");await assert.rejects(caller().order.update(input),forbidden);
+  await pool.query("UPDATE users SET username='product_manager' WHERE id=2");assert.equal((await caller().order.update(input)).unchanged,false);
+  const action=(await pool.query("SELECT actor,reason FROM priority_order_actions WHERE order_id='369-11389' AND action LIKE 'edit:%'")).rows[0];assert.equal(action.actor,'product_manager');assert.equal(JSON.parse(action.reason).before.total,'38.00');assert.equal(JSON.parse(action.reason).after.total,'35.00');
+  const before=await cleanupState();assert.equal((await caller().order.update(input)).unchanged,true);assert.deepEqual(await cleanupState(),before);
+  await assert.rejects(caller().order.updateStatus({orderId:'369-11389',status:'bezahlt'}),forbidden);await assert.rejects(caller().order.assignBunqPayment({orderId:'369-11389',paymentId:1,paymentAmount:'35'}),forbidden);
+  await assert.rejects(pool.query("UPDATE operations_account_capability_grants SET order_id=NULL WHERE capability='order_edit'"),/check constraint/);
+  assert.equal(external,0);
 });

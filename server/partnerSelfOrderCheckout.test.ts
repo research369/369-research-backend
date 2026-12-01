@@ -31,6 +31,7 @@ before(async () => {
     const text = typeof query === "string" ? query : query.text;
     calls.push(text);
     if (!/^\s*select\b/i.test(text)) { writes++; throw new Error("WRITE_FORBIDDEN"); }
+    if (/FROM partner_benefit_blocks/i.test(text)) return { rows: [] };
     if (/\bFROM partners p\s+JOIN partner_programs/i.test(text)) {
       return { rows: [{
         key: program.key, label: program.label, customer_discount_policy: program.customerDiscountPolicy,

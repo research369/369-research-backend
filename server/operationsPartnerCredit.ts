@@ -67,11 +67,23 @@ export async function readOperationsPartnerAccount(partnerId: number) {
   const p = result.rows[0];
   const transactions = await pool.query(`SELECT id,type,amount,balance_after,description,status,order_id,created_at
     FROM partner_transactions WHERE partner_id=$1 ORDER BY created_at DESC,id DESC LIMIT 100`, [partnerId]);
+  // Read-only evidence for this account; no credentials or unrelated accounts.
+  // Existence check also preserves old isolated database fixtures.
+  let benefitRestriction: null | { blocked: boolean; appliedAt: unknown; before: unknown; after: unknown } = null;
+  const blockSchema = await pool.query("SELECT to_regclass('public.partner_benefit_block_receipts') AS relation");
+  if (blockSchema.rows[0]?.relation) {
+    const proof = await pool.query(`SELECT r.applied_at,r.before_state,r.after_state,
+      EXISTS(SELECT 1 FROM partner_benefit_blocks b WHERE b.partner_id=r.partner_id) AS blocked
+      FROM partner_benefit_block_receipts r WHERE r.partner_id=$1 ORDER BY r.applied_at DESC LIMIT 1`, [partnerId]);
+    if (proof.rows[0]) benefitRestriction = { blocked: proof.rows[0].blocked,
+      appliedAt: proof.rows[0].applied_at, before: proof.rows[0].before_state, after: proof.rows[0].after_state };
+  }
   return { id: Number(p.id), name: p.name, email: p.email, partnerNumber: p.partner_number,
     creditBalance: money(p.credit_balance), commissionPercent: money(p.commission_percent),
     customerDiscountPercent: money(p.customer_discount_percent), programKey: p.program_key,
     settlementMethod: p.settlement_method, allowSelfOrderCredit: p.allow_self_order_credit,
     active: p.is_active === 1 && p.program_active === true,
+    benefitRestriction,
     transactions: transactions.rows.map(t => ({ id: Number(t.id), type: t.type,
       amount: money(t.amount), balanceAfter: money(t.balance_after), description: t.description,
       status: t.status, orderId: t.order_id, createdAt: t.created_at })) };

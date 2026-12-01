@@ -21,6 +21,7 @@
 import { ENV } from "./env.js";
 import { getPool, getDb } from "./db.js";
 import { isKwkCreditReleaseEligible } from "./kwkCreditEligibility.js";
+import { isCustomerPartnerBenefitBlocked, PARTNER_BENEFITS_BLOCKED } from "./customerPartnerBenefitBlock.js";
 import crypto from "crypto";
 import { calculateCommissionBase, parsePartnerMoney, withPartnerFinancialTransaction, type PartnerCreditQueryClient } from "./partnerCreditService.js";
 
@@ -450,8 +451,9 @@ export async function redeemCreditInTransaction(kwkId: number, orderId: string, 
   if (Number(order.kwk_credit_owner_id) !== kwkId || !order.kwk_credit_owner_id) throw new Error("KWK_ORDER_CREDIT_OWNER_REQUIRED");
   if (order.status === "storniert" || order.cancelled_at) throw new Error("KWK_CANCELLED_ORDER");
   await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`kwk-order:${orderId}`]);
-  const account = await client.query("SELECT id FROM kwk_accounts WHERE id=$1 AND status='aktiv' AND deleted_at IS NULL FOR UPDATE", [kwkId]);
+  const account = await client.query("SELECT id, email, phone FROM kwk_accounts WHERE id=$1 AND status='aktiv' AND deleted_at IS NULL FOR UPDATE", [kwkId]);
   if (account.rows.length !== 1) throw new Error("KWK-Konto ist nicht aktiv");
+  if (await isCustomerPartnerBenefitBlocked(account.rows[0], client)) throw new Error(PARTNER_BENEFITS_BLOCKED);
   if (parsePartnerMoney(order.kwk_credit_requested) !== amount) throw new Error("Guthabenbetrag stimmt nicht mit der Bestellung überein");
   const goods = calculateCommissionBase({ subtotal: parsePartnerMoney(order.subtotal), totalProductDiscount: parsePartnerMoney(order.discount), creditUsed: parsePartnerMoney(order.credit_used) + parsePartnerMoney(order.kwk_credit_used) });
   if (amount > goods - parsePartnerMoney(order.credit_used)) throw new Error("KWK_CREDIT_EXCEEDS_REMAINING_GOODS");

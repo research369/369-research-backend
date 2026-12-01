@@ -19,6 +19,7 @@
  * Externe Agenten: Alle Logik hier, keine Hardcodes in anderen Dateien.
  */
 
+import { articleVariantDosage } from "./orderItemIdentity.js";
 import { getDb } from "./db.js";
 import { articles, stockHistory } from "../drizzle/schema.js";
 import { eq, and } from "drizzle-orm";
@@ -146,24 +147,37 @@ export function resolveSubstitution(
     stock: number | null;
     shopProductId: string | null;
     category: string | null;
-  }>
+  }>,
+  orderedArticle?: { name: string; sku: string; category: string | null },
 ): SubstitutionResult {
+  if (!Number.isFinite(orderedDosageMg) || orderedDosageMg <= 0 || !Number.isSafeInteger(orderedQuantity) || orderedQuantity <= 0) {
+    return { possible: false, components: [], internalNote: "" };
+  }
+  // Never combine prepared cartridges, sprays or capsules with another form.
+  const form = (a: { name: string; sku: string; category: string | null }) => {
+    const text = `${a.name} ${a.sku} ${a.category ?? ''}`;
+    if (/nasenspray|nasal.?spray/i.test(text)) return 'nasal';
+    if (/patrone|cartridge|plug.?play/i.test(text)) return 'cartridge';
+    if (/kapsel|tablett|capsule|tablet/i.test(text)) return 'oral';
+    return 'vial';
+  };
+  const requestedForm = orderedArticle ? form(orderedArticle) : 'vial';
   // Gesamte benötigte mg
   const totalMgNeeded = orderedDosageMg * orderedQuantity;
 
   // Alle Artikel desselben Produkts mit kleinerer Dosierung
   const candidates = allArticles
     .filter(a =>
-      a.shopProductId === shopProductId &&
-      isSubstitutionEligible(a.category)
+      a.shopProductId?.trim().toLowerCase() === shopProductId.trim().toLowerCase() &&
+      isSubstitutionEligible(a.category) && form(a) === requestedForm
     )
     .map(a => ({
       ...a,
       // Konsolidierte Legacy-Lagerzeilen können die Dosierung nur in der SKU tragen.
-      dosageMg: extractDosageMg(a.name) ?? extractDosageMg(a.sku) ?? 0,
+      dosageMg: extractDosageMg(articleVariantDosage(a)) ?? 0,
       stock: a.stock ?? 0,
     }))
-    .filter(a => a.dosageMg > 0 && a.dosageMg < orderedDosageMg && a.stock > 0)
+    .filter(a => a.dosageMg > 0 && a.dosageMg < orderedDosageMg && Number.isSafeInteger(a.stock) && a.stock > 0)
     .sort((a, b) => b.dosageMg - a.dosageMg); // Größte zuerst
 
   if (!candidates.length) {
