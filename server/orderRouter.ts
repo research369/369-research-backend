@@ -280,7 +280,7 @@ export const orderRouter = router({
       const catalog=await db.select().from(articles);
       const native=preparePeptidpenNativePreview(input,catalog);
       const result:unknown=await orderRouter.createCaller({req:ctx.req,res:ctx.res,user:null,operationsPreview:{}}).create(native);
-      return publicPeptidpenPreview(result);
+      return publicPeptidpenPreview(result,input.items.map((line,index)=>({reference:line.reference,nativeReference:native.items[index].shopProductId,quantity:line.quantity})));
     });
   }),
   // PUBLIC: Create order from checkout (no auth required)

@@ -28,11 +28,15 @@ export function preparePeptidpenNativePreview(input:PeptidpenPreviewRequest,cata
 }
 const money=z.number().finite().nonnegative();
 const nativePreviewSchema=z.object({operationsPreview:z.object({subtotal:money,discount:money,shipping:money,total:money,items:z.array(z.object({shopProductId:z.string(),name:z.string(),dosage:z.string().optional(),quantity:z.number().int().positive(),price:money})),addressValidation:z.object({status:z.string(),applicable:z.boolean()}).optional()})});
-export function publicPeptidpenPreview(value:unknown) {
+export function publicPeptidpenPreview(value:unknown, references?:Array<{reference:string;nativeReference:string;quantity:number}>) {
   const p=nativePreviewSchema.parse(value).operationsPreview;
+  // Only server-resolved identities may bridge public shop IDs to native SKUs.
+  // Never guess by product name or accept changed/extra lines from the engine.
+  if(references&&(references.length!==p.items.length||references.some((line,index)=>line.nativeReference!==p.items[index].shopProductId||line.quantity!==p.items[index].quantity)))throw Error("PEPTIDPEN_PREVIEW_IDENTITY_MISMATCH");
+  const items=p.items.map((line,index)=>({...line,shopProductId:references?.[index].reference??line.shopProductId}));
   const cents=(n:number)=>Math.round(n*100);
   if(p.discount>p.subtotal||cents(p.total)!==cents(p.subtotal)-cents(p.discount)+cents(p.shipping))throw Error("PEPTIDPEN_PREVIEW_INVALID");
-  return {currency:"EUR" as const,subtotal:p.subtotal,discount:p.discount,shipping:p.shipping,total:p.total,items:p.items,
+  return {currency:"EUR" as const,subtotal:p.subtotal,discount:p.discount,shipping:p.shipping,total:p.total,items,
     addressNeedsConfirmation:p.addressValidation?.applicable===true&&["warning","unavailable"].includes(p.addressValidation.status),
     // A price preview is not a reservation, signed quote or permission to sell.
     checkoutEnabled:false as const,expiresAt:new Date(Date.now()+5*60_000).toISOString()};

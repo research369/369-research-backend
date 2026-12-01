@@ -21,3 +21,9 @@ test("public response retains only computed display facts, never bank/customer/i
   assert.throws(()=>publicPeptidpenPreview({success:true,orderId:"not-a-preview"}));
   assert.throws(()=>publicPeptidpenPreview({operationsPreview:{subtotal:49,discount:0,shipping:8,total:1,items:[]}}));
 });
+test("server-resolved shop ID maps back only after exact native SKU and quantity validation",()=>{
+  const value={operationsPreview:{subtotal:49,discount:0,shipping:8,total:57,items:[{shopProductId:"PEN-SET",name:"Pen",quantity:1,price:49}]}};
+  const references=[{reference:"forscherpen",nativeReference:"PEN-SET",quantity:1}];
+  assert.equal(publicPeptidpenPreview(value,references).items[0].shopProductId,"forscherpen");
+  for(const refs of [[],[{...references[0],nativeReference:"wrong"}],[{...references[0],quantity:2}]])assert.throws(()=>publicPeptidpenPreview(value,refs),/IDENTITY_MISMATCH/);
+});

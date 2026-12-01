@@ -451,6 +451,8 @@ test("public Peptidpen preview reuses actual checkout in READ ONLY with no order
     assert.equal(result.subtotal,49);assert.equal(result.discount,0);assert.equal(result.shipping,8);assert.equal(result.total,57);assert.equal(result.checkoutEnabled,false);
     assert(!JSON.stringify(result).includes("preview@example.invalid"));
     assert(!("orderId" in result));assert(!("paymentInstructions" in result));
+    const shopIdResult=await caller.peptidpenPreview({...request,items:[{reference:"forscherpen",quantity:1}]});
+    assert.equal(shopIdResult.items[0].shopProductId,"forscherpen");assert.equal(shopIdResult.total,57);
     await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:sku,quantity:4}]}),/UNAVAILABLE/);
     await assert.rejects(caller.peptidpenPreview({...request,items:[{reference:cartridgeSku,quantity:1}]}),/PROFILE_NOT_RELEASED/);
     const authenticated=orderRouter.createCaller({req:{headers:{authorization:"Bearer synthetic-not-a-token"}},res:{},user:null} as any);
