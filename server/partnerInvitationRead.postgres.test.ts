@@ -118,7 +118,13 @@ after(async () => {
 test('actual routes fail closed before permissions readiness and reuse the exact existing user2 read grant', async () => {
   assert.equal(startupDenied, 2); assert.equal(isPermissionsSchemaReady(), true);
   const grants = (await pool.query('SELECT * FROM operations_account_capability_grants ORDER BY capability')).rows;
-  assert.equal(grants.length, 4);
+  assert.deepEqual(grants.map((g:any)=>({capability:g.capability,orderId:g.order_id})),[
+    {capability:'campaign_settings',orderId:null},
+    {capability:'operations_read',orderId:null},
+    {capability:'order_cleanup',orderId:null},
+    {capability:'order_edit',orderId:'369-11389'},
+    {capability:'partner_credit_adjust',orderId:null},
+  ]);
   assert(grants.every((g: any) => g.user_id === 2 && g.username === 'product_manager' && g.required_role === 'product_manager'));
   const grant = grants.find((g: any) => g.capability === 'operations_read');
   assert.match(grant.grant_reason, /2026-11-09 Userauthorize.*Pakko/);

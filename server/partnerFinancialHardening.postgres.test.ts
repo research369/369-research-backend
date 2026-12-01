@@ -61,6 +61,7 @@ before(async () => {
   const schema = await readFile(new URL("../tests/fixtures/ledger-current-schema.sql", import.meta.url), "utf8");
   await pool.query("DROP SCHEMA public CASCADE; CREATE SCHEMA public");
   await pool.query(schema);
+  await pool.query(await readFile(new URL("../drizzle/migrations/0040_manuel_partner_benefit_block.sql", import.meta.url), "utf8"));
   await tx(c => ensurePartnerFinancialSchema(c));
   ENV.databaseUrl = url; // only fixed disposable target for existing standalone/router tests
   process.env.FEATURE_KWK_ENABLED = "true";

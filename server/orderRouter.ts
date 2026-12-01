@@ -20,6 +20,8 @@ import { hasOtherPaidCodeOrder, partnerPaidCodeContactKey } from "./partnerCodeH
 
 import {assertKwkNewCustomer,assertKwkCreditAvailable} from './kwkCheckoutEligibility.js';
 import { z } from "zod";
+import {peptidpenPreviewSchema,preparePeptidpenNativePreview,publicPeptidpenPreview} from "./peptidpenPreview.js";
+import {withReadOnlyDatabase} from "./db.js";
 import { assertManualSaleRole } from "./manualSaleAuthorization.js";
 import { reassignOrderCustomer } from "./orderCustomerAssignmentService.js";
 import {applyStockMovement} from "./stockMovementService.js";
@@ -269,6 +271,18 @@ const updateStatusSchema = z.object({
 });
 
 export const orderRouter = router({
+  // POST avoids placing personal address/contact data in URLs. Database-enforced
+  // READ ONLY reuses the native price engine; no order, payment or stock writes.
+  peptidpenPreview: publicProcedure.input(peptidpenPreviewSchema).mutation(async ({input,ctx}):Promise<ReturnType<typeof publicPeptidpenPreview>> => {
+    if(ctx.user||ctx.req.headers.authorization||ctx.req.headers.cookie)throw Error("PEPTIDPEN_ANONYMOUS_PREVIEW_ONLY");
+    return withReadOnlyDatabase(async()=>{
+      const db=await getDb();if(!db)throw Error("Database not available");
+      const catalog=await db.select().from(articles);
+      const native=preparePeptidpenNativePreview(input,catalog);
+      const result:unknown=await orderRouter.createCaller({req:ctx.req,res:ctx.res,user:null,operationsPreview:{}}).create(native);
+      return publicPeptidpenPreview(result,input.items.map((line,index)=>({reference:line.reference,nativeReference:native.items[index].shopProductId,quantity:line.quantity})));
+    });
+  }),
   // PUBLIC: Create order from checkout (no auth required)
   create: publicProcedure
     .input(createOrderSchema)

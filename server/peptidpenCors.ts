@@ -14,6 +14,7 @@ const PUBLIC_METHODS = new Map<string, string>([
   ["/api/trpc/shopSettings.getBankTransferPresentation", "GET"],
   ["/api/trpc/order.checkoutStatus", "GET"],
   ["/api/trpc/order.create", "POST"],
+  ["/api/trpc/order.peptidpenPreview", "POST"],
 ]);
 type BrowserRequest = Pick<Request, "headers" | "method" | "path">;
 

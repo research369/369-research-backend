@@ -112,7 +112,9 @@ test('actual router: negative/fractional quantity rejected; duplicate demand rol
  await assert.rejects(caller().create(input({items:[{...input().items[0],quantity:-1}]})));
  await assert.rejects(caller().create(input({items:[{...input().items[0],quantity:0.5}]})));
  await pool.query('UPDATE articles SET stock=1 WHERE id=9001');
- await assert.rejects(caller().create(input({items:[input().items[0],input().items[0]],subtotal:40,total:58})),/ORDER_STOCK_DEMAND_NOT_COVERED/);
+ // Current shared-stock planning rejects the second line before stock movement.
+ // Keep the rollback assertions; expect the actual public shortage response.
+ await assert.rejects(caller().create(input({items:[input().items[0],input().items[0]],subtotal:40,total:58})),/Folgende Artikel sind nicht mehr verfügbar: Synthetic \(10 mg\) \(Bestand: 0\)\. Bitte entferne sie aus dem Warenkorb\./);
  assert.equal(await count('orders'),0);assert.equal(await stock(),1);assert.equal(await count('stock_history'),0);
 });
 test('actual public router: client accessory type cannot bypass catalog peptide inventory',async()=>{
