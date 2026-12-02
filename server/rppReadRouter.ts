@@ -5,6 +5,7 @@ import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { getPool } from './db.js';
 import {readRppOrderSource,verifyRppOrderSourceAssertion} from './rppOrderSource.js';
+import {readRppOrderEvents,verifyRppEventFeedAssertion} from './rppReferralService.js';
 
 // RPP has one explicitly enabled store, not a caller-selected CRM or order API.
 const STORE = '369research';
@@ -118,7 +119,7 @@ export function createRppReadRouter(options: { getPool?: () => Promise<Pool | nu
     if (req.get('origin')) { res.status(403).json({ error: 'server_to_server_only' }); return; }
     const auth = req.get('authorization');
     if (!auth?.startsWith('Bearer ') || !constantEqual(auth.slice(7), secrets.bearer)) { res.status(401).json({ error: 'unauthorized' }); return; }
-    if (req.method !== 'POST' || !['/aggregate','/order-source'].includes(req.path)) { res.status(405).json({ error: 'aggregate_only' }); return; }
+    if (req.method !== 'POST' || !['/aggregate','/order-source','/event-feed'].includes(req.path)) { res.status(405).json({ error: 'rpp_read_only' }); return; }
     if (Object.keys(req.query).length) { res.status(400).json({ error: 'invalid_request' }); return; }
     next();
   });
@@ -130,6 +131,15 @@ export function createRppReadRouter(options: { getPool?: () => Promise<Pool | nu
     try{
       const pool=await getReadPool();if(!pool){res.status(503).json({error:'wawi_unavailable'});return;}
       res.status(200).json(await readRppOrderSource(pool,claims));
+    }catch{res.status(503).json({error:'wawi_unavailable'});}
+  });
+  router.post('/event-feed',async(req,res)=>{
+    const body=inputSchema.safeParse(req.body);if(!body.success){res.status(400).json({error:'invalid_request'});return;}
+    const claims=verifyRppEventFeedAssertion(body.data.assertion,configuredSecrets(env)!.signing);
+    if(!claims){res.status(401).json({error:'invalid_assertion'});return;}
+    try{
+      const pool=await getReadPool();if(!pool){res.status(503).json({error:'wawi_unavailable'});return;}
+      res.status(200).json(await readRppOrderEvents(pool,claims));
     }catch{res.status(503).json({error:'wawi_unavailable'});}
   });
   router.post('/aggregate', async (req, res) => {

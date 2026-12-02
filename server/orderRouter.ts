@@ -13,6 +13,12 @@ import {nextCustomerNumber} from './customerNumberService.js';
 import {checkCustomerCreationMaintenance} from './customerCreationMaintenance.js';
 import { publicCodeCommissionPreview } from "./partnerCommissionPreview.js";
 import { hasOtherPaidCodeOrder, partnerPaidCodeContactKey } from "./partnerCodeHistory.js";
+import {
+  assertRppNewCustomerPreflight,
+  bindRppReferralInTransaction,
+  resolveRppReferralCode,
+  type ResolvedRppReferralCode,
+} from "./rppReferralService.js";
 /**
  * Order Router – tRPC routes for order management (WaWi)
  * Public: createOrder (from checkout)
@@ -154,6 +160,7 @@ const orderListColumnsWithLabelPresence = {
 const discountBreakdownEntrySchema = z.object({
   source: z.enum([
     "promotion_code",
+    "rpp_referral",
     "partner_self_discount",
     "partner_credit",
     "kwk_referral",
@@ -390,15 +397,42 @@ export const orderRouter = router({
         }
       }
 
+      // RPP codes are deliberately separate from Creator, Partner and legacy KWK.
+      // They identify one immutable portal partner and are valid only for a
+      // customer's first non-cancelled 369 Research order. The transaction below
+      // repeats this eligibility check while holding the customer assignment lock.
+      let resolvedRppReferralCode: ResolvedRppReferralCode | null = null;
+      const submittedDiscountCode = input.discountCode?.trim().toUpperCase() || "";
+      if (/^RPP-[A-Z2-7]{4}(?:-[A-Z2-7]{4}){3}$/.test(submittedDiscountCode)) {
+        if (input.partnerCode?.trim() || input.partnerNumber?.trim() || hasKwkRequest || (input.creditUsed || 0) > 0) {
+          throw new Error("RPP_CODE_NICHT_KOMBINIERBAR");
+        }
+        resolvedRppReferralCode = await resolveRppReferralCode(db, submittedDiscountCode);
+        if (!resolvedRppReferralCode) throw new Error("RPP_CODE_UNGUELTIG");
+        if (checkoutCustomerDataChangeResolution?.kind === "conflict"
+          || (checkoutCustomerDataChangeResolution?.kind === "no_unique_match"
+            && checkoutCustomerDataChangeResolution.reason === "ambiguous")) {
+          throw new Error("RPP_KUNDENIDENTITAET_UNGEKLAERT");
+        }
+        await assertRppNewCustomerPreflight(
+          db,
+          checkoutCustomerDataChangeResolution?.kind === "matched"
+            ? checkoutCustomerDataChangeResolution.customer.id : null,
+        );
+        input.discountCode = resolvedRppReferralCode.code;
+      }
+
       // A general promo code, including an individual Follow-up code, is also
       // resolved server-side. It stacks sequentially with an independently
       // supplied public Creator/Partner code: catalogue/sale price -> automatic
       // shop discount -> promo code -> public partner code. Shipping is never
       // discounted by the partner code. The browser cannot choose a rate.
-      let resolvedPromoCode: PromoDefinition | null = null;
+      let resolvedPromoCode: PromoDefinition | null = resolvedRppReferralCode
+        ? { discountType: "percent", percentage: 10, fixedAmount: 0, description: "RPP Neukundenrabatt" }
+        : null;
       let resolvedPromoCodeRecord: { id: number; code: string; minimumOrder: number } | null = null;
       const normalizedPromotionCode = input.discountCode?.trim().toUpperCase() || "";
-      if (normalizedPromotionCode) {
+      if (normalizedPromotionCode && !resolvedRppReferralCode) {
         if (resolvedPublicPartnerCode && normalizedPromotionCode === resolvedPublicPartnerCode.partnerCode.replace(/\s+/g, "").toUpperCase()) {
           throw new Error("AKTIONSCODE_ENTSPRICHT_PARTNERCODE");
         }
@@ -939,8 +973,10 @@ export const orderRouter = router({
         });
         if (authoritativePromoDiscount > 0) {
           submittedDiscountBreakdown.push({
-            source: "promotion_code" as const,
-            label: `Aktionscode: ${resolvedPromoCodeRecord?.code || normalizedPromotionCode}`,
+            source: resolvedRppReferralCode ? "rpp_referral" as const : "promotion_code" as const,
+            label: resolvedRppReferralCode
+              ? `RPP Neukundenrabatt: ${resolvedRppReferralCode.code}`
+              : `Aktionscode: ${resolvedPromoCodeRecord?.code || normalizedPromotionCode}`,
             amount: authoritativePromoDiscount,
             percentage: resolvedPromoCode.discountType === "percent" ? resolvedPromoCode.percentage : undefined,
             code: resolvedPromoCodeRecord?.code || normalizedPromotionCode,
@@ -1982,7 +2018,14 @@ export const orderRouter = router({
       // Link order to customer
       if (customerId) {
         await db.update(orders).set({ customerId }).where(eq(orders.orderId, orderId));
-
+      }
+      if (resolvedRppReferralCode) {
+        if (!customerId) throw new Error("RPP_KUNDENZUORDNUNG_FEHLT");
+        await bindRppReferralInTransaction(db, {
+          customerId,
+          orderId,
+          referral: resolvedRppReferralCode,
+        });
       }
 
       // NOTE: Communication log is written AFTER successful email send (see below)

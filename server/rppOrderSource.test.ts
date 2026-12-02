@@ -15,16 +15,23 @@ const assertion=(changes:Record<string,unknown>={})=>{const now=Math.floor(Date.
 const read=async(token=assertion(),extra:Record<string,string>={},key=bearer)=>{const response=await fetch(url,{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json',...extra},body:JSON.stringify({assertion:token})});return {status:response.status,body:await response.json(),cache:response.headers.get('cache-control')};};
 before(async()=>{
  await pool.query(`CREATE TABLE orders(order_id text PRIMARY KEY,store_key text NOT NULL,customer_id integer,order_date timestamp NOT NULL,status text NOT NULL,paid_at timestamp,shipped_at timestamp,cancelled_at timestamp,updated_at timestamp NOT NULL,subtotal numeric(10,2),discount numeric(10,2),shipping numeric(10,2),total numeric(10,2),credit_used numeric(10,2),kwk_credit_used numeric(10,2),partner_source_id integer,partner_code_id_snapshot integer,partner_program_snapshot text)`);
+ await pool.query(`CREATE TABLE rpp_customer_referrals(store_key text NOT NULL,customer_id integer NOT NULL,partner_contact_id uuid NOT NULL,first_order_id text NOT NULL,referral_code_snapshot text NOT NULL,PRIMARY KEY(store_key,customer_id))`);
  const app=express();app.use(express.json({limit:'6kb',inflate:false}));app.use('/api/rpp-read',createRppReadRouter({getPool:async()=>pool,env,limit:1000}));server=createServer(app);await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));url=`http://127.0.0.1:${(server.address() as any).port}/api/rpp-read/order-source`;
 });
 beforeEach(async()=>{
+ await pool.query('TRUNCATE rpp_customer_referrals');
  await pool.query('TRUNCATE orders');
  await pool.query(`INSERT INTO orders VALUES('source-test','369research',17,'2026-12-01 10:00:00','versendet','2026-12-01 11:00:00','2026-12-01 12:00:00',NULL,'2026-12-01 12:00:00',300,50,8,258,20,0,9,24,'creator')`);
 });
 after(async()=>{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await pool.end();});
 test('source uses the existing WaWi basis: discounts once, credit as tender, no shipping or invoice',async()=>{
  const r=await read();assert.equal(r.status,200);assert.equal(r.cache,'no-store');assert.equal(r.body.order.basisCents,27000);assert.equal(r.body.order.shippingCents,800);assert.equal(r.body.order.creditTenderCents,2000);assert.equal(r.body.order.customerId,'17');assert.equal(r.body.order.attribution.programKey,'creator');assert.match(r.body.revision,/^[a-f0-9]{64}$/);
- assert.deepEqual(Object.keys(r.body.order.attribution).sort(),['codeIdSnapshot','partnerSourceId','programKey']);assert.doesNotMatch(JSON.stringify(r.body),/email|firstName|invoice|commissionPercent/);
+ assert.deepEqual(Object.keys(r.body.order.attribution).sort(),['codeIdSnapshot','partnerSourceId','programKey','rppFirstOrder','rppPartnerContactId','rppReferralCode']);assert.equal(r.body.order.attribution.rppPartnerContactId,null);assert.doesNotMatch(JSON.stringify(r.body),/email|firstName|invoice|commissionPercent/);
+});
+test('source reports only an explicit permanent RPP assignment and never converts legacy partner attribution',async()=>{
+ await pool.query(`INSERT INTO rpp_customer_referrals VALUES('369research',17,'11111111-1111-4111-8111-111111111111','source-test','RPP-AAAA-AAAA-AAAA-AAAA')`);
+ const r=await read();assert.equal(r.status,200);assert.equal(r.body.order.attribution.programKey,'creator');assert.equal(r.body.order.attribution.rppPartnerContactId,'11111111-1111-4111-8111-111111111111');assert.equal(r.body.order.attribution.rppReferralCode,'RPP-AAAA-AAAA-AAAA-AAAA');assert.equal(r.body.order.attribution.rppFirstOrder,true);
+ await pool.query('TRUNCATE rpp_customer_referrals');
 });
 test('unchanged snapshots have a stable revision; WaWi status changes alter it',async()=>{
  const a=await read(),b=await read();assert.equal(a.body.revision,b.body.revision);
