@@ -48,5 +48,6 @@ jobs:
           path: |
             railway-readonly-scope.json
             railway-readonly-schema.json
+            railway-readonly-http-error.json
           if-no-files-found: warn
           retention-days: 14
