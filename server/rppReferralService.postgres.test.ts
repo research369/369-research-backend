@@ -10,6 +10,7 @@ import {
   assertRppNewCustomerPreflight,
   bindRppReferralInTransaction,
   readRppOrderEvents,
+  resolveRppPublicPromo,
   resolveRppReferralCode,
   syncRppPartner,
   verifyRppEventFeedAssertion,
@@ -93,6 +94,22 @@ test("signed partner sync is idempotent and keeps immutable sponsor/code identit
     "44444444-4444-4444-8444-444444444444",
   ));
   assert.equal((await pool.query("SELECT count(*)::int AS n FROM rpp_partner_codes")).rows[0].n, 3);
+});
+
+test("active RPP identity is exposed to checkout as the fixed 10 percent newcomer promotion only", async () => {
+  assert.equal(await resolveRppPublicPromo(db as any, "RPP-ZZZZ-ZZZZ-ZZZZ-ZZZZ"), null);
+  await syncRppPartner(pool as any, syncClaims(partnerA, codeA, null));
+  assert.deepEqual(await resolveRppPublicPromo(db as any, codeA.toLowerCase()), {
+    valid: true,
+    reason: null,
+    discountPercent: 10,
+    fixedAmount: 0,
+    discountType: "percent",
+    description: "RPP Neukundenempfehlung",
+    isOrderIssuedCode: false,
+  });
+  await pool.query("UPDATE rpp_partner_codes SET active=false WHERE partner_contact_id=$1", [partnerA]);
+  assert.equal(await resolveRppPublicPromo(db as any, codeA), null);
 });
 
 test("first order binds permanently, emits idempotent cursor events and refuses a second bonus", async () => {

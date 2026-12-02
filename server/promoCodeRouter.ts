@@ -20,6 +20,7 @@ import {
 } from "./customerPromoAssignmentService.js";
 import { createPersonalPromoExpiryReminder } from "./personalPromoExpiryReminderService.js";
 import { assertNoExclusiveCampaignBenefitFromDb } from "./exclusiveCampaignPolicy.js";
+import { resolveRppPublicPromo } from "./rppReferralService.js";
 
 /**
  * Standard WaWi codes retain their established end-of-day expiry. Follow-up
@@ -342,6 +343,9 @@ export const promoCodeRouter = router({
       await assertNoExclusiveCampaignBenefitFromDb();
       const db = await getDb();
       if (!db) throw new Error("Database not available");
+
+      const rpp = await resolveRppPublicPromo(db, input.code);
+      if (rpp) return rpp;
 
       const [code] = await db.select().from(promoCodes)
         .where(and(

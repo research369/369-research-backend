@@ -129,6 +129,30 @@ export async function resolveRppReferralCode(db: Executor, rawCode: string): Pro
   return rows.length === 1 ? rows[0] as ResolvedRppReferralCode : null;
 }
 
+export type RppPublicPromo = {
+  valid: true;
+  reason: null;
+  discountPercent: 10;
+  fixedAmount: 0;
+  discountType: "percent";
+  description: "RPP Neukundenempfehlung";
+  isOrderIssuedCode: false;
+};
+
+export async function resolveRppPublicPromo(db: Executor, rawCode: string): Promise<RppPublicPromo | null> {
+  const referral = await resolveRppReferralCode(db, rawCode);
+  if (!referral) return null;
+  return {
+    valid: true,
+    reason: null,
+    discountPercent: 10,
+    fixedAmount: 0,
+    discountType: "percent",
+    description: "RPP Neukundenempfehlung",
+    isOrderIssuedCode: false,
+  };
+}
+
 export async function assertRppNewCustomerPreflight(
   db: Executor,
   customerId: number | null,
