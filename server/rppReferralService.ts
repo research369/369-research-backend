@@ -89,13 +89,6 @@ export async function syncRppPartner(pool: RawPool, claims: RppReferralSyncClaim
         throw new Error("RPP_PARTNER_IDENTITY_CONFLICT");
       }
     }
-    if (claims.sponsor_contact_id) {
-      const sponsor = await client.query(
-        "SELECT 1 FROM rpp_partner_codes WHERE partner_contact_id=$1 AND active=true FOR SHARE",
-        [claims.sponsor_contact_id],
-      );
-      if (sponsor.rows.length !== 1) throw new Error("RPP_SPONSOR_NOT_READY");
-    }
     if (existing.rows.length === 0) {
       await client.query(
         `INSERT INTO rpp_partner_codes(partner_contact_id,code,route_key,sponsor_contact_id)

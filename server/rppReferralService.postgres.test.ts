@@ -87,10 +87,12 @@ test("signed partner sync is idempotent and keeps immutable sponsor/code identit
     syncRppPartner(pool as any, syncClaims(partnerB, "RPP-CCCC-CCCC-CCCC-CCCC", partnerA)),
     /RPP_PARTNER_IDENTITY_CONFLICT/,
   );
-  await assert.rejects(
-    syncRppPartner(pool as any, syncClaims("33333333-3333-4333-8333-333333333333", "RPP-DDDD-DDDD-DDDD-DDDD", "44444444-4444-4444-8444-444444444444")),
-    /RPP_SPONSOR_NOT_READY/,
-  );
+  await syncRppPartner(pool as any, syncClaims(
+    "33333333-3333-4333-8333-333333333333",
+    "RPP-DDDD-DDDD-DDDD-DDDD",
+    "44444444-4444-4444-8444-444444444444",
+  ));
+  assert.equal((await pool.query("SELECT count(*)::int AS n FROM rpp_partner_codes")).rows[0].n, 3);
 });
 
 test("first order binds permanently, emits idempotent cursor events and refuses a second bonus", async () => {

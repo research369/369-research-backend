@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS rpp_partner_codes (
   partner_contact_id uuid PRIMARY KEY,
   code text NOT NULL,
   route_key text NOT NULL,
-  sponsor_contact_id uuid REFERENCES rpp_partner_codes(partner_contact_id) ON DELETE RESTRICT,
+  sponsor_contact_id uuid,
   active boolean NOT NULL DEFAULT true,
   synced_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   CONSTRAINT rpp_partner_codes_code_format_chk

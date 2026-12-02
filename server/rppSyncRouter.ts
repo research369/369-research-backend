@@ -69,7 +69,7 @@ export function createRppSyncRouter(options: {
       res.status(200).json(await syncRppPartner(pool as any, assertion));
     } catch (error) {
       const code = error instanceof Error ? error.message : "";
-      if (["RPP_PARTNER_IDENTITY_CONFLICT", "RPP_SPONSOR_NOT_READY", "RPP_PARTNER_INACTIVE"].includes(code)) {
+      if (["RPP_PARTNER_IDENTITY_CONFLICT", "RPP_PARTNER_INACTIVE"].includes(code)) {
         return void res.status(409).json({ error: code });
       }
       res.status(503).json({ error: "wawi_unavailable" });
