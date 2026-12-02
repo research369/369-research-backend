@@ -1,0 +1,17 @@
+**/node_modules
+**/.git
+**/.env
+**/.env.*
+**/.cache
+**/__pycache__
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.turbo
+**/.next
+**/.parcel-cache
+**/coverage
+**/*.log
+**/*.pyc
+**/*.pyo
+**/protectedintegrationrawenv

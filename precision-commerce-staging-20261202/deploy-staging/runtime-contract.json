@@ -1,0 +1,35 @@
+{
+  "stageOnly": true,
+  "databaseNotYetCreatedByThisPackage": true,
+  "exactEnvironment": {
+    "RAILWAY_PROJECT_ID": "1b7e8df2-c4a6-4e30-9df0-101df7cfeae4",
+    "RAILWAY_ENVIRONMENT_ID": "d5ab8284-a530-4698-987b-6e000102c59d",
+    "RAILWAY_SERVICE_ID": "e853d21c-46bd-4315-be7b-23bd079ce57a",
+    "RAILWAY_ENVIRONMENT_NAME": "commerce-staging",
+    "RAILWAY_SERVICE_NAME": "checkout-v2-commerce-staging-backend",
+    "STAGING_POSTGRES_SERVICE_ID": "f1ea7ac8-6efc-4938-af5f-5fb0150af6ba",
+    "NODE_ENV": "production",
+    "DOTENV_CONFIG_PATH": "/dev/null",
+    "CHECKOUT_V2_COMMERCE_STAGING": "true",
+    "CHECKOUT_V2_TEST_MODE": "true",
+    "FEATURE_CHECKOUT_V2_ENABLED": "true",
+    "PRECISION_COMMERCE_ENABLED": "true",
+    "FEATURE_KWK_ENABLED": "false",
+    "DHL_SANDBOX": "true"
+  },
+  "secretValuesNotIncluded": ["DATABASE_URL", "JWT_SECRET", "PRECISION_COMMERCE_GATEWAY_KEY"],
+  "runtimeRequiredNames": ["PORT", "FRONTEND_URL", "STAGING_FRONTEND_ORIGIN"],
+  "databaseUrlConstraints": {
+    "protocol": ["postgresql:", "postgres:"],
+    "host": "postgres.railway.internal",
+    "port": 5432,
+    "database": "commerce_precision_20261202",
+    "credentials": "own staging PostgreSQL credentials only, supplied at runtime",
+    "query": "absent or sslmode only; no host/database/search_path/options overrides"
+  },
+  "platformIdentityNote": "RAILWAY_* must be real platform identity, never fabricated. STAGING_POSTGRES_SERVICE_ID is an explicit assertion of the separately evidenced PG service, not a live remote verification. PG process name is Postgres despite UI rename; do not substitute UI name as DNS.",
+  "forbiddenCredentialNames": "guard.cjs enforces absence by name, including empty inherited provider variables",
+  "frontendOriginNote": "FRONTEND_URL and STAGING_FRONTEND_ORIGIN must be the same exact isolated HTTPS origin, supplied only after the real staging frontend origin is known",
+  "postReadyCommandBeforeQuoteCreate": "node deploy-staging/block-task-claims.cjs",
+  "existingPaymentMailDhlPaths": "preserved unchanged; no replacement provider, bank account or production configuration"
+}
