@@ -29,6 +29,7 @@ import { trackingRouter } from "./trackingRouter.js";
 import { checkoutErrorRouter, ensureCheckoutFailureSchema } from "./checkoutErrorRouter.js";
 import { packingPhotoRouter } from "./packingPhotoRouter.js";
 import { resendWebhookRouter } from "./resendWebhookRouter.js";
+import { wiseWebhookRouter } from "./wiseWebhookRouter.js";
 import { ensureCrmCommunicationSchema } from "./crmCommunicationSchema.js";
 import { ensureCustomerIntegritySchema } from "./customerIntegritySchema.js";
 import { archiveLegacyDuplicateQueue } from "./customerIntegrityService.js";
@@ -94,7 +95,9 @@ app.use(guardCookieOrigin);
 // Resend signs the original raw request body. The webhook must therefore be mounted
 // before the global JSON parser, otherwise its signature could not be verified safely.
 app.use("/api/webhooks/resend", express.raw({ type: "application/json", limit: "1mb" }));
-
+// Wise is an isolated, signed receive-only journal with lazy bounded persistence.
+// Neither its table initialization nor failures participate in business readiness.
+app.use("/api/webhooks/wise", wiseWebhookRouter);
 // RPP never accepts large or compressed bodies, independently of the global limit.
 app.use('/api/rpp-read', express.json({ limit: '6kb', inflate: false }));
 app.use('/api/rpp-read', (err: any, _req: any, res: any, _next: any) => {
