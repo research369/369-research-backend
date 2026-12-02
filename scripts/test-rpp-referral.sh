@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 cd "$(dirname "$0")/.."
-PG_BIN=${PG_BIN:-/usr/lib/postgresql/18/bin}
+PG_BIN=${PG_BIN:-/usr/lib/postgresql/16/bin}
+if [[ ! -x "$PG_BIN/initdb" || ! -x "$PG_BIN/pg_ctl" ]]; then echo 'Local PostgreSQL 16 binaries required' >&2; exit 1; fi
 unset DATABASE_URL TEST_DATABASE_URL NODE_OPTIONS NODE_PATH
 export LC_ALL=C
 tmp=$(mktemp -d /tmp/rpp-referral-test-XXXXXX)
