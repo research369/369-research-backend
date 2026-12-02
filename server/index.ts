@@ -71,6 +71,8 @@ import {guardianInventoryRouter} from './guardianInventoryRouter.js';
 import {pepgptOffersRouter} from './pepgptOffersRouter.js';
 import {operationsRouter} from './operationsRouter.js';
 import {rppReadRouter} from './rppReadRouter.js';
+import {rppSyncRouter} from './rppSyncRouter.js';
+import {ensureRppReferralSchema,isRppReferralSchemaReady} from './rppReferralSchema.js';
 
 const app = express();
 // Trust only private reverse-proxy peers, not client-supplied first XFF values.
@@ -102,6 +104,11 @@ app.use("/api/webhooks/wise", wiseWebhookRouter);
 // RPP never accepts large or compressed bodies, independently of the global limit.
 app.use('/api/rpp-read', express.json({ limit: '6kb', inflate: false }));
 app.use('/api/rpp-read', (err: any, _req: any, res: any, _next: any) => {
+  res.set('Cache-Control', 'no-store');
+  res.status(err.status === 413 ? 413 : 400).json({ error: 'invalid_request' });
+});
+app.use('/api/rpp-sync', express.json({ limit: '6kb', inflate: false }));
+app.use('/api/rpp-sync', (err: any, _req: any, res: any, _next: any) => {
   res.set('Cache-Control', 'no-store');
   res.status(err.status === 413 ? 413 : 400).json({ error: 'invalid_request' });
 });
@@ -157,6 +164,7 @@ app.get("/health/ready", async (_req, res) => {
     permissionsSchemaReady: isPermissionsSchemaReady(),
     accountSecurityReady: isAccountSecuritySchemaReady(),
     partnerFinancialLedgerReady: isPartnerFinancialSchemaReady(),
+    rppReferralFeedReady: isRppReferralSchemaReady(),
     timestamp: new Date().toISOString(),
   });
 });
@@ -189,6 +197,7 @@ app.use('/api/pepgpt-read', pepgptOffersRouter);
 app.use('/api/operations', operationsRouter);
 app.use("/api/jarvy-orders", jarvyOrderRouter);
 app.use('/api/rpp-read', rppReadRouter);
+app.use('/api/rpp-sync', rppSyncRouter);
 
 // Manueller Backup-Trigger (gesichert mit WAWI_INTERNAL_KEY)
 app.post("/api/backup/trigger", async (req: any, res: any) => {
@@ -1358,6 +1367,12 @@ async function start() {
   } catch (err) {
     console.warn('[Server] KWK-Migration fehlgeschlagen (non-fatal):', err);
   }
+  // RPP referral identities, permanent customer assignments and the order-event
+  // cursor are additive and isolated from the existing KWK/Creator ledgers.
+  // Failure keeps every business route closed; no historical assignment is inferred.
+  await ensureRppReferralSchema();
+  console.log("[Server] RPP referral/feed schema ready");
+
   // Required additive schema, no stats/backfill autorun. Failure keeps ready closed.
   await ensurePermissionsSchema();
 

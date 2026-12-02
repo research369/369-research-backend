@@ -31,9 +31,13 @@ export async function readRppOrderSource(pool:Pool,claims:Claims){
  try{
   await c.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
   await c.query("SET LOCAL statement_timeout='5000ms'");
-  const read=await c.query(`SELECT order_id,store_key,customer_id,order_date,status,paid_at,shipped_at,cancelled_at,updated_at,
-   subtotal,discount,shipping,total,credit_used,kwk_credit_used,partner_source_id,partner_code_id_snapshot,partner_program_snapshot
-   FROM orders WHERE order_id=$1 AND store_key=$2`,[claims.order_id,claims.store_key]);
+  const read=await c.query(`SELECT o.order_id,o.store_key,o.customer_id,o.order_date,o.status,o.paid_at,o.shipped_at,o.cancelled_at,o.updated_at,
+   o.subtotal,o.discount,o.shipping,o.total,o.credit_used,o.kwk_credit_used,o.partner_source_id,o.partner_code_id_snapshot,o.partner_program_snapshot,
+   rr.partner_contact_id::text AS rpp_partner_contact_id,rr.referral_code_snapshot AS rpp_referral_code,
+   rr.first_order_id AS rpp_first_order_id
+   FROM orders o
+   LEFT JOIN rpp_customer_referrals rr ON rr.store_key=o.store_key AND rr.customer_id=o.customer_id
+   WHERE o.order_id=$1 AND o.store_key=$2`,[claims.order_id,claims.store_key]);
   if(read.rows.length!==1){await c.query('COMMIT');return {v:1,status:'not_found' as const};}
   const o=read.rows[0];
   const subtotalCents=cents(o.subtotal),discountCents=cents(o.discount),shippingCents=cents(o.shipping),totalCents=cents(o.total),partnerCreditCents=cents(o.credit_used??'0'),kwkCreditCents=cents(o.kwk_credit_used??'0');
@@ -42,7 +46,9 @@ export async function readRppOrderSource(pool:Pool,claims:Claims){
   // Portal code does not perform its own discount/VAT/invoice calculation.
   const basisCents=cents(calculateCommissionBase({subtotal:Number(o.subtotal),totalProductDiscount:Number(o.discount),creditUsed:(partnerCreditCents+kwkCreditCents)/100}));
   const order={orderId:o.order_id,storeId:o.store_key,customerId:o.customer_id===null?null:String(o.customer_id),occurredAt:timestamp(o.order_date),paidAt:timestamp(o.paid_at),shippedAt:timestamp(o.shipped_at),cancelledAt:timestamp(o.cancelled_at),updatedAt:timestamp(o.updated_at),status:o.status,basisCents,basisSource:'WAWI_COMMISSION_BASE_V1',shippingCents,creditTenderCents:partnerCreditCents+kwkCreditCents,
-   attribution:{programKey:o.partner_program_snapshot??null,partnerSourceId:o.partner_source_id===null?null:String(o.partner_source_id),codeIdSnapshot:o.partner_code_id_snapshot===null?null:String(o.partner_code_id_snapshot)}};
+   attribution:{programKey:o.partner_program_snapshot??null,partnerSourceId:o.partner_source_id===null?null:String(o.partner_source_id),codeIdSnapshot:o.partner_code_id_snapshot===null?null:String(o.partner_code_id_snapshot),
+    rppPartnerContactId:o.rpp_partner_contact_id??null,rppReferralCode:o.rpp_referral_code??null,
+    rppFirstOrder:o.rpp_first_order_id===null?null:o.rpp_first_order_id===o.order_id}};
   const revision=createHash('sha256').update(JSON.stringify(order)).digest('hex');
   await c.query('COMMIT');return {v:1,status:'ok' as const,source:'WAWI_SERVER' as const,currency:'EUR' as const,revision,order};
  }catch(e){await c.query('ROLLBACK').catch(()=>{});throw e;}finally{c.release();}
