@@ -19,7 +19,9 @@ def call(q):
         print(json.dumps(report));raise SystemExit(3)
     if value.get('errors'):
         codes=[x.get('extensions',{}).get('code','GraphQLError') for x in value['errors']]
-        print(json.dumps({'graphqlErrorCodes':codes})); raise SystemExit(2)
+        report={'graphqlErrorCodes':codes,'messages':[x.get('message','').replace(token,'[REDACTED]')[:500] for x in value['errors']],'mutations':0}
+        pathlib.Path('railway-readonly-graphql-error.json').write_text(json.dumps(report,indent=2)+'\n')
+        print(json.dumps(report)); raise SystemExit(2)
     return value['data']
 scope=call(query)['projectToken']
 pathlib.Path('railway-readonly-scope.json').write_text(json.dumps({'scope':scope,'mutations':0},indent=2)+'\n')
