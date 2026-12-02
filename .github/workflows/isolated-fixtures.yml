@@ -29,6 +29,7 @@ jobs:
           - test-product-family.sh
           - test-product-variant-release.sh
           - test-rpp-read.sh
+          - test-rpp-referral.sh
           - test-screenshot-order.sh
           - extra:permissions
           - extra:ledger
