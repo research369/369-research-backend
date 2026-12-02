@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - name: Token nur innerhalb des vertrauenswürdigen Jobs lesend prüfen
         env:
-          RAILWAY_SCOPE_TOKEN: ${{ secrets.RAILWAY_COMMERCE_STAGING_TOKEN }}
+          RAILWAY_SCOPE_TOKEN: ${{ secrets.RAILWAY_PRECISION_COMMERCE_STAGING_TOKEN }}
           RAILWAY_EXPECTED_PROJECT: ${{ vars.RAILWAY_COMMERCE_STAGING_PROJECT_ID }}
           RAILWAY_EXPECTED_ENVIRONMENT: ${{ vars.RAILWAY_COMMERCE_STAGING_ENVIRONMENT }}
           RAILWAY_EXPECTED_SERVICE: ${{ vars.RAILWAY_COMMERCE_STAGING_SERVICE }}
