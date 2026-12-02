@@ -3,7 +3,7 @@ import { TRPCError } from '@trpc/server';
 import { router, protectedProcedure, middleware } from './trpc.js';
 import { recordAdminMutation } from './adminChangeLogService.js';
 import { assertWiseSetupPrincipal, getWiseCredentialStatus, saveWiseApiToken } from './wisePaymentConfig.js';
-import { getWisePaymentStatus, setWisePaymentEnabled, runWisePaymentCycle } from './wisePaymentService.js';
+import { getWisePaymentStatus, setWisePaymentEnabled, runWisePaymentCycle, reconcileOpenWiseOrdersWithoutReceipt } from './wisePaymentService.js';
 
 const wiseSetupProcedure = protectedProcedure.use(middleware(async ({ ctx, next }) => {
   await assertWiseSetupPrincipal(ctx.user);
@@ -14,7 +14,7 @@ function setupError(error: unknown): TRPCError {
     ? error.message : 'WISE_CONFIGURATION_UNAVAILABLE';
   return new TRPCError({ code: 'PRECONDITION_FAILED', message });
 }
-/** No payment/order amounts, provider evidence, order IDs or force-paid input. */
+/** No caller-supplied amounts/evidence or force-paid input; explicit catchup IDs are revalidated against Wise and locked current-open orders. */
 export const wisePaymentAdminRouter = router({
   status: wiseSetupProcedure.query(async () => {
     try { return { ...(await getWisePaymentStatus()), credential: await getWiseCredentialStatus() }; }
@@ -37,5 +37,12 @@ export const wisePaymentAdminRouter = router({
   runCycle: wiseSetupProcedure.input(z.object({}).strict().optional()).mutation(async () => {
     try { return await runWisePaymentCycle(); }
     catch (error) { throw setupError(error); }
+  }),
+  reconcileOpenWithoutReceipt: wiseSetupProcedure.input(z.object({ matches: z.array(z.object({ orderId: z.string().regex(/^369-[1-9]\d{0,12}$/), transferId: z.number().int().positive().safe() }).strict()).min(1).max(20) }).strict()).mutation(async ({ ctx, input }) => {
+    try {
+      const result = await reconcileOpenWiseOrdersWithoutReceipt(input.matches);
+      await recordAdminMutation({ path: 'wisePayment.reconcileOpenWithoutReceipt', actor: ctx.user!.username, input: { matches: input.matches.map(match => ({ orderId: match.orderId, transferId: match.transferId })) } });
+      return result;
+    } catch (error) { throw setupError(error); }
   }),
 });

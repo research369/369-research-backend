@@ -34,6 +34,8 @@ export interface WisePaymentStatus {
   reviewCount: number; pendingTaskCount: number; communicationReviewCount: number;
   warning: string;
 }
+export interface WiseOpenCatchupMatch { orderId: string; transferId: number }
+export interface WiseOpenCatchupResult { orderId: string; transferId: number; decision: string; reason: string | null; amountCents: number | null }
 const warning = 'Only standard EUR transfers to the validated own Wise Balance are supported. created is not credit time; paidAt records confirmed observation. Completed activation history is never applied. Pending history uses the documented status filter with a 10-page total cap; older/unknown/missed history requires manual review. Unknown/running receipt tasks are never auto-retried.';
 export function createWisePaymentService(options: {
   getPool: () => Promise<Pool | null>; source: WisePaymentSource; now?: () => Date;
@@ -170,6 +172,60 @@ export function createWisePaymentService(options: {
         ON CONFLICT(profile_id,balance_id,transfer_id) DO UPDATE SET decision=EXCLUDED.decision,review_reason=EXCLUDED.review_reason,order_id=EXCLUDED.order_id,matched_order_total_cents=EXCLUDED.matched_order_total_cents,receipt_snapshot=EXCLUDED.receipt_snapshot,confirmed_observed_at=EXCLUDED.confirmed_observed_at,latest_evidence=EXCLUDED.latest_evidence,latest_status=EXCLUDED.latest_status`);
     });
   }
+  async function reconcileOpenWiseOrdersWithoutReceipt(matches: WiseOpenCatchupMatch[]): Promise<WiseOpenCatchupResult[]> {
+    if (!Array.isArray(matches) || matches.length === 0 || matches.length > 20) throw Error('wise_catchup_input_invalid');
+    const ordersSeen = new Set<string>(), transfersSeen = new Set<number>();
+    for (const match of matches) {
+      if (!match || typeof match.orderId !== 'string' || !/^369-[1-9]\d{0,12}$/.test(match.orderId) || !Number.isSafeInteger(match.transferId) || match.transferId <= 0 || ordersSeen.has(match.orderId) || transfersSeen.has(match.transferId)) throw Error('wise_catchup_input_invalid');
+      ordersSeen.add(match.orderId); transfersSeen.add(match.transferId);
+    }
+    return withSession(async client => {
+      const at = now(), account = await options.source.account(S.accountId), results: WiseOpenCatchupResult[] = [];
+      for (const match of matches) {
+        const t = await options.source.transfer(match.transferId), amount = euroCents(t.targetValue);
+        if (t.id !== match.transferId) throw Error('wise_catchup_transfer_id_mismatch');
+        let result: WiseOpenCatchupResult = { orderId: match.orderId, transferId: match.transferId, decision: 'review', reason: null, amountCents: amount };
+        await drizzle(client).transaction(async tx => {
+          await tx.execute(sql`SET LOCAL lock_timeout='1000ms'`); await tx.execute(sql`SET LOCAL statement_timeout='5000ms'`);
+          const [existing] = resultRows(await tx.execute(sql`SELECT * FROM wise_payment_ledger WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id} FOR UPDATE`));
+          if (existing?.decision === 'applied') {
+            if (existing.order_id !== match.orderId) { result.reason = 'reference_mismatch'; return; }
+            result = { ...result, decision: 'applied', reason: 'already_applied' }; return;
+          }
+          let reason = wiseTransferReviewReason(t, account, at), decision = 'review', total: number | null = null, receipt: PaymentReceiptSnapshot | null = null;
+          const [baseline] = resultRows(await tx.execute(sql`SELECT evidence FROM wise_transfer_baseline WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`));
+          const immutableEvidence = (e: WiseTransfer) => JSON.stringify([parseWiseCreated(e.created)?.getTime(), euroCents(e.targetValue), e.targetCurrency, e.details?.reference, e.targetAccount, e.type, e.business, e.sourceAccount, euroCents(e.sourceValue), e.sourceCurrency]);
+          if (!reason && [existing?.evidence, baseline?.evidence].some(e => e && immutableEvidence(e) !== immutableEvidence(t))) reason = 'catchup_transfer_evidence_changed';
+          const reference = normalizeWiseOrderReference(t.details?.reference);
+          if (!reason && reference !== match.orderId) reason = 'reference_mismatch';
+          const found = reason ? [] : await tx.select().from(orders).where(or(eq(orders.orderId, match.orderId),eq(orders.externalOrderReference, match.orderId))).limit(2).for('update');
+          if (!reason && (found.length !== 1 || found[0].orderId !== match.orderId)) reason = found.length ? 'ambiguous_order_reference' : 'order_not_found';
+          if (!reason) {
+            const order = found[0]; total = euroCents(order.total);
+            if (order.paidAt) reason = 'order_already_paid_no_receipt';
+            else if (order.status !== 'offen' || order.shippedAt || order.deliveredAt || order.cancelledAt || order.bunqPaymentId || order.bunqMatchedAt) reason = 'order_not_open_or_payment_marker';
+            else if (total === null || amount === null || total !== amount) reason = 'exact_amount_mismatch';
+            else {
+              const [applied] = resultRows(await tx.execute(sql`SELECT transfer_id FROM wise_payment_ledger WHERE order_id=${match.orderId} AND decision='applied'`));
+              if (applied) reason = 'order_already_has_full_payment';
+              else {
+                receipt = { orderId: match.orderId, customerFirstName: order.firstName, customerEmail: order.email, communicationLanguage: order.communicationLanguage as any, storeKey: order.storeKey as any, externalOrderReference: order.externalOrderReference, amountCents: total };
+                await transitionOrderStatusInTransaction(tx, { orderId: match.orderId, status: 'bezahlt', observedPaidAt: at });
+                decision = 'applied'; reason = 'user_authorized_current_open_silent';
+              }
+            }
+          }
+          const evidence = JSON.stringify(t), hash = createHash('sha256').update(evidence).digest('hex'), created = parseWiseCreated(t.created);
+          await tx.execute(sql`INSERT INTO wise_payment_ledger(profile_id,balance_id,transfer_id,amount_cents,currency,transfer_created_at,first_observed_at,confirmed_observed_at,decision,review_reason,order_id,matched_order_total_cents,receipt_snapshot,evidence,evidence_sha256,latest_evidence,latest_status)
+            VALUES(${S.profileId},${S.balanceId},${t.id},${amount},${t.targetCurrency ?? null},${created},${at},${decision === 'applied' ? at : null},${decision},${reason},${decision === 'applied' ? match.orderId : null},${total},${receipt ? JSON.stringify(receipt) : null}::jsonb,${existing?.evidence ? JSON.stringify(existing.evidence) : evidence}::jsonb,${existing?.evidence_sha256 ?? hash},${evidence}::jsonb,${t.status})
+            ON CONFLICT(profile_id,balance_id,transfer_id) DO UPDATE SET decision=EXCLUDED.decision,review_reason=EXCLUDED.review_reason,order_id=EXCLUDED.order_id,matched_order_total_cents=EXCLUDED.matched_order_total_cents,receipt_snapshot=EXCLUDED.receipt_snapshot,confirmed_observed_at=EXCLUDED.confirmed_observed_at,latest_evidence=EXCLUDED.latest_evidence,latest_status=EXCLUDED.latest_status`);
+          result = { orderId: match.orderId, transferId: match.transferId, decision, reason, amountCents: amount };
+        });
+        results.push(result);
+      }
+      return results;
+    });
+  }
   async function consumeJournalHints(client: PoolClient, cutoff: Date) {
     const exists = (await client.query("SELECT to_regclass('public.wise_webhook_events') IS NOT NULL AS present")).rows[0].present;
     if (!exists) return;
@@ -236,7 +292,7 @@ export function createWisePaymentService(options: {
       return {...base,installed:true,enabled:c.enabled,activatedAt:iso(c.activated_at),baselineComplete:c.baseline_complete,lastScanAt:iso(c.last_scan_at),lastSuccessAt:iso(c.last_success_at),lastError:c.last_error,reviewCount:counts.reviews,pendingTaskCount:counts.pending,communicationReviewCount:counts.communication_reviews};
     } finally { client.release(); }
   }
-  return { install,setEnabled,status,cycle };
+  return { install,setEnabled,status,cycle,reconcileOpenWiseOrdersWithoutReceipt };
 }
 
 // Separate small native pool: no Wise network wait consumes a business pool slot.
@@ -254,6 +310,7 @@ export const installWisePaymentReconciliation = () => service.install();
 export const setWisePaymentEnabled = (enabled: boolean) => service.setEnabled(enabled);
 export const getWisePaymentStatus = () => service.status();
 export const runWisePaymentCycle = () => service.cycle();
+export const reconcileOpenWiseOrdersWithoutReceipt = (matches: WiseOpenCatchupMatch[]) => service.reconcileOpenWiseOrdersWithoutReceipt(matches);
 /** Native Railway process scheduling only. Startup never enables reconciliation.
  * The caller starts this AFTER existing readiness; errors do not affect readiness. */
 export function startWisePaymentWorker() {

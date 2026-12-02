@@ -194,3 +194,33 @@ test('baseline pending immutable amount/reference snapshot guards first completi
  await order();records=[transfer(100,'369-11408',{created:'2026-12-01 00:00:00',status:'processing'})];const s=await activate();
  records=[transfer(100,'369-11408',{created:'2026-12-01 00:00:00',targetValue:79,sourceValue:79})];await s.cycle();assert.equal((await ledger())[0].review_reason,'baseline_pending_evidence_changed');assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
 });
+
+test('explicit open catchup overrides historical baseline once and never queues receipt',async()=>{
+ await order();await order('369-11410');await order('369-11407',{status:'versendet',paidAt:new Date('2026-12-01T01:00:00Z')});records=[transfer(2530077679,'369-11408',{created:'2026-12-01 00:00:00'})];const s=await activate();
+ await s.cycle();assert.equal((await ledger())[0].decision,'baseline_ignored');
+ const result=await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:2530077679}]);
+ assert.deepEqual(result,[{orderId:'369-11408',transferId:2530077679,decision:'applied',reason:'user_authorized_current_open_silent',amountCents:7800}]);
+ assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,0);assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'pending'}]);
+ assert.equal((await ledger())[0].decision,'applied');assert.equal((await ledger())[0].review_reason,'user_authorized_current_open_silent');assert.equal((await state('369-11410')).status,'offen');assert.equal((await state('369-11407')).status,'versendet');
+ const again=await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:2530077679}]);assert.equal(again[0].reason,'already_applied');assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'pending'}]);
+});
+
+test('explicit catchup rejects wrong reference/amount and concurrent duplicate IDs remain idempotent',async()=>{
+ await order();await order('369-11409');const s=await activate();
+ records=[transfer(300,'369-11409',{targetValue:79,sourceValue:79})];const bad=await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:300}]);assert.equal(bad[0].reason,'reference_mismatch');assert.equal((await state()).status,'offen');
+ records=[transfer(301,'369-11408')];const concurrent=await Promise.allSettled([s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:301}]),s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:301}])]);
+ assert.equal(concurrent.filter(r=>r.status==='fulfilled').length,1);assert.equal(concurrent.filter(r=>r.status==='rejected' && (r.reason as Error).message==='wise_busy').length,1);assert.equal((await pool.query("SELECT count(*)::int n FROM wise_payment_ledger WHERE transfer_id=301 AND decision='applied'")).rows[0].n,1);assert.equal((await pool.query("SELECT count(*)::int n FROM priority_order_tasks WHERE task='payment_receipt'")).rows[0].n,0);assert.equal((await state()).status,'bezahlt');
+});
+
+test('future automatic Wise payment still queues its normal receipt after explicit catchup',async()=>{
+ await order();const s=await activate();records=[transfer(400,'369-11408',{created:'2026-11-01 00:00:00'})];await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:400}]);
+ await order('369-11409');records=[transfer(401,'369-11409',{created:'2026-12-02 02:01:00'})];await s.cycle();assert.equal((await state('369-11409')).status,'bezahlt');assert.equal(sends.length,1);assert.equal((await pool.query("SELECT count(*)::int n FROM priority_order_tasks WHERE task='payment_receipt'")).rows[0].n,1);
+});
+
+test('explicit catchup rejects changed baseline evidence, alias collision and applied cross-order reuse',async()=>{
+ await order();await order('369-11409');records=[transfer(500,'369-11408',{created:'2026-12-01 00:00:00'})];const s=await activate();await s.cycle();
+ records=[transfer(500,'369-11409',{created:'2026-12-01 00:00:00'})];assert.equal((await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11409',transferId:500}]))[0].reason,'catchup_transfer_evidence_changed');assert.equal((await state('369-11409')).status,'offen');
+ await order('369-11411',{externalOrderReference:'369-11408'});records=[transfer(501)];assert.equal((await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:501}]))[0].reason,'ambiguous_order_reference');
+ await pool.query("UPDATE orders SET external_order_reference=NULL WHERE order_id='369-11411'");records=[transfer(502)];await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:502}]);
+ assert.equal((await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11409',transferId:502}]))[0].reason,'reference_mismatch');assert.equal((await state('369-11409')).status,'offen');assert.equal(sends.length,0);assert.equal((await pool.query("SELECT count(*)::int n FROM priority_order_tasks WHERE task='payment_receipt'")).rows[0].n,0);
+});
