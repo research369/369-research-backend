@@ -679,3 +679,51 @@ export async function sendShippingNotificationEmail(data: {
     return { sent: false, error: msg };
   }
 }
+
+/** Immutable payment evidence; never render a later edited orders.total. */
+export interface PaymentReceiptSnapshot {
+  orderId: string;
+  customerFirstName: string;
+  customerEmail: string;
+  communicationLanguage: 'de' | 'en' | 'it';
+  storeKey: '369research' | 'peps4pets';
+  externalOrderReference?: string | null;
+  amountCents: number;
+}
+export function buildPaymentReceiptPresentation(data: PaymentReceiptSnapshot) {
+  if (!Number.isSafeInteger(data.amountCents) || data.amountCents <= 0) throw Error('PAYMENT_RECEIPT_INVALID_AMOUNT');
+  const reference = data.storeKey === 'peps4pets' ? data.externalOrderReference : data.orderId;
+  if (!reference || /[\r\n]/.test(reference)) throw Error('PAYMENT_RECEIPT_INVALID_REFERENCE');
+  const brand = data.storeKey === 'peps4pets' ? 'Peps4pets' : '369 Research';
+  const language = data.communicationLanguage;
+  const amount = (data.amountCents / 100).toFixed(2).replace('.', language === 'en' ? '.' : ',');
+  const copy = language === 'en' ? {
+    subject: `Payment received – Order ${reference}`,
+    paragraphs: [`Hello ${data.customerFirstName},`, 'we have received your payment. Thank you!', 'Payment confirmed', `Order: ${reference}\nAmount received: ${amount} €\nStatus: Paid`, 'We have allocated your payment to the order. You do not need to do anything else.', 'Once your order has shipped, you will receive a shipping confirmation with your tracking information.', `Best regards\nYour ${brand} Team`],
+  } : language === 'it' ? {
+    subject: `Pagamento ricevuto – Ordine ${reference}`,
+    paragraphs: [`Ciao ${data.customerFirstName},`, 'abbiamo ricevuto il tuo pagamento. Grazie!', 'Pagamento confermato', `Ordine: ${reference}\nImporto ricevuto: ${amount} €\nStato: Pagato`, "Abbiamo associato il tuo pagamento all’ordine. Non devi fare altro.", 'Non appena il tuo ordine sarà spedito, riceverai la conferma di spedizione con il tracciamento.', `Cordiali saluti\nIl team ${brand}`],
+  } : {
+    subject: `Zahlung erhalten – Bestellung ${reference}`,
+    paragraphs: [`Hallo ${data.customerFirstName},`, 'deine Zahlung ist bei uns eingegangen. Vielen Dank!', 'Zahlung bestätigt', `Bestellung: ${reference}\nErhaltener Betrag: ${amount} €\nStatus: Bezahlt`, 'Wir haben deine Zahlung der Bestellung zugeordnet. Du musst nichts weiter unternehmen.', 'Sobald deine Bestellung versendet wurde, erhältst du die Versandbestätigung mit deiner Sendungsverfolgung.', `Viele Grüße\nDein ${brand} Team`],
+  };
+  return {
+    subject: copy.subject,
+    plainText: copy.paragraphs.join('\n\n'),
+    html: `<!DOCTYPE html><html lang="${language}"><head><meta charset="UTF-8"></head><body style="font-family:Arial,sans-serif;color:#111827"><main style="max-width:600px;margin:0 auto;padding:24px">${copy.paragraphs.map(text => `<p>${escapeHtml(text).replace(/\n/g, '<br>')}</p>`).join('')}</main></body></html>`,
+    profile: data.storeKey === 'peps4pets' ? PEPS4PETS_EMAIL_PROFILE : undefined,
+  };
+}
+export async function sendPaymentReceiptEmail(data: PaymentReceiptSnapshot) {
+  const presentation = buildPaymentReceiptPresentation(data);
+  const result = await sendAndArchiveAutomaticOrderEmail({
+    orderId: data.orderId, recipientEmail: data.customerEmail,
+    subject: presentation.subject, htmlBody: presentation.html, plainText: presentation.plainText,
+    idempotencyKey: `payment-receipt-${data.orderId}`, bcc: [CUSTOMER_EMAIL_BCC], requestTimeoutMs: 10_000,
+    ...(presentation.profile ?? { from: '369 Research <noreply@coreversand.de>', senderName: '369 Research', senderEmail: 'noreply@coreversand.de', replyTo: 'support@369research.eu' }),
+  });
+  // A provider rejection, archived draft, malformed success or uncertain outcome
+  // must remain unknown in priority_order_tasks: never a second automatic send.
+  if (!result.sent || !result.resendEmailId) throw Error('PAYMENT_RECEIPT_DELIVERY_UNKNOWN');
+  return result;
+}

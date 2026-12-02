@@ -25,6 +25,7 @@ import type { Context } from "./trpc.js";
 import { startBackupScheduler } from "./backupService.js";
 import { reconcilePaidKwkCredits } from "./kwkCreditReconciliation.js";
 import { dhlExpressRouter } from "./dhlExpressRouter.js";
+import { startWisePaymentWorker } from './wisePaymentService.js';
 import { trackingRouter } from "./trackingRouter.js";
 import { checkoutErrorRouter, ensureCheckoutFailureSchema } from "./checkoutErrorRouter.js";
 import { packingPhotoRouter } from "./packingPhotoRouter.js";
@@ -1389,6 +1390,9 @@ start().then(() => {
   // The email archive scheduler is permanently disabled in backupService, so
   // this remains a safe no-op while preserving the platform-snapshot policy.
   startBackupScheduler();
+  // Wise schema/API/worker failures are disjoint from core application readiness.
+  // Persisted disabled is the default; startup never enables or backfills payments.
+  try { startWisePaymentWorker(); } catch { console.warn('[Wise] worker startup unavailable (non-fatal)'); }
   // Historical KWK positions are reconciled only after the shop is ready, so
   // they never prolong startup. The ledger operation is order-locked and
   // idempotent; it releases only pending credits with a stored paid timestamp.

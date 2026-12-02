@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import test, { before, beforeEach, after, mock } from 'node:test';
+import { eq } from 'drizzle-orm';
+import { ENV } from './env.js';
+import { getDb,getPool,closeDb } from './db.js';
+import { orders } from '../drizzle/schema.js';
+import { ensurePriorityOrderIntegritySchema } from './priorityOrderIntegrity.js';
+import { ensurePartnerFinancialSchema } from './partnerFinancialSchema.js';
+import { ensureCrmCommunicationSchema } from './crmCommunicationSchema.js';
+import { createWisePaymentService } from './wisePaymentService.js';
+import { sendPaymentReceiptEmail } from './emailService.js';
+import { createWisePaymentSource, WISE_PENDING_STATUSES, type WisePaymentSource, type WiseTransfer } from './wisePaymentSource.js';
+import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
+import { lockOrder,deleteOrderAtomically } from './orderStockReturnService.js';
+
+let pool:any,db:any, clock = new Date('2026-12-02T02:00:00Z'), network=0;
+let records: WiseTransfer[] = [], sourceFailure=false, sends:any[]=[];
+const own = {id:1316379192,profileId:82107617,currency:'EUR',type:'Balance',isInternal:true,ownedByCustomer:true,details:{targetProfile:82107617,balanceId:146183881,balanceAccountProfileId:82107617,balanceAccountBalanceId:146183881}};
+let currentAccount:any=own;
+const source: WisePaymentSource = {
+ async validate(){},
+ async list(start,end,pending=false){if(sourceFailure)throw Error('wise_pagination_incomplete');return records.filter(r=>(!start||new Date(r.created.replace(' ','T')+'Z')>=start)&&new Date(r.created.replace(' ','T')+'Z')<=end&&(!pending||WISE_PENDING_STATUSES.includes(r.status))).map(r=>({...r}));},
+ async transfer(id){return {...records.find(r=>r.id===id)!};},
+ async account(){return currentAccount;},
+};
+function service(sendReceipt: (snapshot:any) => Promise<any> = async(snapshot:any)=>{sends.push(snapshot);return {sent:true,resendEmailId:'synthetic'};}) {
+ return createWisePaymentService({getPool:async()=>pool,source,now:()=>new Date(clock),sendReceipt});
+}
+function transfer(id=100,reference='369-11408',extra:any={}):WiseTransfer {
+ return {id,business:82107617,status:'outgoing_payment_sent',targetAccount:1316379192,details:{reference},targetCurrency:'EUR',targetValue:78,sourceCurrency:'EUR',sourceValue:78,type:'standard',created:'2026-12-02 02:01:00',sourceAccount:null,...extra};
+}
+async function order(id='369-11408',extra:any={}) {
+ await db.insert(orders).values({orderId:id,firstName:'Synthetic',lastName:'Owner',email:'synthetic@example.test',phone:'',street:'Local',houseNumber:'1',zip:'8000',city:'Local',country:'DE',subtotal:'90',discount:'20',shipping:'8',shippingCountry:'de',total:'78',paymentMethod:'SEPA',status:'offen',orderDate:clock,...extra});
+}
+async function state(id='369-11408'){return (await pool.query('SELECT * FROM orders WHERE order_id=$1',[id])).rows[0];}
+async function ledger(){return (await pool.query('SELECT * FROM wise_payment_ledger ORDER BY transfer_id')).rows;}
+async function activate(s=service()){await s.setEnabled(true);clock=new Date('2026-12-02T02:02:00Z');return s;}
+async function tasks(){return (await pool.query('SELECT task,state FROM priority_order_tasks ORDER BY task')).rows;}
+before(async()=>{
+ assert.equal(process.env.DATABASE_URL,'');assert.equal(process.env.DOTENV_CONFIG_PATH,'/dev/null');
+ mock.method(globalThis,'fetch',async()=>{network++;throw Error('NETWORK_FORBIDDEN');});
+ await closeDb();ENV.databaseUrl='postgresql://wise_local@127.0.0.1:56448/postgres';ENV.resendApiKey='';
+ pool=await getPool();db=await getDb();
+ await ensurePriorityOrderIntegritySchema();await ensurePartnerFinancialSchema();await ensureCrmCommunicationSchema();
+ await service().install();
+});
+beforeEach(async()=>{
+ records=[];sourceFailure=false;sends=[];network=0;clock=new Date('2026-12-02T02:00:00Z');currentAccount=own;ENV.resendApiKey='';
+ await pool.query(`DROP TRIGGER IF EXISTS wise_test_fail ON wise_payment_ledger;
+ TRUNCATE wise_payment_journal_consumption,wise_payment_ledger,wise_transfer_baseline,wise_payment_control,priority_order_tasks,priority_checkout_receipts,priority_order_actions,priority_stock_returns,stock_history,order_items,orders,customers,articles,partners,partner_transactions,kwk_ledger,kwk_referrals,kwk_accounts,customer_communications CASCADE;
+ INSERT INTO wise_payment_control(singleton) VALUES(true);
+ INSERT INTO articles(id,sku,name,stock,is_active,category,selling_price) VALUES(9001,'SYNTHETIC','Synthetic',9,1,'Peptide',10);`);
+});
+after(async()=>{await closeDb();ENV.databaseUrl='';mock.restoreAll();});
+
+test('install default disabled; first activation records all 5 historical IDs and never pays/emails them; immutable restart cutoff',async()=>{
+ const s=service();assert.equal((await s.status()).enabled,false);await order();
+ records=[2528717301,2529129988,2529235404,2529672069,2530077679].map(id=>transfer(id,'369-11408',{created:'2026-12-01 15:44:00'}));
+ await s.setEnabled(true);assert.equal((await pool.query('SELECT count(*)::int n FROM wise_transfer_baseline')).rows[0].n,5);
+ const cutoff=(await s.status()).activatedAt;
+ clock=new Date('2026-12-03T02:00:00Z');await service().cycle();
+ assert.equal((await state()).status,'offen');assert.equal(sends.length,0);assert.equal((await ledger()).filter((r:any)=>r.decision==='baseline_ignored').length,5);assert.deepEqual(await tasks(),[]);
+ await s.setEnabled(false);await service().setEnabled(true);assert.equal((await s.status()).activatedAt,cutoff);
+ await assert.rejects(pool.query("UPDATE wise_payment_control SET activated_at=now()"),/WISE_ACTIVATION_IMMUTABLE/);
+});
+test('incomplete capped baseline fails closed with no activation, partial baseline or historical tasks',async()=>{
+ await order();sourceFailure=true;const s=service();await assert.rejects(s.setEnabled(true),/wise_pagination_incomplete/);
+ assert.equal((await s.status()).enabled,false);assert.equal((await s.status()).activatedAt,null);
+ assert.equal((await pool.query('SELECT count(*)::int n FROM wise_transfer_baseline')).rows[0].n,0);assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});
+test('new exact payment atomically commits ledger + canonical paid + finance/receipt, duplicates once, totals and stock unchanged',async()=>{
+ await order('369-11408',{creditUsed:'12',kwkCreditUsed:'5'});const before=await state();const s=await activate();records=[transfer()];
+ const result=await Promise.allSettled([s.cycle(),service().cycle()]);assert.equal(result.filter(x=>x.status==='fulfilled').length,1);
+ assert.equal((await state()).status,'bezahlt');assert.equal((await ledger()).length,1);assert.equal((await ledger())[0].decision,'applied');assert.equal((await ledger())[0].amount_cents,'7800');assert.equal((await ledger())[0].matched_order_total_cents,'7800');
+ assert.equal((await state()).paid_at.toISOString(),'2026-12-02T02:02:00.000Z');assert.equal(sends.length,1);assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'done'},{task:'payment_receipt',state:'done'}]);
+ await s.cycle();assert.equal(sends.length,1);assert.equal((await state()).paid_at.toISOString(),'2026-12-02T02:02:00.000Z');
+ for(const key of ['total','subtotal','discount','shipping','credit_used','kwk_credit_used','partner_commission'])assert.equal((await state())[key],before[key],key);
+ assert.equal((await pool.query('SELECT stock FROM articles WHERE id=9001')).rows[0].stock,9);assert.equal((await pool.query('SELECT count(*)::int n FROM stock_history')).rows[0].n,0);assert.equal(network,0);
+ await assert.rejects(pool.query("UPDATE wise_payment_ledger SET amount_cents=7900 WHERE decision='applied'"),/WISE_APPLIED_PAYMENT_IMMUTABLE/);
+});
+test('baseline pending transitions allowed beyond 14 days; historical completed and newly discovered old IDs never backfilled',async()=>{
+ await order();records=[transfer(101,'369-11408',{created:'2026-11-01 00:00:00',status:'processing'})];const s=await activate();
+ records=[transfer(101,'369-11408',{created:'2026-11-01 00:00:00'})];await s.cycle();assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,1);
+ await order('369-11409');records.push(transfer(102,'369-11409',{created:'2026-12-01 00:00:00'}));await s.cycle();
+ assert.equal((await state('369-11409')).status,'offen');assert.equal((await ledger())[1].review_reason,'new_id_older_than_activation_manual_review');assert.equal(sends.length,1);
+});
+test('anchored reference and exact locked total: no names/substrings, amount/currency/FX/target/type/refunds auto match',async()=>{
+ await order();const s=await activate();const bad=[
+ {details:{reference:'Pakko 369-11408'}},{details:{reference:'11408'}},{details:{reference:'369-11408 extra'}},{targetValue:77,sourceValue:77},
+ {targetValue:79,sourceValue:79},{targetCurrency:'USD'},{sourceCurrency:'USD'},{targetAccount:1},{type:'charge'},{type:'third_party'},{type:'conversion'},
+ {status:'bounced_back'},{status:'funds_refunded'},{status:'charged_back'},{sourceAccount:10},{sourceValue:77},
+ {details:{reference:'369-99999'}},
+ ];records=bad.map((extra,i)=>transfer(200+i,'369-11408',extra));await s.cycle();assert.equal((await state()).status,'offen');assert.equal(sends.length,0);assert.equal((await ledger()).length,bad.length);assert.ok((await ledger()).every((r:any)=>r.decision==='review'));
+ records=[transfer(300,'369 11408')];await s.cycle();assert.equal((await state()).status,'bezahlt');
+});
+test('duplicate full payments/order and already paid/shipped are recorded without status regression or retrospective receipt',async()=>{
+ await order();await order('369-11409',{status:'versendet',paidAt:new Date('2026-12-01T00:00:00Z'),shippedAt:new Date('2026-12-01T01:00:00Z')});
+ const s=await activate();records=[transfer(100),transfer(101),transfer(102,'369-11409')];await s.cycle();
+ assert.equal((await ledger())[1].review_reason,'order_already_has_full_payment');assert.equal((await ledger())[2].decision,'already_paid');assert.equal((await state('369-11409')).status,'versendet');assert.equal(sends.length,1);
+});
+test('pending evidence cannot change amount/reference/created before completion',async()=>{
+ await order();const s=await activate();records=[transfer(100,'369-11408',{status:'processing'})];await s.cycle();assert.equal((await ledger())[0].decision,'pending');
+ records=[transfer(100,'369-11408',{targetValue:79,sourceValue:79})];await s.cycle();assert.equal((await ledger())[0].review_reason,'pending_transfer_evidence_changed');assert.equal((await state()).status,'offen');
+});
+test('ledger insert failure rolls back paid + both tasks (same transaction), next cycle recovers once',async()=>{
+ await order();const s=await activate();records=[transfer()];await pool.query(`CREATE OR REPLACE FUNCTION wise_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'SYNTHETIC_FAILURE'; END $$;CREATE TRIGGER wise_test_fail BEFORE INSERT ON wise_payment_ledger FOR EACH ROW EXECUTE FUNCTION wise_fail();`);
+ await assert.rejects(s.cycle());assert.equal((await state()).status,'offen');assert.equal((await ledger()).length,0);assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);
+ await pool.query('DROP TRIGGER wise_test_fail ON wise_payment_ledger');await s.cycle();assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,1);
+});
+test('concurrent canonical edit waits on shared order lock: worker matches latest committed total, not pre-lock value',async()=>{
+ await order();const s=await activate();records=[transfer()];const client=await pool.connect();
+ await client.query('BEGIN');await client.query("SELECT * FROM orders WHERE order_id='369-11408' FOR UPDATE");
+ const cycle=s.cycle();await new Promise(r=>setTimeout(r,100));await client.query("UPDATE orders SET total=79 WHERE order_id='369-11408'");await client.query('COMMIT');client.release();await cycle;
+ assert.equal((await ledger())[0].review_reason,'exact_amount_mismatch');assert.equal((await state()).total,'79.00');assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});
+test('canonical status concurrent paid update wins safely, immutable paidAt and no Wise retroactive receipt',async()=>{
+ await order();const s=await activate();records=[transfer()];await db.transaction(async(tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'bezahlt',observedPaidAt:new Date('2026-12-02T02:01:20Z')}));
+ await s.cycle();assert.equal((await ledger())[0].decision,'already_paid');assert.equal(sends.length,0);assert.equal((await state()).paid_at.toISOString(),'2026-12-02T02:01:20.000Z');
+ await db.transaction(async(tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'bezahlt'}));assert.equal((await state()).paid_at.toISOString(),'2026-12-02T02:01:20.000Z');
+});
+test('crash after commit before tasks: pending worker restarts, snapshot remains actual amount despite later order edit',async()=>{
+ await order();const s=await activate();records=[transfer()];
+ const connect=pool.connect.bind(pool);
+ const intercept=mock.method(pool,'connect',async()=>{
+   const connection=await connect();const original=connection.query.bind(connection);
+   connection.query=async(q:any,v:any)=>{if((typeof q==='string'?q:q?.text??'').startsWith('UPDATE priority_order_tasks t SET'))throw Error('SYNTHETIC_CRASH');return original(q,v);};
+   const release=connection.release.bind(connection);connection.release=(...args:any[])=>{connection.query=original;return release(...args);};return connection;
+ });
+ await s.cycle();intercept.mock.restore();assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,0);assert.equal((await tasks()).filter((r:any)=>r.state==='pending').length,2);
+ await db.transaction(async(tx:any)=>{await lockOrder(tx,'369-11408');await tx.update(orders).set({total:'80',firstName:'Edited',communicationLanguage:'en'}).where(eq(orders.orderId,'369-11408'));});
+ await service().cycle();assert.equal(sends.length,1);assert.equal(sends[0].amountCents,7800);assert.equal(sends[0].customerFirstName,'Synthetic');assert.equal(sends[0].communicationLanguage,'de');assert.equal((await state()).total,'80.00');
+});
+test('provider accepted but lost response: one durable unknown task, provider key + CRM archive, no restart resend',async()=>{
+ await order();ENV.resendApiKey='synthetic-resend-key';const attempted:any[]=[];
+ const intercept=mock.method(globalThis,'fetch',async(url:any,init:any)=>{assert.equal(url,'https://api.resend.com/emails');attempted.push(init);throw Error('SYNTHETIC_LOST_RESPONSE');});
+ const s=await activate(service(sendPaymentReceiptEmail));records=[transfer()];await s.cycle();intercept.mock.restore();
+ // Existing CRM sender makes two immediate attempts with the SAME provider key.
+ assert.equal(attempted.length,2);assert.ok(attempted.every(r=>r.headers['Idempotency-Key']==='payment-receipt-369-11408'));
+ assert.equal((await tasks()).find((r:any)=>r.task==='payment_receipt').state,'unknown');
+ assert.equal((await pool.query('SELECT count(*)::int n FROM customer_communications')).rows[0].n,1);
+ await s.cycle();assert.equal(attempted.length,2);assert.equal((await s.status()).communicationReviewCount,1);
+});
+test('successful receipt actual CRM provider identity and archive once, existing key never resends',async()=>{
+ await order('369-11408',{communicationLanguage:'en'});ENV.resendApiKey='synthetic-resend-key';let calls=0;
+ const intercept=mock.method(globalThis,'fetch',async(url:any,init:any)=>{calls++;assert.equal(url,'https://api.resend.com/emails');const payload=JSON.parse(init.body);assert.equal(payload.from,'369 Research <noreply@coreversand.de>');assert.equal(payload.reply_to,'support@369research.eu');assert.match(payload.text,/Amount received: 78.00 €/);return new Response('{"id":"synthetic-provider-id"}',{status:200});});
+ const s=await activate(service(sendPaymentReceiptEmail));records=[transfer()];await s.cycle();await s.cycle();
+ const row=(await pool.query('SELECT * FROM customer_communications')).rows[0];assert.equal(row.resend_email_id,'synthetic-provider-id');assert.equal(row.idempotency_key,'payment-receipt-369-11408');assert.equal(row.status,'sent');assert.equal(calls,1);
+ await sendPaymentReceiptEmail((await ledger())[0].receipt_snapshot);assert.equal(calls,1);intercept.mock.restore();
+});
+test('financial services: Wise paid releases KWK once, partner only after canonical shipping then once',async()=>{
+ await pool.query(`INSERT INTO partners(id,partner_number,name,code,commission_type,commission_percent,credit_balance) VALUES(1,'SYNTHETIC','Synthetic Partner','SYNTHETIC','dauerhaft',10,0);
+ INSERT INTO kwk_accounts(id,kwk_number,referral_code,name,email,phone,password_hash) VALUES(1,'SYNTHETIC','SYNTHETIC','Synthetic','synthetic-kwk@example.test','1','unused');`);
+ await order('369-11408',{partnerSourceId:1,partnerCode:'SYNTHETIC',partnerCommission:'9'});
+ await pool.query("INSERT INTO kwk_ledger(kwk_id,order_id,amount,type,status) VALUES(1,'369-11408',5,'pending_credit','pending')");
+ const s=await activate();records=[transfer()];await s.cycle();await s.cycle();
+ assert.equal((await pool.query("SELECT count(*)::int n FROM kwk_ledger WHERE type='credit_released'")).rows[0].n,1);
+ assert.equal((await pool.query("SELECT count(*)::int n FROM partner_transactions WHERE type='provision'")).rows[0].n,0);
+ await db.transaction((tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'versendet',trackingNumber:'SYNTHETIC'}));
+ assert.equal(await runOrderStatusFinancialTask(db,'369-11408','versendet'),false);
+ await runOrderStatusFinancialTask(db,'369-11408','versendet');assert.equal((await pool.query("SELECT count(*)::int n FROM partner_transactions WHERE type='provision'")).rows[0].n,1);
+ assert.equal((await pool.query("SELECT count(*)::int n FROM kwk_ledger WHERE type='credit_released'")).rows[0].n,1);
+ await s.cycle();assert.equal((await state()).status,'versendet');assert.equal(sends.length,1);
+});
+test('applied transfer later bounce/refund recorded for manual review, never unpaid or stock/refund mutation',async()=>{
+ await order();const s=await activate();records=[transfer()];await s.cycle();const paid=(await state()).paid_at;
+ records=[transfer(100,'369-11408',{status:'bounced_back'})];await s.cycle();assert.equal((await ledger())[0].decision,'applied');assert.equal((await ledger())[0].review_reason,'applied_transfer_status_regression_review');assert.equal((await state()).status,'bezahlt');assert.equal((await state()).paid_at.getTime(),paid.getTime());assert.equal(sends.length,1);
+});
+
+test('bad own-balance proof and unsupported order states never auto apply',async()=>{
+ await order();const s=await activate();currentAccount={...own,isInternal:false};records=[transfer()];await s.cycle();assert.equal((await ledger())[0].review_reason,'unproven_own_balance');assert.equal((await state()).status,'offen');
+ currentAccount=own;await order('369-11409',{status:'gepackt'});await order('369-11410',{status:'storniert',cancelledAt:clock});records=[transfer(101,'369-11409'),transfer(102,'369-11410')];await s.cycle();assert.equal(sends.length,0);assert.equal((await state('369-11409')).status,'gepackt');assert.equal((await state('369-11410')).status,'storniert');
+});
+test('exact order reference collision is manual review, never arbitrary first row',async()=>{
+ await order();await order('369-11409',{externalOrderReference:'369-11408'});const s=await activate();records=[transfer()];await s.cycle();assert.equal((await ledger())[0].review_reason,'ambiguous_order_reference');assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});
+test('cleanup shares order lock; deletion committed before matcher yields review, no resurrected order/payment',async()=>{
+ await order();const s=await activate();records=[transfer()];await deleteOrderAtomically(db,'369-11408',false,'Synthetic');await s.cycle();assert.equal((await ledger())[0].review_reason,'order_not_found');assert.equal(await state(),undefined);assert.equal(sends.length,0);
+});
+test('running/unknown receipt never autoretries; interrupted finance reclaims idempotently and completes',async()=>{
+ await order();const s=await activate();records=[transfer()];await s.cycle();
+ await pool.query("UPDATE priority_order_tasks SET state='running' WHERE task IN ('payment_receipt','financial_status_bezahlt')");await service().cycle();
+ assert.equal(sends.length,1);assert.equal((await tasks()).find((r:any)=>r.task==='payment_receipt').state,'running');assert.equal((await tasks()).find((r:any)=>r.task==='financial_status_bezahlt').state,'done');assert.equal((await s.status()).communicationReviewCount,1);
+});
+test('invalid receipt email: payment stays committed, task unknown and no provider request',async()=>{
+ await order('369-11408',{email:'invalid'});ENV.resendApiKey='synthetic-only';const s=await activate(service(sendPaymentReceiptEmail));records=[transfer()];await s.cycle();assert.equal((await state()).status,'bezahlt');assert.equal((await tasks()).find((r:any)=>r.task==='payment_receipt').state,'unknown');assert.equal(network,0);await s.cycle();assert.equal(network,0);
+});
+test('journal BNK/step/incoming UUID never guessed into numeric standard ID; API scan only and raw evidence retained',async()=>{
+ await pool.query(`CREATE TABLE IF NOT EXISTS wise_webhook_events(body_sha256 text PRIMARY KEY,raw_body bytea NOT NULL,received_at timestamptz NOT NULL,signature_verified boolean NOT NULL)`);
+ await order();const s=await activate();const raw=Buffer.from(JSON.stringify({data:{transfer_reference:'BNK-100',step_id:100,incoming_transfer_id:'11111111-1111-4111-8111-111111111111',channel_name:'TRANSFER',resource:{type:'balance-account',profile_id:82107617,id:146183881}}}));
+ await pool.query('INSERT INTO wise_webhook_events VALUES($1,$2,$3,true) ON CONFLICT DO NOTHING',['a'.repeat(64),raw,clock]);await s.cycle();assert.equal((await state()).status,'offen');assert.equal((await ledger()).length,0);assert.equal((await pool.query('SELECT decision FROM wise_payment_journal_consumption')).rows[0].decision,'no_documented_standard_transfer_id');assert.deepEqual((await pool.query('SELECT raw_body FROM wise_webhook_events')).rows[0].raw_body,raw);assert.equal(sends.length,0);
+});
+
+test('baseline pending immutable amount/reference snapshot guards first completion',async()=>{
+ await order();records=[transfer(100,'369-11408',{created:'2026-12-01 00:00:00',status:'processing'})];const s=await activate();
+ records=[transfer(100,'369-11408',{created:'2026-12-01 00:00:00',targetValue:79,sourceValue:79})];await s.cycle();assert.equal((await ledger())[0].review_reason,'baseline_pending_evidence_changed');assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});

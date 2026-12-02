@@ -1,0 +1,52 @@
+# Wise-Zahlungsabgleich: Implementierung und Aktivierung
+
+Der Abgleich ist nativ im Railway-Backend implementiert und standardmäßig deaktiviert. Er benötigt keine Manus-Zeitplanung. Der bestehende Raw-RSA-Empfänger bleibt unverändert: sein öffentliches `receive_only` bezeichnet weiterhin ausschließlich die Sammelroute. Der davon getrennte interne Worker kann nach ausdrücklicher Aktivierung alle 60 Sekunden Zahlungen zuordnen.
+
+## Interner Vertrag
+
+`server/wisePaymentService.ts` exportiert `installWisePaymentReconciliation()`, `setWisePaymentEnabled(enabled)`, `getWisePaymentStatus()`, `runWisePaymentCycle()` und `startWisePaymentWorker()`. Der Worker startet in `index.ts` erst nach bestehender Readiness. Schema-, Token-, Wise- und Workerfehler verändern die Readiness nicht. `createWisePaymentService()` und `createWisePaymentSource()` erlauben injizierte Quellen, Uhrzeit, Datenbank und Receipt-Sender für isolierte Tests. Produktion bezieht den Token über `getWiseApiTokenForWorker()` aus der vom Parent betreuten Konfiguration; kein Token steht im Repository.
+
+Die vom Parent betreuten geschützten Setup-Routen können Konfiguration, Status, Enable/Disable und einen begrenzten Cycle aufrufen. Keine dieser Schnittstellen nimmt Bestell-ID, Bankbetrag, beliebige Payment-Evidence oder `force-paid` an. Ein gespeicherter Token allein aktiviert nichts. Vor Enable prüft der Dienst echte Leseberechtigung und die feste eigene EUR-Balance.
+
+Erste Aktivierung liest alle Transfers der letzten 14 Tage plus einen ausdrücklich statusgefilterten Pending-Abruf mit Pagination. Beide Listen zusammen haben maximal zehn Seiten à 100 Datensätze; jede HTTP-Anfrage hat zehn Sekunden Timeout. Fehlende Vollständigkeit, wiederholte Seiten-IDs, falsches Profil oder nicht eingehaltene Filter brechen ab: keine aktivierte oder teilweise gespeicherte Baseline. Erst danach werden sämtliche Baseline-IDs und das unveränderliche `activated_at` gemeinsam committed. Abgeschlossene/terminale Baseline-IDs werden nie bezahlt und erhalten keine rückwirkende Quittung. Pending-Baseline-IDs dürfen später vollständig abschließen, sofern ihr gespeicherter Referenz-/Betrags-/Empfänger-/Erstellungs-Snapshot unverändert ist. Bis zu 50 bekannte Pending-IDs werden über ihr Alter hinaus einzeln nachgeladen; Überschreitung bleibt geschlossen und verlangt manuelle Prüfung. Disable/Restart/Reenable setzt den Cutoff nicht zurück. Neu entdeckte, vor dem Cutoff erstellte IDs bleiben Review; keine stille Nachbuchung nach Ausfällen.
+
+## Tatsächlich unterstützte Wise-Quelle
+
+Maßgeblich ist `GET /2026Q4/transfers?profile=82107617` mit belegter Lesbarkeit sowie `GET /2026Q4/accounts/1316379192`. Automatische Zulassung ist absichtlich kontospezifisch: `type=standard`, `business=82107617`, `targetAccount=1316379192`, `sourceAccount=null`, exakt gleicher positiver EUR-Quell-/Zielbetrag, gegebenenfalls Rate 1, keine Originator-/Originaltransfer-/Issue-Marker und exakt `status=outgoing_payment_sent`. Der Empfänger muss zusätzlich `type=Balance`, `isInternal=true`, `ownedByCustomer=true`, Profil 82107617 und sämtliche zugehörigen Balance-/Profilfelder für Balance 146183881 bestätigen.
+
+Wise erklärt ausdrücklich, dass `outgoing_payment_sent` bei einer externen Empfängerbank nur „gesendet“, nicht „Bank hat gutgeschrieben“ bedeutet. Deshalb werden externe Bankempfänger nie zugelassen. Die Zulassung des eigenen internen Standard-Balancewegs beruht zusätzlich auf den vom Parent tatsächlich gelesenen Kontodaten und den expliziten Gutschriftbestätigungen der bekannten Route; sie ist kein generischer Beweis für sämtliche Wise-Geldbewegungen. `sourceAccount` ist laut Ressourcendokumentation ein Rückzahlungsempfänger, keine vollständige Funding-Herkunft. Unbekannte Wege, FX, Charge/Third-party/Conversion, Bounce, Refund und Chargeback werden nicht automatisch bezahlt. Die Implementierung garantiert nicht, dass Wise jede hypothetische Eigenfinanzierung mit exakt identischem Standarddatensatz identifizierbar macht. Erweiterungen benötigen neue belegte Herkunftsfelder/Quellen, keine Heuristiken.
+
+`created` wird streng als UTC-Erstellung geparst und muss nichtzukünftig sein. Es wird **kein** `creditedTime` erfunden. `paidAt` und `confirmed_observed_at` dokumentieren den bestätigten Beobachtungszeitpunkt des zugelassenen Abschlusses. Die fünf vom Parent genannten alten abgeschlossenen Transfers bleiben Erstaktivierungs-Baseline, keine Test- oder Nachbuchungsziele.
+
+Signierte vorhandene Journalereignisse werden privat erhalten und begrenzt klassifiziert. Dokumentiertes `transfer_reference` wie `BNK-1234567` garantiert keine Korrelation zur numerischen Standard-Transfer-ID. Deshalb werden weder BNK-Präfix, `step_id`, Balance-ID noch Incoming-UUID in `/transfers/{id}` umgedeutet. Ohne präzise belegte Korrelation zahlt das Journal nichts; der vollständige API-Scan bleibt primär. Der Receiver und seine Signatur-/Raw-Body-Verarbeitung wurden nicht geändert.
+
+Quellen: [Transfer GET](https://docs.wise.com/api-reference/transfer/transferget.md), [Transfer LIST](https://docs.wise.com/api-reference/standard-transfer/transferlist.md), [Recipient GET](https://docs.wise.com/api-reference/recipient/recipientget.md), [Transferstatus](https://docs.wise.com/guides/product/send-money/tracking/transfer-statuses.md).
+
+## Zahlung, Finanzen und Kommunikation
+
+Nur vollständig geankerte `369-11408` oder `369 11403` werden zu kanonischen Referenzen normalisiert. Keine Namen, Teilnummern, Substrings, tolerierten Cents oder Summierung. Order-ID und exakte externe Aliasreferenz werden auf Eindeutigkeit geprüft. Der gemeinsame Order-Lock serialisiert mit Status, Edit und Cleanup. Zulässig sind ausschließlich `offen`, `paidAt=null`, keine Versand-/Storno-/Legacy-Zahlungsmarker und exakt das aktuell unter Lock gespeicherte `orders.total`. Rabatt oder eingesetztes Guthaben werden nicht neu berechnet.
+
+`orderStatusService.ts` enthält den aus `order.updateStatus` extrahierten kanonischen Übergang und Finanznachlauf. Der Adminrouter delegiert dorthin und behält seine bisherigen Admin-/Versandmail- und Statussemantiken. Die alten inaktiven Bunq-Pfade bleiben unverändert. Wise schreibt keinen zusätzlichen direkten Paid-UPDATE-Pfad und erzeugt keinen Adminkontext.
+
+Ein Commit umfasst Ledger `applied`, kanonischen Bezahltstatus, `financial_status_bezahlt` und `payment_receipt`. Eindeutigkeit gilt für `(profile,balance,transfer)` sowie genau eine angewandte Vollzahlung je Bestellung. Betrag, Total-, Kunden-, Sprach- und Brand-Snapshot bleiben unveränderlich. Zahlung verändert keine Bestände, Positionen oder gespeicherten Auftragssummen. Bereits bezahlt/versendet bedeutet keine neue Quittung und keine Statusregression. Ein späterer Transfer-Bounce bleibt Review auf demselben angewandten Ledger ohne automatische Rückzahlung/Bestandsänderung.
+
+Ein separates kleines Wise-Pool und ein Wise-spezifischer Session-Advisory-Lock serialisieren Scans über mehrere Prozesse. Während Wise-HTTP-Aufrufen ist keine SQL-Transaktion und kein Order-Lock offen. Die Finanzdienste bleiben kanonisch idempotent: Partner erst bezahlt **und** versendet; KWK einmalig bezahlt. Unterbrochene `running`-Finanztasks können erneut sicher beansprucht werden; `repair_required` bleibt sichtbar zur Klärung.
+
+Quittungen nutzen `runOrderTask(..., communication=true)` und `sendAndArchiveAutomaticOrderEmail`, Providerkey `payment-receipt-${orderId}`, CRM-Archiv, bestehenden Coreversand-Absender, Support-Reply-To und BCC-Konvention. Der freigegebene deutsche Wortlaut ist unverändert; EN/IT sind sinngleiche Varianten ohne neue Zahlungsaufforderungen oder behaupteten Versand. Der Bestand unterstützt DE/EN; der Receipt-Renderer kann auch IT, falls der gespeicherte Ordervertrag künftig IT zulässt. HTML-Felder werden escaped. Receipt-HTTP ist auf zehn Sekunden begrenzt; die bestehende CRM-Transportlogik macht höchstens zwei unmittelbare Versuche mit demselben Providerkey. Fehlender Provider-ID-Nachweis, verlorene Antwort, ungültige Adresse oder Archivfehler führen zu `unknown`. `running`/`unknown`-Mailtasks werden nie automatisch zurückgesetzt oder erneut versendet. Ein Crash vor Taskclaim lässt `pending` dauerhaft wiederaufnehmbar. Ein Crash nach Claim erfordert bewusst manuelle Kommunikationsklärung.
+
+## Lokale Tests
+
+Alle neuen Fixture-Harnesses starten frische private PostgreSQL-Cluster auf fest reservierten Loopback-Ports, scheitern bei belegtem Port und bereinigen nur ihre eigenen Cluster. Sie übernehmen keine Produktions-URLs oder Token. Der vorhandene `node_modules`-Symlink wurde weder verändert noch versioniert.
+
+- `bash scripts/test-wise-payment.sh`: **22/22 bestanden**. Baseline/no-history/restart, alte Pending-IDs, unveränderlicher Pending-Snapshot, exakte Zuordnung, Mehrdeutigkeit, Betrag/FX/Empfänger/Status, konkurrierende Scans/Edit, Cleanup, atomarer Rollback, Receipt-Crash/Unknown/Providerkey/Archiv, unveränderlicher Betrag, Partner-/KWK-Einmaligkeit, keine Stockmutation.
+- `DATABASE_URL='' DOTENV_CONFIG_PATH=/dev/null ./node_modules/.bin/tsx --test server/wisePaymentSource.test.ts server/wisePaymentConfig.test.ts`: **12/12 bestanden**; davon sechs neue Quell-/Receipt-Tests und sechs Parent-Konfigurationstests.
+- `bash scripts/test-priority-integrity.sh`: **46/46 bestanden**; unveränderte kanonische Order-/Finanz-/Stock-/Editregression.
+- `DATABASE_URL='' DOTENV_CONFIG_PATH=/dev/null ./node_modules/.bin/tsx --test server/wiseWebhookReceiver.test.ts`: **15/15 bestanden**.
+- `bash scripts/test-wise-receiver.sh`: **1/1 bestanden**; vorhandener echter PostgreSQL-Receiver-Test jetzt explizit CI-partitioniert.
+- `node scripts/run-unit-tests.mjs`: **565 bestanden, null Fehler, ein vorgesehener Skip**.
+- `DATABASE_URL='' DOTENV_CONFIG_PATH=/dev/null ./node_modules/.bin/tsc --noEmit`: **bestanden**, einschließlich Parent-Konfigurations-/Adminrouterdateien.
+- `git diff --check`: **bestanden**.
+
+`test-wise-config.sh` ist neu in der CI-Matrix zusammen mit Payment-/Receiver-Fixtures registriert. Der Parent hat seinen privaten Konfigurations-PostgreSQL-Test separat mit 1/1 bestätigt. Meine erneute Harnessausführung scheiterte ausschließlich am bereits vom Parent belegten Port 55459; kein fremder PostgreSQL-Prozess wurde gestoppt oder wiederverwendet.
+
+Keine Produktions-API, Produktions-DB oder echte E-Mail wurde aufgerufen, kein Backfill/Testauftrag angelegt, kein Gitcommit/Push durchgeführt und nichts deployed oder aktiviert. Die Produktionsfreigabe bleibt beim Parent.

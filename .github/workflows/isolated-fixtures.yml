@@ -21,6 +21,9 @@ jobs:
           - test-partner-code-replacement.sh
           - test-partner-invitation.sh
           - test-priority-integrity.sh
+          - test-wise-payment.sh
+          - test-wise-config.sh
+          - test-wise-receiver.sh
           - test-product-draft-finalization.sh
           - test-product-draft.sh
           - test-product-family.sh

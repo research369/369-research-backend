@@ -1,3 +1,4 @@
+import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
 import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
 import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically } from './orderStockReturnService.js';
@@ -2228,58 +2229,10 @@ export const orderRouter = router({
       const db = await getDb();
       if (!db) throw new Error("Database not available");
 
-      const updateData: Record<string, any> = {
-        status: input.status,
-      };
-
-      // Set timestamps based on status
-      const now = new Date();
-      if (input.status === "bezahlt") updateData.paidAt = now;
-      if (input.status === "gepackt") updateData.packedAt = now;
-      if (input.status === "versendet") {
-        updateData.shippedAt = now;
-        if (input.trackingNumber) updateData.trackingNumber = input.trackingNumber;
-        if (input.trackingCarrier) updateData.trackingCarrier = input.trackingCarrier;
-      }
-      if (input.status === "zugestellt") updateData.deliveredAt = now;
-      if (input.status === "abgeholt") updateData.deliveredAt = now; // Abholung = final wie zugestellt
-      if (input.status === "storniert") updateData.cancelledAt = now;
-      if (input.internalNote !== undefined) updateData.internalNote = input.internalNote;
-
-      let financialRepairRequired = await db.transaction(async tx => {
-        const previous=await lockOrder(tx,input.orderId);
-        if (previous.status === 'storniert' && input.status !== 'storniert') {
-          const [obligation]=resultRows(await tx.execute(sql`SELECT EXISTS(SELECT 1 FROM priority_stock_returns WHERE order_id=${input.orderId}) OR EXISTS(SELECT 1 FROM priority_order_tasks WHERE order_id=${input.orderId} AND task='financial_cancellation') OR EXISTS(SELECT 1 FROM partner_transactions WHERE order_id=${input.orderId}) OR EXISTS(SELECT 1 FROM kwk_ledger WHERE order_id=${input.orderId}) AS blocked`));
-          if(obligation?.blocked) throw Error('ORDER_CANCELLED_REOPEN_REVIEW_REQUIRED');
-        }
-        // Preserve immutable event timestamps on repeated status confirmation.
-        if (previous.paidAt && input.status === 'bezahlt') updateData.paidAt=previous.paidAt;
-        if (previous.shippedAt && input.status === 'versendet') updateData.shippedAt=previous.shippedAt;
-        if (previous.cancelledAt && input.status === 'storniert') updateData.cancelledAt=previous.cancelledAt;
-        await tx.update(orders).set(updateData).where(eq(orders.orderId,input.orderId));
-        if (input.status === 'storniert') return (await reverseOrderFinancesInTransaction(tx,input.orderId)).repairRequired;
-        if (isFinanciallyPaidStatus(input.status)) await queueOrderTask(tx,input.orderId,`financial_status_${input.status}`);
-        return false;
-      });
-
-      // Partnerprovision benötigt bestätigte Zahlung UND Versand; KWK bleibt zahlungsgebunden.
-      // Jeder spätere Versand-/Zustellstatus wiederholt die idempotente Prüfung.
+      let financialRepairRequired = await db.transaction(tx => transitionOrderStatusInTransaction(tx, input));
       if (isFinanciallyPaidStatus(input.status)) {
-        const completed = await runOrderTask(db,input.orderId,`financial_status_${input.status}`,async () => {
-          const [order] = await db.select({paidAt:orders.paidAt}).from(orders).where(eq(orders.orderId,input.orderId));
-          if (order?.paidAt) {
-            await bookPaidPartnerCommission(input.orderId);
-            await releaseKwkCreditForPaidOrder(input.orderId);
-          }
-          return true;
-        });
-        // Receipt remains truthful even if post-commit financial work fails.
-        if (completed !== true) {
-          const [task] = resultRows(await db.execute(sql`SELECT state FROM priority_order_tasks WHERE order_id=${input.orderId} AND task=${`financial_status_${input.status}`}`));
-          financialRepairRequired = task?.state !== 'done';
-        }
+        financialRepairRequired = await runOrderStatusFinancialTask(db, input.orderId, input.status);
       }
-
       // Send shipping notification email when status changes to "versendet"
       let emailResult: { sent: boolean; error?: string } = { sent: false };
       if (input.status === "versendet" && input.sendShippingEmail !== false) {

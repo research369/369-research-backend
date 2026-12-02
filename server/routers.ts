@@ -34,6 +34,7 @@ import { internalBarcodeRouter } from "./internalBarcodeRouter.js";
 import { adminChangeLogRouter } from "./adminChangeLogRouter.js";
 import { screenshotOrderRouter } from "./screenshotOrderRouter.js";
 import { checkoutRecoveryRouter } from './checkoutRecoveryRouter.js';
+import { wisePaymentAdminRouter } from './wisePaymentAdminRouter.js';
 
 export const appRouter = router({
   order: orderRouter,
@@ -67,6 +68,7 @@ export const appRouter = router({
   dashboard: dashboardRouter,
   internalBarcode: internalBarcodeRouter,
   adminChangeLog: adminChangeLogRouter,
+  wisePayment: wisePaymentAdminRouter,
 });
 
 export type AppRouter = typeof appRouter;

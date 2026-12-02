@@ -27,6 +27,7 @@ export interface SendCrmEmailInput {
   senderEmail?: string;
   from?: string;
   replyTo?: string;
+  requestTimeoutMs?: number;
 }
 
 export interface SendCrmEmailResult {
@@ -63,6 +64,7 @@ export async function sendAndArchiveAutomaticOrderEmail(input: {
   senderEmail?: string;
   from?: string;
   replyTo?: string;
+  requestTimeoutMs?: number;
 }): Promise<SendCrmEmailResult> {
   const customerId = await resolveOrderCustomer(input.orderId);
   return sendAndArchiveCrmEmail({
@@ -80,6 +82,7 @@ export async function sendAndArchiveAutomaticOrderEmail(input: {
     senderEmail: input.senderEmail,
     from: input.from,
     replyTo: input.replyTo,
+    requestTimeoutMs: input.requestTimeoutMs,
   });
 }
 
@@ -179,6 +182,7 @@ export async function sendAndArchiveCrmEmail(input: SendCrmEmailInput): Promise<
           "Idempotency-Key": idempotencyKey,
         },
         body: JSON.stringify(payload),
+        ...(input.requestTimeoutMs ? { signal: AbortSignal.timeout(Math.max(1000, Math.min(30000, input.requestTimeoutMs))) } : {}),
       });
       responseStatus = response.status;
       responseBody = await response.text();
