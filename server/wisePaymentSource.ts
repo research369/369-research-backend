@@ -18,10 +18,12 @@ export function euroCents(value: unknown): number | null {
   const cents = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
   return Number.isSafeInteger(cents) ? cents : null;
 }
-/** Full reference only. No trim/case conversion, numbers, names or substrings. */
+/** One complete order number, optionally followed by a separated human name.
+ * Never infer from a name, embedded substring, numeric suffix or second number. */
 export function normalizeWiseOrderReference(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const match = /^369(?:-| )([1-9]\d{0,12})$/.exec(value);
+  if (typeof value !== 'string' || value.length > 256 || /[\p{Cc}\p{Cf}]/u.test(value)) return null;
+  const reference = value.trim();
+  const match = /^369(?:-| )([1-9]\d{0,12})(?: +[\p{L}\p{M}][\p{L}\p{M} .’'\-]*)?$/u.exec(reference);
   return match ? `369-${match[1]}` : null;
 }
 /** Wise's legacy timestamp is UTC, not server-local time. Reject normalized dates. */

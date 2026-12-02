@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test, { before, beforeEach, after, mock } from 'node:test';
 import { eq } from 'drizzle-orm';
 import { ENV } from './env.js';
@@ -9,7 +10,7 @@ import { ensurePartnerFinancialSchema } from './partnerFinancialSchema.js';
 import { ensureCrmCommunicationSchema } from './crmCommunicationSchema.js';
 import { createWisePaymentService } from './wisePaymentService.js';
 import { sendPaymentReceiptEmail } from './emailService.js';
-import { createWisePaymentSource, WISE_PENDING_STATUSES, type WisePaymentSource, type WiseTransfer } from './wisePaymentSource.js';
+import { createWisePaymentSource, euroCents, normalizeWiseOrderReference, parseWiseCreated, WISE_PAYMENT_SCOPE, WISE_PENDING_STATUSES, type WisePaymentSource, type WiseTransfer } from './wisePaymentSource.js';
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
 import { lockOrder,deleteOrderAtomically } from './orderStockReturnService.js';
 
@@ -36,6 +37,20 @@ async function state(id='369-11408'){return (await pool.query('SELECT * FROM ord
 async function ledger(){return (await pool.query('SELECT * FROM wise_payment_ledger ORDER BY transfer_id')).rows;}
 async function activate(s=service()){await s.setEnabled(true);clock=new Date('2026-12-02T02:02:00Z');return s;}
 async function tasks(){return (await pool.query('SELECT task,state FROM priority_order_tasks ORDER BY task')).rows;}
+async function seedReview(t:WiseTransfer,reason='invalid_full_reference') {
+ const evidence=JSON.stringify(t),hash=createHash('sha256').update(evidence).digest('hex');
+ return (await pool.query(`INSERT INTO wise_payment_ledger(
+  profile_id,balance_id,transfer_id,amount_cents,currency,transfer_created_at,first_observed_at,
+  confirmed_observed_at,decision,review_reason,order_id,matched_order_total_cents,receipt_snapshot,
+  evidence,evidence_sha256,latest_evidence,latest_status)
+  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15,$16::jsonb,$17) RETURNING *`,
+  [WISE_PAYMENT_SCOPE.profileId,WISE_PAYMENT_SCOPE.balanceId,t.id,euroCents(t.targetValue),t.targetCurrency,
+   parseWiseCreated(t.created),new Date(clock.getTime()-30_000),null,'review',reason,null,null,null,evidence,hash,evidence,t.status])).rows[0];
+}
+function originalLedgerSnapshot(row:any) {
+ return Object.fromEntries(['profile_id','balance_id','transfer_id','amount_cents','currency','transfer_created_at',
+  'first_observed_at','evidence','evidence_sha256'].map(key=>[key,row[key]]));
+}
 before(async()=>{
  assert.equal(process.env.DATABASE_URL,'');assert.equal(process.env.DOTENV_CONFIG_PATH,'/dev/null');
  mock.method(globalThis,'fetch',async()=>{network++;throw Error('NETWORK_FORBIDDEN');});
@@ -52,6 +67,30 @@ beforeEach(async()=>{
  INSERT INTO articles(id,sku,name,stock,is_active,category,selling_price) VALUES(9001,'SYNTHETIC','Synthetic',9,1,'Peptide',10);`);
 });
 after(async()=>{await closeDb();ENV.databaseUrl='';mock.restoreAll();});
+
+test('reference parser accepts one bounded exact ID with a separated Unicode name suffix',()=>{
+ const examples:[string,string][]=[
+  ['369-11406','369-11406'],['369 11406','369-11406'],[' 369-11406 Oliver Gade ','369-11406'],
+  ['369-11406 extra','369-11406'],['369-11406  Oliver Gade','369-11406'],
+  ['369 11406 Dr. Élodie Müller-Sørensen','369-11406'],["369-11406 D’Arcy O'Neill",'369-11406'],
+  ['369-11406 Jose\u0301 A\u0308nne','369-11406'],['369-11406 李 小龍','369-11406'],
+  ['369-11406 Ольга Иванова','369-11406'],['369-1234567890123','369-1234567890123'],
+  ['369-11406 '+ 'A'.repeat(246),'369-11406'],
+ ];
+ for(const [reference,expected] of examples)assert.equal(normalizeWiseOrderReference(reference),expected,JSON.stringify(reference));
+});
+test('reference parser rejects multiple IDs, numeric/joined suffixes, prefix prose, controls and overlength inputs',()=>{
+ const rejected:unknown[]=[null,undefined,11406,{},'', '11406','Pakko 369-11406','Order 369-11406 Oliver Gade',
+  '369-11406 369-11408','369-11406 / 369-11408','369-11406 Oliver 369-11408','369-11406 11408',
+  '369-11406 2','369-11406 Oliver Gade 2','369-11406 Oliver2','369-11406Oliver Gade','369-11406-Oliver',
+  '369-11406/Oliver','369-11406 .Oliver','369-11406 _Oliver','369-011406 Oliver','369-0 Oliver',
+  '369-12345678901234 Oliver','369  11406 Oliver','369–11406 Oliver','369-11406 Oliver!','369-11406 Oliver_ Gade',
+  '369-11406\n','\t369-11406 Oliver','369-11406 Oliver\rGade','369-11406\u0000 Oliver',
+  '369-11406 Oliver\u0085Gade','369-11406 Oli\u200bver Gade','369-11406 \u202eOliver','\ufeff369-11406 Oliver',
+  '369-11406 '+ 'A'.repeat(247),' '.repeat(257)+'369-11406',
+ ];
+ for(const reference of rejected)assert.equal(normalizeWiseOrderReference(reference),null,JSON.stringify(reference));
+});
 
 test('install default disabled; first activation records all 5 historical IDs and never pays/emails them; immutable restart cutoff',async()=>{
  const s=service();assert.equal((await s.status()).enabled,false);await order();
@@ -78,15 +117,101 @@ test('new exact payment atomically commits ledger + canonical paid + finance/rec
  assert.equal((await pool.query('SELECT stock FROM articles WHERE id=9001')).rows[0].stock,9);assert.equal((await pool.query('SELECT count(*)::int n FROM stock_history')).rows[0].n,0);assert.equal(network,0);
  await assert.rejects(pool.query("UPDATE wise_payment_ledger SET amount_cents=7900 WHERE decision='applied'"),/WISE_APPLIED_PAYMENT_IMMUTABLE/);
 });
+test('new postactivation name-suffix payment pays its unique exact order and sends the normal receipt once',async()=>{
+ await order('369-11406');const s=await activate();const t=transfer(600,'369-11406 Oliver Gade');records=[t];
+ await s.cycle();const row=(await ledger())[0],paid=await state('369-11406');
+ assert.equal(paid.status,'bezahlt');assert.equal(paid.paid_at.toISOString(),'2026-12-02T02:02:00.000Z');
+ assert.equal(row.decision,'applied');assert.equal(row.order_id,'369-11406');assert.equal(row.amount_cents,'7800');
+ assert.equal(row.matched_order_total_cents,'7800');assert.equal(row.evidence.details.reference,t.details.reference);
+ assert.equal(sends.length,1);assert.equal(sends[0].orderId,'369-11406');assert.equal(sends[0].amountCents,7800);
+ assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'done'},{task:'payment_receipt',state:'done'}]);
+ await s.cycle();await service().cycle();assert.equal((await ledger()).length,1);assert.equal(sends.length,1);
+ assert.equal((await state('369-11406')).paid_at.getTime(),paid.paid_at.getTime());assert.equal(network,0);
+});
+test('previous invalid_full_reference review retries an unchanged postactivation name payment exactly once with immutable original evidence',async()=>{
+ await order('369-11406');const s=await activate();const t=transfer(601,'369-11406 Oliver Gade');
+ const seeded=await seedReview(t),snapshot=originalLedgerSnapshot(seeded);records=[t];
+ await s.cycle();const applied=(await ledger())[0],paid=await state('369-11406');
+ assert.equal(applied.decision,'applied');assert.equal(applied.review_reason,null);assert.equal(applied.order_id,'369-11406');
+ assert.equal(paid.status,'bezahlt');assert.equal(sends.length,1);assert.equal(sends[0].orderId,'369-11406');
+ assert.equal(paid.paid_at.toISOString(),'2026-12-02T02:02:00.000Z');assert.equal(applied.confirmed_observed_at.getTime(),paid.paid_at.getTime());
+ assert.notEqual(applied.confirmed_observed_at.getTime(),seeded.first_observed_at.getTime());
+ assert.deepEqual(originalLedgerSnapshot(applied),snapshot);assert.deepEqual(applied.evidence,t);
+ assert.equal(applied.evidence_sha256,createHash('sha256').update(JSON.stringify(t)).digest('hex'));
+ assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'done'},{task:'payment_receipt',state:'done'}]);
+ await s.cycle();await service().cycle();assert.equal(sends.length,1);assert.equal((await ledger()).length,1);
+ assert.equal((await state('369-11406')).paid_at.getTime(),paid.paid_at.getTime());
+ assert.deepEqual(originalLedgerSnapshot((await ledger())[0]),snapshot);assert.equal(network,0);
+});
+test('reference-only retry sees a manually paid order, preserves paidAt and never queues a retrospective receipt',async()=>{
+ await order('369-11406');const s=await activate();const t=transfer(602,'369-11406 Oliver Gade');
+ const seeded=await seedReview(t),snapshot=originalLedgerSnapshot(seeded);records=[t];
+ const manuallyPaidAt=new Date('2026-12-02T02:01:20Z');
+ await db.transaction(async(tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11406',status:'bezahlt',observedPaidAt:manuallyPaidAt}));
+ await s.cycle();await service().cycle();const row=(await ledger())[0],paid=await state('369-11406');
+ assert.equal(row.decision,'already_paid');assert.equal(row.review_reason,'order_already_paid_no_receipt');
+ assert.equal(paid.status,'bezahlt');assert.equal(paid.paid_at.getTime(),manuallyPaidAt.getTime());
+ assert.equal(row.confirmed_observed_at,null);assert.equal(row.receipt_snapshot,null);assert.equal(sends.length,0);
+ assert.ok((await tasks()).every((task:any)=>task.task!=='payment_receipt'));
+ assert.deepEqual(originalLedgerSnapshot(row),snapshot);assert.equal(network,0);
+});
+test('reference-only retry never applies changed original reference or amount, even when the current payment matches',async()=>{
+ await order('369-11406');await order('369-11409');const s=await activate();
+ const originals=[transfer(603,'369-11406 Oliver Gade'),transfer(604,'369-11409 Élodie Müller',{targetValue:79,sourceValue:79})];
+ const seeded=await Promise.all(originals.map(t=>seedReview(t)));
+ records=[transfer(603,'369-11406 Oliver Ga\u0301de'),transfer(604,'369-11409 Élodie Müller')];
+ await s.cycle();const first=await ledger();
+ for(let i=0;i<first.length;i++){
+  assert.equal(first[i].decision,'review');assert.equal(first[i].review_reason,'reference_review_evidence_changed');
+  assert.deepEqual(originalLedgerSnapshot(first[i]),originalLedgerSnapshot(seeded[i]));
+  assert.deepEqual(first[i].latest_evidence,records[i]);
+ }
+ // Restoring the old evidence does not make the new review reason retryable.
+ records=originals;await service().cycle();assert.deepEqual(await ledger(),first);
+ assert.equal((await state('369-11406')).status,'offen');assert.equal((await state('369-11409')).status,'offen');
+ assert.equal(sends.length,0);assert.deepEqual(await tasks(),[]);assert.equal(network,0);
+});
+test('name-suffix activation history and newly discovered older IDs remain excluded, including seeded reference reviews',async()=>{
+ for(const id of ['369-11406','369-11409','369-11410','369-11411'])await order(id);
+ const atActivation=transfer(605,'369-11406 Oliver Gade',{created:'2026-12-01 00:00:00'});
+ const seededAtActivation=transfer(606,'369-11409 Élodie Müller',{created:'2026-12-01 00:01:00'});
+ records=[atActivation,seededAtActivation];const s=await activate(),cutoff=(await s.status()).activatedAt;
+ const older=transfer(607,'369-11410 李 小龍',{created:'2026-12-01 00:02:00'});
+ const seededOlder=transfer(608,"369-11411 D’Arcy O'Neill",{created:'2026-12-01 00:03:00'});
+ const baselineBefore=(await pool.query('SELECT * FROM wise_transfer_baseline ORDER BY transfer_id')).rows;
+ const seeded=[await seedReview(seededAtActivation),await seedReview(seededOlder)];records.push(older,seededOlder);
+ await s.cycle();await service().cycle();const rows=await ledger();
+ for(const row of rows){
+  assert.equal(row.decision,Number(row.transfer_id)<=606?'baseline_ignored':'review');
+  assert.equal(row.review_reason,Number(row.transfer_id)<=606?'completed_or_terminal_at_activation':'new_id_older_than_activation_manual_review');
+ }
+ for(const original of seeded)assert.deepEqual(originalLedgerSnapshot(rows.find((row:any)=>row.transfer_id===original.transfer_id)),originalLedgerSnapshot(original));
+ for(const id of ['369-11406','369-11409','369-11410','369-11411'])assert.equal((await state(id)).status,'offen');
+ assert.equal((await s.status()).activatedAt,cutoff);assert.deepEqual((await pool.query('SELECT * FROM wise_transfer_baseline ORDER BY transfer_id')).rows,baselineBefore);
+ assert.equal(sends.length,0);assert.deepEqual(await tasks(),[]);assert.equal(network,0);
+});
+test('other review reasons remain sticky after the parser accepts a name suffix and all current guards match',async()=>{
+ const reasons=['exact_amount_mismatch','ambiguous_order_reference','unproven_own_balance','pending_transfer_evidence_changed',
+  'baseline_pending_evidence_changed','reference_review_evidence_changed','new_id_older_than_activation_manual_review',
+  'order_not_found','order_not_open_or_payment_marker','currency_or_fx','unsupported_transfer_type'];
+ const s=await activate(),seeded:any[]=[];
+ for(let i=0;i<reasons.length;i++){
+  const id=`369-${11500+i}`;await order(id);const t=transfer(620+i,`${id} Oliver Gade`);records.push(t);
+  seeded.push(await seedReview(t,reasons[i]));
+ }
+ await s.cycle();await service().cycle();assert.deepEqual(await ledger(),seeded);
+ for(let i=0;i<reasons.length;i++)assert.equal((await state(`369-${11500+i}`)).status,'offen');
+ assert.equal(sends.length,0);assert.deepEqual(await tasks(),[]);assert.equal(network,0);
+});
 test('baseline pending transitions allowed beyond 14 days; historical completed and newly discovered old IDs never backfilled',async()=>{
  await order();records=[transfer(101,'369-11408',{created:'2026-11-01 00:00:00',status:'processing'})];const s=await activate();
  records=[transfer(101,'369-11408',{created:'2026-11-01 00:00:00'})];await s.cycle();assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,1);
  await order('369-11409');records.push(transfer(102,'369-11409',{created:'2026-12-01 00:00:00'}));await s.cycle();
  assert.equal((await state('369-11409')).status,'offen');assert.equal((await ledger())[1].review_reason,'new_id_older_than_activation_manual_review');assert.equal(sends.length,1);
 });
-test('anchored reference and exact locked total: no names/substrings, amount/currency/FX/target/type/refunds auto match',async()=>{
+test('anchored reference and exact locked total: prose/numeric ambiguity, amount/currency/FX/target/type/refunds never auto match',async()=>{
  await order();const s=await activate();const bad=[
- {details:{reference:'Pakko 369-11408'}},{details:{reference:'11408'}},{details:{reference:'369-11408 extra'}},{targetValue:77,sourceValue:77},
+ {details:{reference:'Pakko 369-11408'}},{details:{reference:'11408'}},{details:{reference:'369-11408 11409'}},{targetValue:77,sourceValue:77},
  {targetValue:79,sourceValue:79},{targetCurrency:'USD'},{sourceCurrency:'USD'},{targetAccount:1},{type:'charge'},{type:'third_party'},{type:'conversion'},
  {status:'bounced_back'},{status:'funds_refunded'},{status:'charged_back'},{sourceAccount:10},{sourceValue:77},
  {details:{reference:'369-99999'}},

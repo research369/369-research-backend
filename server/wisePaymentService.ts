@@ -32,6 +32,7 @@ export interface WisePaymentStatus {
   lastScanAt: string | null; lastSuccessAt: string | null; lastError: string | null;
   mode: 'native_api_scan'; intervalSeconds: 60; profileId: number; balanceId: number;
   reviewCount: number; pendingTaskCount: number; communicationReviewCount: number;
+  referencePolicy: 'single_order_number_with_optional_name';
   warning: string;
 }
 export interface WiseOpenCatchupMatch { orderId: string; transferId: number }
@@ -126,7 +127,11 @@ export function createWisePaymentService(options: {
         await tx.execute(sql`UPDATE wise_payment_ledger SET latest_evidence=${JSON.stringify(t)}::jsonb,latest_status=${t.status},review_reason=${t.status === 'outgoing_payment_sent' ? existing.review_reason : 'applied_transfer_status_regression_review'} WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`);
         return;
       }
-      if (existing && existing.decision !== 'pending') return;
+      // A parser upgrade may retry only a reference-only rejection. Every other
+      // review stays sticky; original evidence, activation and order guards remain.
+      const referenceOnlyRetry = existing?.decision === 'review' && existing.review_reason === 'invalid_full_reference'
+        && normalizeWiseOrderReference(t.details?.reference) !== null;
+      if (existing && existing.decision !== 'pending' && !referenceOnlyRetry) return;
       const [baseline] = resultRows(await tx.execute(sql`SELECT * FROM wise_transfer_baseline WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`));
       const created = parseWiseCreated(t.created);
       let reason = wiseTransferReviewReason(t, account, at);
@@ -135,6 +140,10 @@ export function createWisePaymentService(options: {
       if (baseline && !baseline.pending_at_activation) { decision = 'baseline_ignored'; reason = 'completed_or_terminal_at_activation'; }
       else if (!created || created > at) { decision = 'review'; reason = 'invalid_or_future_created'; }
       else if (!baseline && created < cutoff) { decision = 'review'; reason = 'new_id_older_than_activation_manual_review'; }
+      else if (referenceOnlyRetry && JSON.stringify([t.id,t.business,t.type,t.targetAccount,t.sourceAccount,t.sourceCurrency,t.targetCurrency,euroCents(t.sourceValue),euroCents(t.targetValue),parseWiseCreated(t.created)?.getTime(),t.details?.reference])
+        !== JSON.stringify([existing.evidence.id,existing.evidence.business,existing.evidence.type,existing.evidence.targetAccount,existing.evidence.sourceAccount,existing.evidence.sourceCurrency,existing.evidence.targetCurrency,euroCents(existing.evidence.sourceValue),euroCents(existing.evidence.targetValue),parseWiseCreated(existing.evidence.created)?.getTime(),existing.evidence.details?.reference])) {
+        decision = 'review'; reason = 'reference_review_evidence_changed';
+      }
       else if (baseline?.pending_at_activation && (parseWiseCreated(baseline.evidence.created)?.getTime() !== created.getTime() || euroCents(baseline.evidence.targetValue) !== euroCents(t.targetValue) || baseline.evidence.targetCurrency !== t.targetCurrency || baseline.evidence.details?.reference !== t.details?.reference || baseline.evidence.targetAccount !== t.targetAccount || baseline.evidence.type !== t.type)) {
         decision = 'review'; reason = 'baseline_pending_evidence_changed';
       }
@@ -281,7 +290,7 @@ export function createWisePaymentService(options: {
     });
   }
   async function status(): Promise<WisePaymentStatus> {
-    const base: WisePaymentStatus = { installed:false,enabled:false,activatedAt:null,baselineComplete:false,lastScanAt:null,lastSuccessAt:null,lastError:null,mode:'native_api_scan',intervalSeconds:60,profileId:S.profileId,balanceId:S.balanceId,reviewCount:0,pendingTaskCount:0,communicationReviewCount:0,warning };
+    const base: WisePaymentStatus = { installed:false,enabled:false,activatedAt:null,baselineComplete:false,lastScanAt:null,lastSuccessAt:null,lastError:null,mode:'native_api_scan',intervalSeconds:60,profileId:S.profileId,balanceId:S.balanceId,reviewCount:0,pendingTaskCount:0,communicationReviewCount:0,referencePolicy:'single_order_number_with_optional_name',warning };
     const pool = await options.getPool(); if (!pool) return {...base,lastError:'wise_database_unavailable'};
     const client = await connectBounded(pool);
     try {
