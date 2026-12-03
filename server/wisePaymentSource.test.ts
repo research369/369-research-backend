@@ -5,10 +5,11 @@ import { buildPaymentReceiptPresentation } from './emailService.js';
 const at = new Date('2026-12-02T00:00:00Z');
 const account = {id:1316379192,profileId:82107617,currency:'EUR',type:'Balance',isInternal:true,ownedByCustomer:true,details:{targetProfile:82107617,balanceId:146183881,balanceAccountProfileId:82107617,balanceAccountBalanceId:146183881}};
 const transfer = {id:2530077679,business:82107617,status:'outgoing_payment_sent',targetAccount:1316379192,details:{reference:'369-11408'},targetCurrency:'EUR',targetValue:78,sourceCurrency:'EUR',sourceValue:78,type:'standard',created:'2026-12-01 15:44:00',sourceAccount:null};
-test('exact full reference: canonical and single-space equivalent, never partial/name/number heuristics',() => {
+test('complete unique reference accepts separated name suffix and rejects ambiguous or partial references',() => {
   assert.equal(normalizeWiseOrderReference('369-11408'),'369-11408');
   assert.equal(normalizeWiseOrderReference('369 11403'),'369-11403');
-  for (const ref of ['11408','Pakko 369-11408','369-11408 extra',' 369-11408','369-11408 ','369--11408','369  11403','369-11408 369-11403','369-001','369\n11403','369-11408\n','369-11408x']) assert.equal(normalizeWiseOrderReference(ref),null,ref);
+  for (const ref of ['369-11408 extra', ' 369-11408', '369-11408 ', '369-11408 Müller-Lüdenscheidt', '369 11408 O’Connor']) assert.equal(normalizeWiseOrderReference(ref),'369-11408',ref);
+  for (const ref of ['11408','Pakko 369-11408','369--11408','369  11403','369-11408 369-11403','369-001','369\n11403','369-11408\n','369-11408x']) assert.equal(normalizeWiseOrderReference(ref),null,ref);
 });
 test('integer EUR cents reject precision, negative, scientific notation and malformed money',() => {
   assert.equal(euroCents('160.15'),16015);assert.equal(euroCents(78),7800);assert.equal(euroCents('203.0'),20300);
