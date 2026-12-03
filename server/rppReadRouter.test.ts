@@ -47,7 +47,7 @@ beforeEach(async () => { await pool.query('TRUNCATE orders, customers, rpp_custo
 
 test('customer sponsor returns only verified immutable RPP IDs and fails closed on identity conflicts',async()=>{
   const read=()=>request({assertion:token()},readKey,{},'POST','customer-sponsor');
-  assert.equal((await read()).body.status,'manual_review');
+  assert.equal((await read()).body.status,'unlinked');
   await customer();
   assert.deepEqual((await read()).body,{v:1,status:'ok',storeKey:'369research',customerId:'1',sponsorContactId:null});
   const sponsor='11111111-1111-4111-8111-111111111111';

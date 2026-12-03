@@ -68,6 +68,7 @@ export async function readRppCustomerSponsor(pool: Pool, claims: Claims) {
     const matches=await client.query(`SELECT id::text,email=$1 AS exact_match FROM customers
       WHERE lower(btrim(email))=lower($1) ORDER BY id LIMIT 2`,[claims.email]);
     let result: Record<string,unknown>={v:1,status:'manual_review'};
+    if(matches.rows.length===0)result={v:1,status:'unlinked'};
     if(matches.rows.length===1&&matches.rows[0].exact_match===true){
       const customerId=matches.rows[0].id;
       const conflicts=await client.query(`SELECT EXISTS(SELECT 1 FROM orders WHERE store_key=$2
