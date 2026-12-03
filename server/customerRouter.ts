@@ -10,7 +10,8 @@ import {checkCustomerCreationMaintenance} from './customerCreationMaintenance.js
  */
 import { z } from "zod";
 import { eq, desc, sql, and, gte, lte, like, or, inArray } from "drizzle-orm";
-import { router, adminProcedure } from "./trpc.js";
+import { router, adminProcedure, contactEmailCorrectionProcedure } from "./trpc.js";
+import { correctCustomerOrderEmail, contactEmailCorrectionInputSchema } from "./contactEmailCorrectionService.js";
 import { getDb, getPool } from "./db.js";
 import { customers, orders, orderItems, customerCommunications, emailTemplates, emailCampaigns, partners } from "../drizzle/schema.js";
 import { queueCustomerDuplicateReview } from "./customerIntegrityService.js";
@@ -51,6 +52,28 @@ const customerSchema = z.object({
 });
 
 export const customerRouter = router({
+  // Updates exactly this customer's email and the explicitly selected order email.
+  // Never sends mail or changes the existing shipping/financial/order-edit flows.
+  correctOrderEmail: contactEmailCorrectionProcedure
+    .input(contactEmailCorrectionInputSchema)
+    .mutation(async ({ input, ctx }) => correctCustomerOrderEmail(input, {
+      id: ctx.user.id,
+      username: ctx.user.username,
+    })),
+
+  // Minimal read-back for the same authorized linked records, no financial data.
+  getOrderEmailContext: contactEmailCorrectionProcedure
+    .input(z.object({ customerId: z.number().int().positive().safe(), orderId: z.string().trim().min(1).max(32) }).strict())
+    .query(async ({ input }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Kontaktdatenbank nicht verfügbar");
+      const result = await pool.query(`SELECT c.id AS "customerId", c.email AS "customerEmail",
+        o.order_id AS "orderId", o.email AS "orderEmail" FROM customers c
+        JOIN orders o ON o.customer_id = c.id WHERE c.id = $1 AND o.order_id = $2`, [input.customerId, input.orderId]);
+      if (!result.rows[0]) throw new Error("Verknüpfte Bestellung nicht gefunden");
+      return result.rows[0] as { customerId: number; customerEmail: string | null; orderId: string; orderEmail: string | null };
+    }),
+
   // List all customers with advanced filtering
   list: adminProcedure
     .input(z.object({

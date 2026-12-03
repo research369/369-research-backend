@@ -1,6 +1,7 @@
 import {trackCustomerCreation} from './customerCreationMaintenance.js';
 import { recordAdminMutation } from "./adminChangeLogService.js";
 import { initTRPC, TRPCError } from "@trpc/server";
+import { assertContactEmailCorrectionCapability } from "./contactEmailCorrectionService.js";
 import { assertOperationsAccountCapability, OPERATIONS_CAPABILITIES, type OperationsCapability } from "./operationsAccountPermissions.js";
 import superjson from "superjson";
 import type { Request, Response } from "express";
@@ -66,6 +67,13 @@ const auditAdminMutation = middleware(async ({ ctx, path, type, input, next }) =
 
 export const protectedProcedure = tracked.use(isAuthed).use(auditAdminMutation);
 export const adminProcedure = tracked.use(isAdmin).use(auditAdminMutation);
+
+// Owner-authorized email corrections only. No role-wide customer/order write access.
+// The correction service owns its atomic before/after and idempotency journal.
+export const contactEmailCorrectionProcedure = tracked.use(isAuthed).use(middleware(async ({ ctx, next }) => {
+  await assertContactEmailCorrectionCapability(ctx.user);
+  return next({ ctx: { ...ctx, user: ctx.user! } });
+})).use(auditAdminMutation);
 
 // Only these narrowly scoped operations use Pakko's account-specific DB grants.
 // No change to adminProcedure, productManagerProcedure or unrelated mutations.
