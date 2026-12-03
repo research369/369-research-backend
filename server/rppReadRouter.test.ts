@@ -17,8 +17,8 @@ function token(overrides: Record<string, unknown> = {}, key = assertionKey) {
   const now = Math.floor(Date.now() / 1000);
   return jwt.sign({ iss: '369-rpp', aud: '369-wawi-rpp-read', sub: 'synthetic-account', store_key: '369research', email, email_verified_at: now - 60, iat: now, exp: now + 300, ...overrides }, key, { algorithm: 'HS256' });
 }
-async function request(body: unknown, key = readKey, extra: Record<string,string> = {}, method = 'POST') {
-  const res = await fetch(url, { method, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key, ...extra }, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) });
+async function request(body: unknown, key = readKey, extra: Record<string,string> = {}, method = 'POST', route='aggregate') {
+  const res = await fetch(url.replace(/aggregate$/,route), { method, headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key, ...extra }, ...(method === 'POST' ? { body: JSON.stringify(body) } : {}) });
   return { status: res.status, body: await res.json(), cache: res.headers.get('cache-control') };
 }
 async function customer(id = 1, address = email) { await pool.query('INSERT INTO customers (id,email) VALUES ($1,$2)', [id,address]); }
@@ -35,13 +35,33 @@ before(async () => {
     CREATE TABLE orders(id serial primary key,customer_id integer,email varchar(320) NOT NULL,store_key varchar(32) NOT NULL,
       total numeric(10,2) NOT NULL,subtotal numeric(10,2) NOT NULL,discount numeric(10,2) NOT NULL,shipping numeric(10,2) NOT NULL,
       status varchar(32) NOT NULL,paid_at timestamp,shipped_at timestamp,cancelled_at timestamp);`);
+  await pool.query(`CREATE TABLE rpp_partner_codes(partner_contact_id uuid PRIMARY KEY,active boolean NOT NULL);
+    CREATE TABLE rpp_customer_referrals(store_key text,customer_id integer,partner_contact_id uuid,PRIMARY KEY(store_key,customer_id));`);
   const app = express();
   app.use(express.json({ limit: '6kb', inflate: false }));
   app.use('/api/rpp-read', createRppReadRouter({ getPool: async () => pool, env, limit: 1000 }));
   server = createServer(app); await new Promise<void>(r => server.listen(0,'127.0.0.1',r));
   url = `http://127.0.0.1:${(server.address() as {port:number}).port}/api/rpp-read/aggregate`;
 });
-beforeEach(async () => { await pool.query('TRUNCATE orders, customers RESTART IDENTITY'); });
+beforeEach(async () => { await pool.query('TRUNCATE orders, customers, rpp_customer_referrals, rpp_partner_codes RESTART IDENTITY'); });
+
+test('customer sponsor returns only verified immutable RPP IDs and fails closed on identity conflicts',async()=>{
+  const read=()=>request({assertion:token()},readKey,{},'POST','customer-sponsor');
+  assert.equal((await read()).body.status,'manual_review');
+  await customer();
+  assert.deepEqual((await read()).body,{v:1,status:'ok',storeKey:'369research',customerId:'1',sponsorContactId:null});
+  const sponsor='11111111-1111-4111-8111-111111111111';
+  await pool.query('INSERT INTO rpp_partner_codes VALUES($1,true)',[sponsor]);
+  await pool.query("INSERT INTO rpp_customer_referrals VALUES('369research',1,$1)",[sponsor]);
+  assert.deepEqual((await read()).body,{v:1,status:'ok',storeKey:'369research',customerId:'1',sponsorContactId:sponsor});
+  await customer(2,email.toUpperCase());
+  assert.equal((await read()).body.status,'manual_review');
+  await pool.query('DELETE FROM customers WHERE id=2');
+  await pool.query('UPDATE rpp_partner_codes SET active=false');
+  assert.equal((await read()).body.status,'manual_review');
+  assert.equal((await request({assertion:token({email_verified_at:Math.floor(Date.now()/1000)+100})},readKey,{},'POST','customer-sponsor')).status,401);
+  assert.equal((await request({assertion:token(),customerId:'1'},readKey,{},'POST','customer-sponsor')).status,400);
+});
 after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); await pool.end(); });
 
 test('150 euro exact threshold and multiple orders are calculated in integer cents', async () => {

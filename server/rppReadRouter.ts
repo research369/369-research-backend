@@ -59,6 +59,33 @@ export type RppResult = { status: 'manual_review' } | {
   scope: 'linked_orders_only'; admission_decision: 'manual_review';
 };
 
+/** Verified mailbox selects a single customer; only immutable RPP IDs leave WaWi. */
+export async function readRppCustomerSponsor(pool: Pool, claims: Claims) {
+  const client=await pool.connect();
+  try {
+    await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    await client.query("SET LOCAL statement_timeout='5000ms'");
+    const matches=await client.query(`SELECT id::text,email=$1 AS exact_match FROM customers
+      WHERE lower(btrim(email))=lower($1) ORDER BY id LIMIT 2`,[claims.email]);
+    let result: Record<string,unknown>={v:1,status:'manual_review'};
+    if(matches.rows.length===1&&matches.rows[0].exact_match===true){
+      const customerId=matches.rows[0].id;
+      const conflicts=await client.query(`SELECT EXISTS(SELECT 1 FROM orders WHERE store_key=$2
+        AND lower(btrim(email))=lower($1) AND customer_id::text IS DISTINCT FROM $3) AS conflict`,[claims.email,STORE,customerId]);
+      if(conflicts.rows[0]?.conflict===false){
+        const referral=await client.query(`SELECT r.partner_contact_id::text AS sponsor_id,p.active
+          FROM rpp_customer_referrals r LEFT JOIN rpp_partner_codes p ON p.partner_contact_id=r.partner_contact_id
+          WHERE r.store_key=$1 AND r.customer_id::text=$2`,[STORE,customerId]);
+        if(referral.rows.length===0)result={v:1,status:'ok',storeKey:STORE,customerId,sponsorContactId:null};
+        else if(referral.rows.length===1&&referral.rows[0].active===true)
+          result={v:1,status:'ok',storeKey:STORE,customerId,sponsorContactId:referral.rows[0].sponsor_id};
+      }
+    }
+    await client.query('COMMIT');return result;
+  }catch(error){await client.query('ROLLBACK').catch(()=>{});throw error;}
+  finally{client.release();}
+}
+
 /** One repeatable snapshot; email is never used to merge orders into a customer. */
 export async function readRppAggregate(pool: Pool, claims: Claims): Promise<RppResult> {
   const client = await pool.connect();
@@ -119,11 +146,20 @@ export function createRppReadRouter(options: { getPool?: () => Promise<Pool | nu
     if (req.get('origin')) { res.status(403).json({ error: 'server_to_server_only' }); return; }
     const auth = req.get('authorization');
     if (!auth?.startsWith('Bearer ') || !constantEqual(auth.slice(7), secrets.bearer)) { res.status(401).json({ error: 'unauthorized' }); return; }
-    if (req.method !== 'POST' || !['/aggregate','/order-source','/event-feed'].includes(req.path)) { res.status(405).json({ error: 'rpp_read_only' }); return; }
+    if (req.method !== 'POST' || !['/aggregate','/order-source','/event-feed','/customer-sponsor'].includes(req.path)) { res.status(405).json({ error: 'rpp_read_only' }); return; }
     if (Object.keys(req.query).length) { res.status(400).json({ error: 'invalid_request' }); return; }
     next();
   });
   router.use(rateLimit({ windowMs: 60_000, limit: options.limit ?? 30, keyGenerator: () => 'rpp-authenticated', standardHeaders: true, legacyHeaders: false, message: { error: 'rate_limited' } }));
+  router.post('/customer-sponsor',async(req,res)=>{
+    const body=inputSchema.safeParse(req.body);if(!body.success){res.status(400).json({error:'invalid_request'});return;}
+    const claims=verifyRppAssertion(body.data.assertion,configuredSecrets(env)!.signing);
+    if(!claims){res.status(401).json({error:'invalid_assertion'});return;}
+    try{
+      const pool=await getReadPool();if(!pool){res.status(503).json({error:'wawi_unavailable'});return;}
+      res.status(200).json(await readRppCustomerSponsor(pool,claims));
+    }catch{res.status(503).json({error:'wawi_unavailable'});}
+  });
   router.post('/order-source',async(req,res)=>{
     const body=inputSchema.safeParse(req.body);if(!body.success){res.status(400).json({error:'invalid_request'});return;}
     const claims=verifyRppOrderSourceAssertion(body.data.assertion,configuredSecrets(env)!.signing);
