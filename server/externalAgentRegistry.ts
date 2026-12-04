@@ -1,3 +1,4 @@
+import { TRPCError } from "@trpc/server";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import type { AppRouter } from "./routers.js";
 
@@ -35,6 +36,19 @@ const op = (procedure: string, type: ExternalAgentProcedureType, scopes: readonl
 // Keep the bulk migration endpoints unavailable to other agents even if they
 // hold the general catalog.write and inventory.write scopes.
 const SKU_MIGRATION_AGENT_IDS = ["c3de5af0-8240-48d7-8377-67b8b0625cc8"] as const;
+async function previewSkuBarcodeBulk(caller: Caller, input: unknown): Promise<unknown> {
+  try {
+    return await caller.internalBarcode.previewSkuBarcodeBulk(input as any);
+  } catch (error) {
+    if (error instanceof TRPCError && error.code === "CONFLICT") {
+      const gate = /^SKU_BULK_GATE:([A-Z0-9_.:, -]+)$/.exec(error.message)?.[1];
+      if (gate) return { previewBlocked: true, gate };
+      if (error.message === "SKU_BULK_TRANSACTION_ABORTED:SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR")
+        return { previewBlocked: true, gate: "TRANSACTION_ABORTED_SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR" };
+    }
+    throw error;
+  }
+}
 
 // Every selector is literal, reviewed and independent of user input. Never enumerate
 // a router prefix to grant access: new application procedures stay inaccessible.
@@ -62,7 +76,7 @@ const DEFINITIONS: readonly Definition[] = [
   op("productAdmin.validateProduct", "query", ["catalog.read"], "shopProductId. Existing RUO/product validation.", (c,i)=>c.productAdmin.validateProduct(i)),
   op("article.list", "query", ["catalog.read"], "Optional search, sortBy, sortDir, onlyLowStock, onlyActive.", (c,i)=>c.article.list(i)),
   op("article.get", "query", ["catalog.read"], "id number.", (c,i)=>c.article.get(i)),
-  op("internalBarcode.previewSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "Approved Mapping V4.1, exactly 99 rows; read-only server snapshot preview. Migration-agent key only.", (c,i)=>c.internalBarcode.previewSkuBarcodeBulk(i), SKU_MIGRATION_AGENT_IDS),
+  op("internalBarcode.previewSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "Approved Mapping V4.1, exactly 99 rows; read-only server snapshot preview. Returns only allowlisted sanitized gate codes on known conflicts. Migration-agent key only.", previewSkuBarcodeBulk, SKU_MIGRATION_AGENT_IDS),
   op("internalBarcode.assignSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "Approved Mapping V4.1, exactly 99 rows, requestKey UUID, expectedSnapshotHash; atomic SKU/barcode/reference migration. Migration-agent key only.", (c,i)=>c.internalBarcode.assignSkuBarcodeBulk(i), SKU_MIGRATION_AGENT_IDS),
   op("internalBarcode.skuBarcodeBulkStatus", "query", ["catalog.write","inventory.write"], "requestKey UUID; read-only status for the migration receipt. Migration-agent key only.", (c,i)=>c.internalBarcode.skuBarcodeBulkStatus(i), SKU_MIGRATION_AGENT_IDS),
   op("internalBarcode.rollbackSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "requestKey UUID; exact inverse of a recorded Mapping V4.1 migration. Migration-agent key only.", (c,i)=>c.internalBarcode.rollbackSkuBarcodeBulk(i), SKU_MIGRATION_AGENT_IDS),
