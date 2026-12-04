@@ -699,7 +699,9 @@ async function bulkRun<T>(write: boolean, key: string, work: (client: PoolClient
     if (write && rollbackFailed) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR",
       message: `SKU_BULK_ROLLBACK_NOT_CONFIRMED:${key}:CHECK_RECEIPT_DO_NOT_RETRY_BLINDLY` });
     if (error instanceof TRPCError) throw error;
-    throw new TRPCError({ code: "CONFLICT", message: "SKU_BULK_TRANSACTION_ABORTED:SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR" });
+    const rawCode = (error as { code?: unknown })?.code;
+    const safeSqlState = typeof rawCode === "string" && /^[A-Z0-9]{5}$/.test(rawCode) ? rawCode : "UNKNOWN";
+    throw new TRPCError({ code: "CONFLICT", message: `SKU_BULK_TRANSACTION_ABORTED:SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR:${safeSqlState}` });
   } finally { client.release(discard); }
 }
 

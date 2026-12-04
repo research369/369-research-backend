@@ -45,8 +45,9 @@ async function previewSkuBarcodeBulk(caller: Caller, input: unknown): Promise<un
     if (failure?.code === "CONFLICT" && typeof failure.message === "string") {
       const gate = /SKU_BULK_GATE:([A-Za-z0-9_.:, -]+)/.exec(failure.message)?.[1];
       if (gate) return { previewBlocked: true, gate };
-      if (failure.message.includes("SKU_BULK_TRANSACTION_ABORTED:SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR"))
-        return { previewBlocked: true, gate: "TRANSACTION_ABORTED_SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR" };
+      const transactionAbort = /SKU_BULK_TRANSACTION_ABORTED:SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR(?::([A-Z0-9]{5}))?/.exec(failure.message);
+      if (transactionAbort)
+        return { previewBlocked: true, gate: `TRANSACTION_ABORTED_SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR:${transactionAbort[1] ?? "UNKNOWN"}` };
       return { previewBlocked: true, gate: "CONFLICT_UNCLASSIFIED" };
     }
     throw error;
