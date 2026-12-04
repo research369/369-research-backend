@@ -349,3 +349,82 @@ test('explicit catchup rejects changed baseline evidence, alias collision and ap
  await pool.query("UPDATE orders SET external_order_reference=NULL WHERE order_id='369-11411'");records=[transfer(502)];await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:502}]);
  assert.equal((await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11409',transferId:502}]))[0].reason,'reference_mismatch');assert.equal((await state('369-11409')).status,'offen');assert.equal(sends.length,0);assert.equal((await pool.query("SELECT count(*)::int n FROM priority_order_tasks WHERE task='payment_receipt'")).rows[0].n,0);
 });
+
+test('VZ reference parser accepts only the optional ASCII-case-insensitive separated prefix and existing Unicode names',()=>{
+ const accepted=['VZ 369-11410','vz 369-11410','Vz: 369-11410','vZ:  369 11410',
+  ' VZ: 369-11410 Élodie Müller-Sørensen ',"vz 369-11410 D’Arcy O'Neill",'VZ 369-11410 李 小龍',
+  'VZ 369-11410 Jose\u0301 A\u0308nne','VZ 369-11410 '.padEnd(256,'A')];
+ for(const reference of accepted)assert.equal(normalizeWiseOrderReference(reference),'369-11410',JSON.stringify(reference));
+ const rejected=['VZ369-11410','VZ:369-11410','VZ123','VZ 123','VZ VZ 369-11410','Order VZ 369-11410',
+  'VZ 369-11410 369-11411','VZ: 369-11410 Oliver 369-11411','VZ 369-11410 2','vz 369-11410 Oliver2',
+  'VZ 369-11410 Oliver 2','VZ\t369-11410','VZ:\u00a0369-11410','VZ 369-11410\n',
+  'VZ 369-11410 Oli\u200bver','VZ 369-11410\u0000','VZ 369-11410 '.padEnd(257,'A')];
+ for(const reference of rejected)assert.equal(normalizeWiseOrderReference(reference),null,JSON.stringify(reference));
+});
+test('live-analog VZ 369-11410 invalid-reference review pays exact EUR 78 once without name identity and preserves original evidence',async()=>{
+ await order('369-11410',{firstName:'Synthetic',lastName:'Customer'});const s=await activate();
+ const t=transfer(2532627559,'VZ 369-11410'),seeded=await seedReview(t),snapshot=originalLedgerSnapshot(seeded);records=[t];
+ assert.equal((await state('369-11410')).status,'offen');
+ assert.equal((await s.status()).referencePolicy,'single_order_number_with_optional_vz_and_name');
+ await s.cycle();const row=(await ledger())[0],paid=await state('369-11410');
+ assert.equal(row.decision,'applied');assert.equal(row.review_reason,null);assert.equal(row.order_id,'369-11410');
+ assert.equal(row.amount_cents,'7800');assert.equal(row.matched_order_total_cents,'7800');assert.equal(paid.status,'bezahlt');
+ assert.equal(paid.paid_at.toISOString(),'2026-12-02T02:02:00.000Z');
+ assert.equal(row.confirmed_observed_at.getTime(),paid.paid_at.getTime());
+ assert.deepEqual(originalLedgerSnapshot(row),snapshot);assert.deepEqual(row.evidence,t);
+ assert.equal(row.evidence_sha256,createHash('sha256').update(JSON.stringify(t)).digest('hex'));
+ assert.equal(sends.length,1);assert.equal(sends[0].orderId,'369-11410');assert.equal(sends[0].amountCents,7800);
+ assert.equal(sends[0].customerFirstName,'Synthetic');
+ assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'done'},{task:'payment_receipt',state:'done'}]);
+ await s.cycle();await service().cycle();assert.equal(sends.length,1);assert.equal((await ledger()).length,1);
+ assert.equal((await state('369-11410')).paid_at.getTime(),paid.paid_at.getTime());
+ assert.deepEqual(originalLedgerSnapshot((await ledger())[0]),snapshot);assert.equal(network,0);
+});
+test('future VZ plus Unicode reference name routes by order number rather than customer identity and receipts once',async()=>{
+ await order('369-11410',{firstName:'Synthetic',lastName:'Customer'});
+ await order('369-11411',{firstName:'Élodie',lastName:'Müller'});const s=await activate();
+ records=[transfer(700,'vz: 369-11410 Élodie Müller')];await s.cycle();const paid=await state('369-11410');
+ assert.equal(paid.status,'bezahlt');assert.equal((await state('369-11411')).status,'offen');
+ const row=(await ledger())[0];assert.equal(row.decision,'applied');assert.equal(row.order_id,'369-11410');
+ assert.equal(row.evidence.details.reference,records[0].details.reference);
+ assert.equal(sends.length,1);assert.equal(sends[0].orderId,'369-11410');assert.equal(sends[0].customerFirstName,'Synthetic');
+ assert.equal(sends[0].amountCents,7800);
+ assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'done'},{task:'payment_receipt',state:'done'}]);
+ await s.cycle();await service().cycle();assert.equal(sends.length,1);assert.equal((await ledger()).length,1);
+ assert.equal((await state('369-11410')).paid_at.getTime(),paid.paid_at.getTime());assert.equal(network,0);
+});
+test('VZ completed baseline and newly discovered preactivation payments stay excluded even with seeded invalid-reference reviews',async()=>{
+ const ids=['369-11410','369-11411','369-11412','369-11413'];for(const id of ids)await order(id);
+ const historical=ids.map((id,i)=>transfer(710+i,`VZ: ${id} Reference Name`,{created:'2026-12-01 00:00:00'}));
+ records=historical.slice(0,2);const s=await activate(),cutoff=(await s.status()).activatedAt;
+ const baseline=(await pool.query('SELECT * FROM wise_transfer_baseline ORDER BY transfer_id')).rows;
+ const seeded=[await seedReview(historical[1]),await seedReview(historical[3])];records=historical;
+ await s.cycle();await service().cycle();const rows=await ledger();assert.equal(rows.length,4);
+ for(const row of rows){
+  assert.equal(row.decision,Number(row.transfer_id)<712?'baseline_ignored':'review');
+  assert.equal(row.review_reason,Number(row.transfer_id)<712?'completed_or_terminal_at_activation':'new_id_older_than_activation_manual_review');
+ }
+ for(const original of seeded)assert.deepEqual(originalLedgerSnapshot(rows.find((row:any)=>row.transfer_id===original.transfer_id)),originalLedgerSnapshot(original));
+ for(const id of ids)assert.equal((await state(id)).status,'offen');
+ assert.equal((await s.status()).activatedAt,cutoff);
+ assert.deepEqual((await pool.query('SELECT * FROM wise_transfer_baseline ORDER BY transfer_id')).rows,baseline);
+ assert.equal(sends.length,0);assert.deepEqual(await tasks(),[]);assert.equal(network,0);
+});
+test('VZ keeps exact amount and ambiguity guards and never reopens non-reference sticky reviews',async()=>{
+ await order('369-11410');await order('369-11411');await order('369-11412',{externalOrderReference:'369-11411'});
+ const s=await activate();records=[transfer(730,'VZ 369-11410 Reference Name',{targetValue:79,sourceValue:79}),transfer(731,'vz: 369-11411 Reference Name')];
+ const reasons=['exact_amount_mismatch','ambiguous_order_reference','unproven_own_balance','pending_transfer_evidence_changed',
+  'baseline_pending_evidence_changed','reference_review_evidence_changed','new_id_older_than_activation_manual_review',
+  'order_not_found','order_not_open_or_payment_marker','currency_or_fx','unsupported_transfer_type'];
+ const seeded:any[]=[];
+ for(let i=0;i<reasons.length;i++){
+  const id=`369-${11600+i}`;await order(id);const t=transfer(740+i,`VZ: ${id} Reference Name`);records.push(t);
+  seeded.push(await seedReview(t,reasons[i]));
+ }
+ await s.cycle();await service().cycle();const rows=await ledger();assert.equal(rows.length,reasons.length+2);
+ assert.equal(rows[0].decision,'review');assert.equal(rows[0].review_reason,'exact_amount_mismatch');
+ assert.equal(rows[1].decision,'review');assert.equal(rows[1].review_reason,'ambiguous_order_reference');
+ for(const original of seeded)assert.deepEqual(rows.find((row:any)=>row.transfer_id===original.transfer_id),original);
+ for(const id of ['369-11410','369-11411','369-11412',...reasons.map((_,i)=>`369-${11600+i}`)])assert.equal((await state(id)).status,'offen');
+ assert.equal(sends.length,0);assert.deepEqual(await tasks(),[]);assert.equal(network,0);
+});

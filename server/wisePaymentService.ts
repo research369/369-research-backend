@@ -32,7 +32,7 @@ export interface WisePaymentStatus {
   lastScanAt: string | null; lastSuccessAt: string | null; lastError: string | null;
   mode: 'native_api_scan'; intervalSeconds: 60; profileId: number; balanceId: number;
   reviewCount: number; pendingTaskCount: number; communicationReviewCount: number;
-  referencePolicy: 'single_order_number_with_optional_name';
+  referencePolicy: 'single_order_number_with_optional_vz_and_name';
   warning: string;
 }
 export interface WiseOpenCatchupMatch { orderId: string; transferId: number }
@@ -290,7 +290,7 @@ export function createWisePaymentService(options: {
     });
   }
   async function status(): Promise<WisePaymentStatus> {
-    const base: WisePaymentStatus = { installed:false,enabled:false,activatedAt:null,baselineComplete:false,lastScanAt:null,lastSuccessAt:null,lastError:null,mode:'native_api_scan',intervalSeconds:60,profileId:S.profileId,balanceId:S.balanceId,reviewCount:0,pendingTaskCount:0,communicationReviewCount:0,referencePolicy:'single_order_number_with_optional_name',warning };
+    const base: WisePaymentStatus = { installed:false,enabled:false,activatedAt:null,baselineComplete:false,lastScanAt:null,lastSuccessAt:null,lastError:null,mode:'native_api_scan',intervalSeconds:60,profileId:S.profileId,balanceId:S.balanceId,reviewCount:0,pendingTaskCount:0,communicationReviewCount:0,referencePolicy:'single_order_number_with_optional_vz_and_name',warning };
     const pool = await options.getPool(); if (!pool) return {...base,lastError:'wise_database_unavailable'};
     const client = await connectBounded(pool);
     try {
