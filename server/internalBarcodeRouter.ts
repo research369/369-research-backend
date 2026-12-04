@@ -76,7 +76,7 @@ type BulkSnapshot = {
 type BulkPlan = {
   format: typeof BULK_RECEIPT_FORMAT;
   references: BulkReferences; referenceHash: string;
-  approval: string; snapshotHash: string; schemaHash: string;
+  approval: string; snapshotHash: string; schemaHash: string; nullOrderItemsHash: string;
   counts: BulkCounts; articles: BulkDelta[]; bundles: BulkDelta[];
   registry: BulkDelta[]; insertArticleIds: number[]; mapping: BulkMapping[];
   articleSnapshot: BulkRow[]; registrySnapshot: BulkRow[]; bundleSnapshot: BulkRow[];
@@ -395,7 +395,9 @@ function buildBulkPlan(snapshot: BulkSnapshot, mapping: BulkMapping[], rollback 
     if (touchesBulk(op, closure, codes, families)) bulkFail("OPEN_OPERATION_OR_FENCE", [op.id ?? op.target_id]);
   }
   for (const p of snapshot.purchases) if (closure.has(bulkId(p.article_id) ?? -1) || codes.has(bulkNorm(String(p.sku)))) bulkFail("OPEN_PURCHASE_REQUIRES_CLOSURE", [p.id]);
-  for (const o of snapshot.nullOrderItems) if (mapping.some(m => rows.get(m.articleId)?.name === o.name)) bulkFail("OPEN_ORDER_WITHOUT_ARTICLE_ID", [o.id]);
+  // Legacy open order lines with no article_id have no SKU field to migrate.
+  // Keep them byte-for-byte unchanged and bind their digest into preview/apply/rollback.
+  const nullOrderItemsHash = bulkHash(snapshot.nullOrderItems);
   if (!rollback && (c.oldArticles !== 98 || c.targetArticles !== 1 || c.boundVariants !== 71 || c.oldBoundVariants !== 70
     || c.targetBoundVariants !== 1 || c.self187 !== 1 || c.compositionKeys !== 14 || c.oldBundles !== 90 || c.targetBundles !== 13)) bulkFail("PREFLIGHT_COUNTS_DRIFT");
   if (rollback && (c.oldArticles !== 0 || c.targetArticles !== 99 || c.boundVariants !== 71 || c.oldBoundVariants !== 0
@@ -411,7 +413,7 @@ function buildBulkPlan(snapshot: BulkSnapshot, mapping: BulkMapping[], rollback 
   // Counts remain an additional expected-shape gate; approval/CAS binds the exact
   // enumerated owner IDs, JSON slots/keys, bundle IDs and registry IDs instead.
   return { format: BULK_RECEIPT_FORMAT, references: referenceSet, referenceHash, approval: BULK_APPROVAL,
-    snapshotHash: bulkHash({ snapshot, references: referenceSet, referenceHash }), schemaHash: snapshot.schemaHash,
+    snapshotHash: bulkHash({ snapshot, references: referenceSet, referenceHash }), schemaHash: snapshot.schemaHash, nullOrderItemsHash,
     counts: c, articles: deltas, bundles, registry: regDelta, insertArticleIds, mapping,
     articleSnapshot: snapshot.articles, registrySnapshot: snapshot.registry, bundleSnapshot: snapshot.bundles, idBundleSnapshot: snapshot.idBundles };
 }
@@ -568,6 +570,7 @@ async function bulkVerify(client: PoolClient, plan: BulkPlan, inserted: BulkRow[
   bulkRowsEqual(replace(plan.bundleSnapshot, plan.bundles), actual.bundles, "BUNDLE_RAW_READBACK");
   bulkRowsEqual([...replace(plan.registrySnapshot, plan.registry), ...inserted], actual.registry, "REGISTRY_RAW_READBACK");
   bulkRowsEqual(plan.idBundleSnapshot, actual.idBundles, "ID_BUNDLE_RAW_READBACK");
+  if (bulkHash(actual.nullOrderItems) !== plan.nullOrderItemsHash) bulkFail("OPEN_ORDER_WITHOUT_ARTICLE_ID_CHANGED");
   for (const m of plan.mapping) if (actual.articles.find(a => a.id === m.articleId)?.sku !== m.nextSku
     || actual.registry.find(b => b.article_id === m.articleId)?.barcode_value !== m.nextSku) bulkFail("SKU_BARCODE_READBACK", [m.articleId]);
   if (actual.schemaHash !== plan.schemaHash) bulkFail("SCHEMA_HISTORY_QR_OR_OTHER_FIELDS_CHANGED");
@@ -612,6 +615,7 @@ async function bulkRollback(client: PoolClient, data: BulkRaw): Promise<void> {
     if (!Array.isArray(rows) || rows.some(r => typeof r.rowText !== "string")) bulkFail("LOSSLESS_ROW_TEXT_REQUIRED");
   const now = await bulkSnapshot(client);
   if (now.schemaHash !== plan.schemaHash) bulkFail("ROLLBACK_SCHEMA_DRIFT");
+  if (bulkHash(now.nullOrderItems) !== plan.nullOrderItemsHash) bulkFail("ROLLBACK_OPEN_ORDER_WITHOUT_ARTICLE_ID_DRIFT");
   const mapping187 = plan.mapping.find(m => m.articleId === 187);
   const delta187 = plan.articles.find(d => d.id === "187");
   if (!mapping187 || !delta187) bulkFail("187_ROLLBACK_SNAPSHOT_MISSING", [187]);
@@ -667,6 +671,7 @@ async function bulkRollback(client: PoolClient, data: BulkRaw): Promise<void> {
   bulkRowsEqual(replaced(now.bundles, inverse(plan.bundles)), after.bundles, "ROLLBACK_BUNDLE_RAW_READBACK");
   bulkRowsEqual(replaced(now.registry.filter(r => !inserted.some(b => b.id === r.id)), inverse(plan.registry)), after.registry, "ROLLBACK_REGISTRY_RAW_READBACK");
   bulkRowsEqual(now.idBundles, after.idBundles, "ROLLBACK_ID_BUNDLE_RAW_READBACK");
+  if (bulkHash(after.nullOrderItems) !== plan.nullOrderItemsHash) bulkFail("ROLLBACK_OPEN_ORDER_WITHOUT_ARTICLE_ID_READBACK");
   if (after.schemaHash !== now.schemaHash) bulkFail("ROLLBACK_PROTECTED_READBACK");
 }
 
@@ -773,6 +778,7 @@ export const internalBarcodeRouter = router({
       return { approval: BULK_APPROVAL, expectedSnapshotHash: plan.snapshotHash, schemaHash: plan.schemaHash,
         referenceHash: plan.referenceHash, references: plan.references,
         counts: plan.counts, articleOwnerIds: bulkArticleLockIds(plan), bundleItemIds: plan.references.bundles.map(r => r.id),
+        preservedUnlinkedOpenOrderLines: snapshot.nullOrderItems.filter(o => mapping.some(m => snapshot.articles.find(a => a.id === m.articleId)?.name === o.name)).length,
         changedArticleIds: plan.articles.map(d => d.id), changedBundleItemIds: plan.bundles.map(d => d.id),
         registryRowIds: plan.references.registry.flatMap(r => r.id == null ? [] : [r.id]),
         registryInsertArticleIds: plan.insertArticleIds, registryUpdateArticleIds: plan.registry.map(d => d.before.article_id),
@@ -820,7 +826,9 @@ export const internalBarcodeRouter = router({
         referenceHash: plan.referenceHash,
         beforeSnapshotHash: plan.snapshotHash, counts: plan.counts, alreadyAppliedIds: [109],
         articleSkuChanges: 98, variantSkuChanges: 71, compositionKeyChanges: 14, bundleSkuChanges: 90,
-        preservedBundleTargetReferences: 13, protectedFieldsVerified: true,
+        preservedBundleTargetReferences: 13,
+        preservedUnlinkedOpenOrderLines: snapshot.nullOrderItems.filter(o => mapping.some(m => snapshot.articles.find(a => a.id === m.articleId)?.name === o.name)).length,
+        protectedFieldsVerified: true,
         readback: mapping.map(m => ({ articleId: m.articleId,
           beforeSku: snapshot.articles.find(a => a.id === m.articleId)!.sku, sku: m.nextSku, barcodeValue: m.nextSku })),
         rollbackRequestKey: input.requestKey };
