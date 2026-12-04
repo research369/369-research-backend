@@ -1,4 +1,5 @@
 BEGIN;
+SET LOCAL lock_timeout='3s'; SET LOCAL statement_timeout='15s';
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS rpp_credit_used_cents bigint NOT NULL DEFAULT 0 CHECK(rpp_credit_used_cents>=0);
 CREATE TABLE IF NOT EXISTS rpp_credit_receipts(
  request_id uuid PRIMARY KEY,partner_contact_id uuid NOT NULL,customer_id integer NOT NULL,
@@ -19,7 +20,7 @@ DROP TRIGGER IF EXISTS immutable_rows ON rpp_credit_receipts;
 CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE OR TRUNCATE ON rpp_credit_receipts FOR EACH STATEMENT EXECUTE FUNCTION rpp_credit_immutable();
 DROP TRIGGER IF EXISTS immutable_rows ON rpp_credit_return_reviews;
 CREATE TRIGGER immutable_rows BEFORE UPDATE OR DELETE OR TRUNCATE ON rpp_credit_return_reviews FOR EACH STATEMENT EXECUTE FUNCTION rpp_credit_immutable();
-CREATE OR REPLACE FUNCTION rpp_guard_credit_order() RETURNS trigger LANGUAGE plpgsql SET search_path=pg_catalog,public AS $$
+CREATE OR REPLACE FUNCTION rpp_guard_credit_order() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path=pg_catalog,public AS $$
 DECLARE applied bigint;
 BEGIN
  IF TG_OP='DELETE' THEN
