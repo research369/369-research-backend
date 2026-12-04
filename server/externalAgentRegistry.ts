@@ -13,6 +13,7 @@ export interface ExternalAgentOperation {
   readonly procedure: string;
   readonly type: ExternalAgentProcedureType;
   readonly scopes: readonly ExternalAgentScope[];
+  readonly allowedAgentIds?: readonly string[];
   readonly inputDescription: string;
   readonly inputSchema: Record<string, unknown>;
   validateInput(input: unknown): Promise<void>;
@@ -23,11 +24,17 @@ interface Definition {
   procedure: string;
   type: ExternalAgentProcedureType;
   scopes: readonly ExternalAgentScope[];
+  allowedAgentIds?: readonly string[];
   inputDescription: string;
   invoke(caller: Caller, input: any): Promise<unknown>;
 }
-const op = (procedure: string, type: ExternalAgentProcedureType, scopes: readonly ExternalAgentScope[], inputDescription: string, invoke: Definition["invoke"]): Definition =>
-  ({ procedure, type, scopes, inputDescription, invoke });
+const op = (procedure: string, type: ExternalAgentProcedureType, scopes: readonly ExternalAgentScope[], inputDescription: string, invoke: Definition["invoke"], allowedAgentIds?: readonly string[]): Definition =>
+  ({ procedure, type, scopes, inputDescription, invoke, ...(allowedAgentIds ? { allowedAgentIds } : {}) });
+
+// Dedicated capability for the operator-provisioned 2026-12-04 migration key.
+// Keep the bulk migration endpoints unavailable to other agents even if they
+// hold the general catalog.write and inventory.write scopes.
+const SKU_MIGRATION_AGENT_IDS = ["c3de5af0-8240-48d7-8377-67b8b0625cc8"] as const;
 
 // Every selector is literal, reviewed and independent of user input. Never enumerate
 // a router prefix to grant access: new application procedures stay inaccessible.
@@ -55,6 +62,10 @@ const DEFINITIONS: readonly Definition[] = [
   op("productAdmin.validateProduct", "query", ["catalog.read"], "shopProductId. Existing RUO/product validation.", (c,i)=>c.productAdmin.validateProduct(i)),
   op("article.list", "query", ["catalog.read"], "Optional search, sortBy, sortDir, onlyLowStock, onlyActive.", (c,i)=>c.article.list(i)),
   op("article.get", "query", ["catalog.read"], "id number.", (c,i)=>c.article.get(i)),
+  op("internalBarcode.previewSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "Approved Mapping V4.1, exactly 99 rows; read-only server snapshot preview. Migration-agent key only.", (c,i)=>c.internalBarcode.previewSkuBarcodeBulk(i), SKU_MIGRATION_AGENT_IDS),
+  op("internalBarcode.assignSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "Approved Mapping V4.1, exactly 99 rows, requestKey UUID, expectedSnapshotHash; atomic SKU/barcode/reference migration. Migration-agent key only.", (c,i)=>c.internalBarcode.assignSkuBarcodeBulk(i), SKU_MIGRATION_AGENT_IDS),
+  op("internalBarcode.skuBarcodeBulkStatus", "query", ["catalog.write","inventory.write"], "requestKey UUID; read-only status for the migration receipt. Migration-agent key only.", (c,i)=>c.internalBarcode.skuBarcodeBulkStatus(i), SKU_MIGRATION_AGENT_IDS),
+  op("internalBarcode.rollbackSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "requestKey UUID; exact inverse of a recorded Mapping V4.1 migration. Migration-agent key only.", (c,i)=>c.internalBarcode.rollbackSkuBarcodeBulk(i), SKU_MIGRATION_AGENT_IDS),
   op("article.create", "mutation", ["catalog.write","inventory.write"], "sku, name; optional article fields and initial stock. Prefer productAdmin draft/family contracts for products.", (c,i)=>c.article.create(i)),
   op("article.update", "mutation", ["catalog.write","catalog.publish","inventory.write"], "id and optional existing article fields. Additional scopes protect variant visibility/inventory identity edits. Stock is NOT changed here; use adjustStock. Existing finalized-draft guard applies.", (c,i)=>c.article.update(i)),
   op("article.clone", "mutation", ["catalog.write"], "id. Existing clone with zero initial stock.", (c,i)=>c.article.clone(i)),

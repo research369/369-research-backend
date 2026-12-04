@@ -118,7 +118,8 @@ function assertSafeJson(value: unknown): void {
 }
 
 function openApi(registry: ExternalAgentRegistry, principal: Principal) {
-  const operations = [...registry.values()].filter(operation => operation.scopes.every(scope => principal.scopes.includes(scope)));
+  const operations = [...registry.values()].filter(operation => operation.scopes.every(scope => principal.scopes.includes(scope))
+    && (!operation.allowedAgentIds || operation.allowedAgentIds.includes(principal.id)));
   const success = { description: "JSON-Ergebnis ohne SuperJSON", content: { "application/json": { schema: { type: "object", required: ["ok","data"], properties: { ok: { type: "boolean", enum: [true] }, data: {} } } } } };
   const failure = { description: "Begrenzter öffentlicher Fehler {ok:false,error:{code,message}}" };
   const responses = { "200": success, "400": failure, "401": failure, "403": failure, "409": failure, "413": failure, "429": failure, "503": failure };
@@ -193,7 +194,8 @@ export function createExternalAgentRouter(overrides: Partial<ExternalAgentRouter
   router.get("/capabilities", asyncRoute(async (req,res) => {
     const principal = await agent(req); const registry = await deps.getRegistry();
     ok(res, { key: { id: principal.id, name: principal.name }, scopes: principal.scopes,
-      operations: [...registry.values()].filter(operation => operation.scopes.every(scope => principal.scopes.includes(scope))).map(describeExternalAgentOperation),
+      operations: [...registry.values()].filter(operation => operation.scopes.every(scope => principal.scopes.includes(scope))
+        && (!operation.allowedAgentIds || operation.allowedAgentIds.includes(principal.id))).map(describeExternalAgentOperation),
       limits: { jsonBytes: 2 * 1024 * 1024, requestsPerMinutePerIp: 120 },
       mutationReceiptPolicy: "UUID requestId required; processing/unknown never auto-reexecuted; receipts are key-bound" });
   }));
@@ -210,7 +212,10 @@ export function createExternalAgentRouter(overrides: Partial<ExternalAgentRouter
     const audit = async (status: "succeeded" | "rejected" | "unknown") => {
       try { await deps.auditExternalAgentRequest(principal, operation.procedure, status); } catch { /* Never turn committed business success into an automatic retry. */ }
     };
-    if (!operation.scopes.every(scope => principal.scopes.includes(scope))) { await audit("rejected"); throw new TRPCError({ code: "FORBIDDEN" }); }
+    if (!operation.scopes.every(scope => principal.scopes.includes(scope))
+      || (operation.allowedAgentIds && !operation.allowedAgentIds.includes(principal.id))) {
+      await audit("rejected"); throw new TRPCError({ code: "FORBIDDEN" });
+    }
     if (operation.type === "mutation" && !call.requestId) throw new TRPCError({ code: "BAD_REQUEST" });
     // No-input JSON is absent/undefined for caller validation, null for stable
     // receipt hashing (JSON cannot encode undefined).
