@@ -68,6 +68,23 @@ test('alias catalog is exact by mg/form; drafts and ambiguous duplicate inventor
  await assert.rejects(caller().quote(request({items:[{sku:'NASAL-10MG',quantity:1}]})),rejected('EXACT_PUBLISHED_SKU_REQUIRED')); // Ready nasal sales are disabled, not converted.
  const rows=[{id:1,sku:'DUP',name:'Dup (10 mg)',isActive:1,shopVisible:1,publishedAt:new Date(),sellingPrice:'10',salePrice:null,stock:10,category:'Vials',variants:[],shopProductId:'dup'},{id:2,sku:'dup',name:'Dup (10 mg)',isActive:1,shopVisible:1,publishedAt:new Date(),sellingPrice:'10',salePrice:null,stock:10,category:'Vials',variants:[],shopProductId:'dup'}];assert.equal(service.screenshotCatalogProjection(rows).length,0);
 });
+test('legacy public catalog without timestamp supports ranked compact dosage and reads fresh stock',async()=>{
+ await pool.query("UPDATE articles SET published_at=NULL WHERE sku IN ('TRIPLE-10MG','TIRZE-10MG')");
+ for(const query of ['reta10','3g10','Retatrutide 10mg']){const r=await caller().catalog({query,form:'vial'});assert.deepEqual(r.candidates.map((c:any)=>c.sku),['TRIPLE-10MG']);assert.notEqual(r.candidates[0].matchType,'fuzzy');}
+ assert.equal((await caller().catalog({query:'reta10',strength:'20mg'})).candidates.length,0);
+ assert.equal((await caller().catalog({query:'reta',strength:'10',form:'vial'})).candidates.length,1);
+ const fuzzy=await caller().catalog({query:'Tirzpeatide',strength:'10mg',form:'vial'});assert.equal(fuzzy.candidates[0].sku,'TIRZE-10MG');assert.equal(fuzzy.candidates[0].matchType,'fuzzy');assert.equal(typeof fuzzy.candidates[0].matchScore,'number');
+ await pool.query("UPDATE articles SET stock=0 WHERE sku='TRIPLE-10MG'");assert.equal((await caller().catalog({query:'reta10'})).candidates.length,0);
+ await pool.query("UPDATE articles SET shop_visible=1,selling_price=20,name='[DRAFT] Draft Test (10 mg)' WHERE sku='DRAFT-10MG'");assert.equal((await caller().catalog({query:'draft'})).candidates.length,0);
+});
+test('legacy research categories remain searchable as vials without a publication timestamp',async()=>{
+ await pool.query("UPDATE articles SET published_at=NULL,category='GLP-1',categories='[\"Metabolisch & Körperkomposition\"]' WHERE sku IN ('TRIPLE-10MG','TIRZE-10MG')");
+ await pool.query("INSERT INTO articles(sku,name,shop_product_id,selling_price,stock,is_active,shop_visible,category,categories) VALUES('BPC-10MG','BPC-157 (10 mg)','bpc-157',49,9,1,1,'Regeneration & Healing','[\"Regeneration & Heilung\"]')");
+ for(const [query,sku] of [['reta10','TRIPLE-10MG'],['3g10','TRIPLE-10MG'],['bpc15710mg','BPC-10MG'],['Tirzpeatide 10mg','TIRZE-10MG']]){
+  const found=await caller().catalog({query,form:'vial'});assert.deepEqual(found.candidates.map((c:any)=>c.sku),[sku]);assert.equal(found.candidates[0].type,'peptide');
+ }
+ const before=await counts();const quoted=await caller().quote(request({items:[{sku:'TRIPLE-10MG',quantity:1,form:'vial'},{sku:'BPC-10MG',quantity:1,form:'vial'}]}));assert.equal(quoted.preview.items[0].type,'peptide');assert.deepEqual(await counts(),before);
+});
 test('quote does not allocate sequences, customers, orders, stock, receipt, tasks or audit; supports canonical cents/manual caps',async()=>{
  const before=await counts();const q=await caller().quote(request({discount:{mode:'percent',value:12.5}}));assert.equal(q.preview.subtotal,51.1);assert.equal(q.preview.discount,6.39);assert.equal(q.preview.shipping,15);assert.equal(q.preview.total,59.71);assert.deepEqual(await counts(),before);
  const capped=await caller().quote(request({discount:{mode:'amount',value:999}}));assert.equal(capped.preview.discount,51.1);assert.equal(capped.preview.total,15);assert.deepEqual(await counts(),before);
@@ -381,6 +398,17 @@ test('unknown inventory is other, accessories cannot trigger false nasal/Plug&Pl
  assert.deepEqual(service.screenshotCatalogProjection([base]).map((c:any)=>[c.form,c.type]),[['other','other']]);
  const accessory={...base,sku:'EMPTY',name:'Leere Plug&Play Patrone Nasensprayflasche',shopProductId:'empty',category:'Zubehör'};const c=service.screenshotCatalogProjection([accessory]);assert.equal(c.length,1);assert.equal(c[0].form,'other');assert.equal(c[0].mandatoryCold,false);assert.equal(c[0].isPlugPlay,false);assert.equal(c[0].isNasalSpray,false);
  const conflicting={...base,sku:'BEAUTY',name:'Retinal cosmetic',category:'Vials',categories:['369 BeautyLine']};assert.deepEqual(service.screenshotCatalogProjection([conflicting]).map((c:any)=>[c.form,c.type]),[['other','cosmetic']]);
+});
+
+test('research category allow-list preserves explicit cosmetic/accessory/tablet/bundle exclusions',()=>{
+ const base={id:100,sku:'RESEARCH-10MG',name:'Research Molecule (10 mg)',shopProductId:'research-molecule',sellingPrice:'60',salePrice:null,stock:10,isActive:1,shopVisible:1,publishedAt:null,variants:[]};
+ for(const category of ['GLP-1','Regeneration & Healing','Regeneration & Heilung','Mitochondria & Cell Energy','Cognitive & Neuroprotective','Melanocortin & Sexual Health','Metabolisch & Körperkomposition','Immune','Longevity & Antioxidant','Longevity & Mitochondrien','Bio-Regulatoren','Growth Hormone']){
+  const projected=service.screenshotCatalogProjection([{...base,category}]);assert(projected.some((c:any)=>c.form==='vial'),category);assert(projected.every((c:any)=>c.defaultForm==='vial'&&c.type==='peptide'),category);
+ }
+ for(const category of ['369 BeautyLine','Zubehör','Forscher-Bundles','Kapseln / Tabletten','Kapseln','Tabletten']){
+  assert.deepEqual(service.screenshotCatalogProjection([{...base,category,categories:['GLP-1']}]).map((c:any)=>c.form),['other'],category);
+ }
+ for(const name of ['Cosmetic Serum','Retinal','Kapseln','Tabletten','Leere Patrone','BAC-Wasser'])assert.deepEqual(service.screenshotCatalogProjection([{...base,name,category:'GLP-1'}]).map((c:any)=>c.form),['other'],name);
 });
 
 // New-sale policy regressions share ONLY this dedicated Unix PostgreSQL fixture.

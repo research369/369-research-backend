@@ -30,6 +30,12 @@ export type ScreenshotCandidate = {
 const key = (v: unknown) => String(v ?? '').trim().toLowerCase();
 const strength = (v: unknown) => key(v).replace(/,/g, '.').replace(/\s+/g, '');
 function dosage(a: any) { return String(a.name).match(/\((\d+(?:[.,]\d+)?\s*(?:mg|mcg|iu|ml))\)\s*$/i)?.[1] ?? String(a.name).match(/\b(\d+(?:[.,]\d+)?\s*(?:mg|mcg|iu|ml))\s*$/i)?.[1] ?? ''; }
+// Existing shop research families predate the explicit "Vials" category.
+// This is a positive category allow-list, not a fallback for unknown products.
+const researchVialCategories = new Set(['glp-1', 'regeneration & healing', 'regeneration & heilung',
+  'mitochondria & cell energy', 'cognitive & neuroprotective', 'melanocortin & sexual health',
+  'metabolisch & körperkomposition', 'immune', 'longevity & antioxidant',
+  'longevity & mitochondrien', 'bio-regulatoren', 'growth hormone']);
 function physicalForm(a: any): ScreenshotForm {
   const [trusted] = resolveTrustedColdShippingItems([{ name: a.name, shopProductId: a.sku, isPlugPlay:false,isNasalSpray:false,isNasalDiySet:false }], [a]);
   if (trusted.isPlugPlay) return 'plug_play';
@@ -38,7 +44,7 @@ function physicalForm(a: any): ScreenshotForm {
   const includedVial=[a.sku,a.shopProductId].some(id=>screenshotInventoryPolicy.includedVial.includes(key(id)));
   if (categories.some(c=>['369 beautyline','zubehör','fertigpens','forscherpens','tabletten','kapseln / tabletten','kapseln'].includes(c)
     || (c==='forscher-bundles'&&!includedVial)) || key(a.category)==='nasensprays') return 'other';
-  if (categories.some(c => /^(vials?|peptide.*)$/.test(c)) && !/kosmetik|cosmetic|serum|retinal|kapsel|tablett|cartridge|patrone|fertigpen|forscherpen|bac[\s-]*(wasser|water)/i.test(a.name)) return 'vial';
+  if (categories.some(c => /^(vials?|peptide.*)$/.test(c) || researchVialCategories.has(c)) && !/kosmetik|cosmetic|serum|retinal|kapsel|tablett|cartridge|patrone|fertigpen|forscherpen|bac[\s-]*(wasser|water)/i.test(a.name)) return 'vial';
   // The canonical helper has exactly one approved category exception. Unknown
   // accessories/products must not become vials merely because they are not excluded.
   return includedVial ? 'vial' : 'other';
@@ -66,7 +72,9 @@ export function screenshotCatalogProjection(rows: any[]): ScreenshotCandidate[] 
   const duplicateSkus = new Set<string>(), seen = new Set<string>();
   for (const a of rows) { const k = key(a.sku); if (seen.has(k)) duplicateSkus.add(k); seen.add(k); }
   const result = new Map<string, ScreenshotCandidate>(), ambiguous = new Set<string>();
-  const published = rows.filter(a => a.isActive === 1 && a.shopVisible === 1 && a.publishedAt && Number(a.sellingPrice) > 0
+  // Match articleRouter.shopProducts/shopArticle: legacy public rows need no
+  // publishedAt timestamp. Keep all existing price/draft/composition guards.
+  const published = rows.filter(a => a.isActive === 1 && a.shopVisible === 1 && Number(a.sellingPrice) > 0
     && !isReadyNasalArticle(a)
     && !/\[draft\]|price[_ -]?open|open[_ -]?price/i.test([a.name, a.notes, JSON.stringify(a.description ?? {})].join(' '))
     && !(a.description as any)?.draftMeta

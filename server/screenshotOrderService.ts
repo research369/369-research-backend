@@ -20,13 +20,12 @@ import { assertNoActiveCheckoutBlock } from './customerOrderBlockService.js';
 import { projectDiscountRules } from './guardianDiscounts.js';
 import { resolveTrustedColdShippingItems } from './coldShippingCatalog.js';
 import { screenshotCatalogProjection, screenshotSelection, screenshotInventoryPolicy } from './screenshotOrderInventory.js';
+import { rankScreenshotCatalog } from './screenshotCatalogSearch.js';
 export { screenshotCatalogProjection } from './screenshotOrderInventory.js';
 
 const revisions=new Map<string,{revision:string;expiresAt:number}>();
 const email=(v:unknown)=>String(v??'').trim().toLowerCase();
 const phone=(v:unknown)=>normalizeWhatsappContactPhone(String(v??''));
-const norm=(v:unknown)=>String(v??'').toLowerCase().replace(/retatrutid[e]?|r3ta|\breta\b|triple\s*g/g,'3g').replace(/\b(tierze|tirze)\b/g,'tirzepatide').replace(/[^a-z0-9äöüß]+/g,' ').trim();
-const strength=(v:unknown)=>String(v??'').toLowerCase().replace(/,/g,'.').replace(/\s+/g,'').trim();
 // Customer search must not use product aliases or treat names as identity.
 const customerSearchText=(v:unknown)=>String(v??'').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g,'').replace(/ı/g,'i').replace(/ß/g,'ss').replace(/[^a-z0-9]+/g,' ').trim();
 const customerName=(c:any)=>[c.name,c.firstName,c.lastName].filter(Boolean).join(' ');
@@ -78,7 +77,12 @@ export async function lookupScreenshotCustomers(input:{phone?:string;email?:stri
   const suggestions=predicates.length?await db.select().from(customers).where(sql`(${sql.join(predicates,sql` OR `)})`).orderBy(customers.id).limit(20):[];
   return screenshotCustomerResolution([...new Map([...contacts,...suggestions].map(c=>[c.id,c])).values()],input);
 });}
-export async function lookupScreenshotCatalog(input:any){return withReadOnlyDatabase(async()=>{const db=await getDb();if(!db)throw Error('DATABASE_UNAVAILABLE');const words=norm(input.query).split(' ').filter(Boolean);const candidates=screenshotCatalogProjection(await db.select().from(articles)).filter(c=>c.available&&words.every(w=>norm(c.name+' '+c.sku+' '+c.shopProductId).includes(w))&&(!input.strength||strength(c.dosage)===strength(input.strength))&&(!input.form||c.form===input.form)).slice(0,100).map(({articleId,parentId,dependencyIds,componentLines,stockDemands,...c})=>({...c,stockDemands:stockDemands.map(({articleId,...d})=>d)}));return {candidates};});}
+export async function lookupScreenshotCatalog(input:any){return withReadOnlyDatabase(async()=>{
+  const db=await getDb();if(!db)throw Error('DATABASE_UNAVAILABLE');
+  const candidates=rankScreenshotCatalog(screenshotCatalogProjection(await db.select().from(articles)),input)
+    .map(({articleId,parentId,dependencyIds,componentLines,stockDemands,...c})=>({...c,stockDemands:stockDemands.map(({articleId,...d})=>d)}));
+  return {candidates};
+});}
 async function source(db:any,request:ScreenshotQuoteInput){
   const validatedCustomer=screenshotCustomerSchema.parse(request.customer);
   const arts=await db.select().from(articles);const profiles=await screenshotContactRows(db,validatedCustomer);
