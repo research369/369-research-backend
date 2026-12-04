@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
 import pg from 'pg';
+import express from 'express';
+import jwt from 'jsonwebtoken';
+import {once} from 'node:events';
+import {createRppCreditRouter,RPP_CREDIT_AUDIENCE} from './rppCreditRouter.js';
 import {applyRppCredit,quoteRppCredit,readRppCreditReceipt} from './rppCreditService.js';
 import {readRppOrderSource} from './rppOrderSource.js';
 if(!process.env.RPP_CREDIT_TEST_SOCKET?.startsWith('/tmp/rpp-credit-test-'))throw Error('Use isolated credit runner');
@@ -70,5 +74,21 @@ test('isolated WaWi RPP tender uses immutable terminal receipts and existing ser
   await assert.rejects(pool.query("UPDATE orders SET discount=0,total=108 WHERE order_id='ordinary'"),/REVIEW_REQUIRED/);
   await assert.rejects(pool.query("UPDATE rpp_credit_receipts SET state='REJECTED'"),/append-only/);
   await assert.rejects(pool.query("UPDATE orders SET rpp_credit_used_cents=1 WHERE order_id='foreign'"),/EVIDENCE_REQUIRED/);
+ });
+ await t.test('HTTP route requires server bearer, exact assertion audience and operation, no browser IDs',async()=>{
+  const bearer='a'.repeat(64),signing='b'.repeat(64),env={RPP_CREDIT_REDEMPTION:'on',RPP_WAWI_READ_SECRET:bearer,RPP_WAWI_ASSERTION_SECRET:signing};
+  const app=express();app.use(express.json({limit:'6kb'}));app.use('/credit',createRppCreditRouter({env,getPool:async()=>pool as any,ensureSchema:async()=>{}}));
+  const server=app.listen(0,'127.0.0.1');await once(server,'listening');const address=server.address();if(!address||typeof address==='string')throw Error('Missing fixture address');
+  const url=`http://127.0.0.1:${address.port}/credit/quote`,now=Math.floor(Date.now()/1000),claims={iss:'369-rpp',aud:RPP_CREDIT_AUDIENCE,sub:'rpp-credit-v1',store_key:'369research',partner_id:partner,iat:now,exp:now+60,op:'quote',email:'synthetic@example.invalid',email_verified_at:now-1,order_id:'foreign'};
+  const post=(payload:any,headers:any={})=>fetch(url,{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+bearer,...headers},body:JSON.stringify(payload)});
+  const body={assertion:jwt.sign(claims,signing,{algorithm:'HS256'})};
+  try{
+   assert.equal((await post(body,{Authorization:'Bearer wrong'})).status,401);
+   assert.equal((await post(body,{Origin:'https://shop.example.invalid'})).status,403);
+   assert.equal((await post({...body,customerId:'42'})).status,401);
+   assert.equal((await post({assertion:jwt.sign({...claims,aud:'369-wawi-rpp-read'},signing)})).status,401);
+   assert.equal((await post(body)).status,200);
+   env.RPP_CREDIT_REDEMPTION='off';assert.equal((await post(body)).status,503);
+  }finally{await new Promise<void>((resolve,reject)=>server.close(e=>e?reject(e):resolve()));}
  });
 });
