@@ -43,7 +43,7 @@ async function previewSkuBarcodeBulk(caller: Caller, input: unknown): Promise<un
     // instanceof identity is not stable. Read only the public code/message shape.
     const failure = error as { code?: unknown; message?: unknown } | null;
     if (failure?.code === "CONFLICT" && typeof failure.message === "string") {
-      const gate = /SKU_BULK_GATE:([A-Z0-9_.:, -]+)/.exec(failure.message)?.[1];
+      const gate = /SKU_BULK_GATE:([A-Za-z0-9_.:, -]+)/.exec(failure.message)?.[1];
       if (gate) return { previewBlocked: true, gate };
       if (failure.message.includes("SKU_BULK_TRANSACTION_ABORTED:SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR"))
         return { previewBlocked: true, gate: "TRANSACTION_ABORTED_SCHEMA_LOCK_TIMEOUT_OR_DATABASE_ERROR" };
