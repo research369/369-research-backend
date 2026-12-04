@@ -20,6 +20,10 @@ test('discount values cent exact, no hidden fields or browser price overrides',(
  assert(!screenshotDiscountSchema.safeParse({mode:'none',code:'HIDDEN'}).success);
  const input={draftId:randomUUID(),customer:{firstName:'Test',lastName:'Person',phone:'+4915112345678',street:'Test',houseNumber:'1',zip:'1010',city:'Wien',country:'AT',deliveryType:'home'},items:[{sku:'TEST',quantity:1}],discount:{mode:'none'},customerConfirmed:true};
  assert(screenshotQuoteInputSchema.safeParse(input).success);
+ assert.equal(screenshotQuoteInputSchema.parse(input).freeShippingRequested??false,false);
+ for(const freeShippingRequested of [false,true])assert.equal(screenshotQuoteInputSchema.parse({...input,freeShippingRequested}).freeShippingRequested,freeShippingRequested);
+ for(const freeShippingRequested of ['true',1,null])assert(!screenshotQuoteInputSchema.safeParse({...input,freeShippingRequested}).success);
+ assert.notEqual(screenshotHash({...input,freeShippingRequested:false}),screenshotHash({...input,freeShippingRequested:true}));
  assert(!screenshotQuoteInputSchema.safeParse({...input,price:1}).success);
  assert(!screenshotQuoteInputSchema.safeParse({...input,existingCustomerId:1}).success);
  assert(!screenshotQuoteInputSchema.safeParse({...input,customerConfirmed:false}).success);

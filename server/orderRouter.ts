@@ -236,6 +236,8 @@ const createOrderSchema = z.object({
   coldShippingRequested: z.boolean().optional(),
   // Effective only for authenticated manual WaWi sales. Public requests cannot grant free shipping.
   freeBaseShippingRequested: z.boolean().optional(),
+  // Separate, explicit admin waiver of ALL shipping fees. Omission means false.
+  freeShippingRequested: z.boolean().optional(),
   total: z.number(),
   paymentMethod: z.enum(["bunq", "creditCard", "wise", "SEPA", "Bar", "Kreditkarte", "PayPal", "Crypto", "Guthaben", "Sonstige"]),
   date: z.string(),
@@ -327,6 +329,8 @@ export const orderRouter = router({
 
       const isRequestedWawiManualSale = input.orderSource === "wawi_manual";
       const isAuthenticatedWawiManualSale = isRequestedWawiManualSale && Boolean(ctx.user);
+      const freeShippingApplied = isAuthenticatedWawiManualSale
+        && ctx.user?.role === "admin" && input.freeShippingRequested === true;
       // Existing manual pickup is shipment-free; a public label cannot opt out of shipping.
       const isAuthenticatedWawiPickup = isAuthenticatedWawiManualSale
         && input.shippingCountry.trim().toLowerCase() === "abholung";
@@ -778,6 +782,13 @@ export const orderRouter = router({
         input.shippingCountry = resolveShippingRegion(input.customer.country);
       }
 
+      // Waive fees only, never the physical cold service or its destination guard
+      // above. Public/shop and non-admin manual requests cannot activate this.
+      if (freeShippingApplied) {
+        input.shipping = 0;
+        input.shippingCountry = resolveShippingRegion(input.customer.country);
+      }
+
       if (isAuthenticatedWawiPickup) {
         input.shipping = 0;
         input.shippingCountry = "Abholung";
@@ -899,6 +910,7 @@ export const orderRouter = router({
           coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
         });
         input.shippingCountry = resolveShippingRegion(input.customer.country);
+        if (freeShippingApplied) input.shipping = 0;
         const authoritative = calculateAuthoritativeKwkOrder({
           subtotal: input.subtotal,
           shipping: input.shipping,

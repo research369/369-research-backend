@@ -19,5 +19,6 @@ trap cleanup EXIT
 ./node_modules/.bin/tsx scripts/export-ledger-test-schema.ts "$TEST_ROOT/schema.sql"
 "$PG_BIN/psql" -h "$TEST_ROOT/socket" -p 55464 -U screenshot_local -d screenshot_local -v ON_ERROR_STOP=1 -f "$TEST_ROOT/schema.sql" >/dev/null
 export SCREENSHOT_TEST_PG_SOCKET="$TEST_ROOT/socket"
+env -u FORGE_API_KEY node --experimental-test-module-mocks --import tsx --test server/screenshotOrderText.test.ts server/screenshotOrderExtraction.test.ts
 ./node_modules/.bin/tsx --test server/nasalSalesPolicy.test.ts
 ./node_modules/.bin/tsx --test server/screenshotCatalogSearch.test.ts server/screenshotOrderContract.test.ts server/screenshotOrderService.test.ts

@@ -34,7 +34,9 @@ export const screenshotQuoteInputSchema = z.object({
   draftId:z.string().uuid(), existingCustomerId:z.number().int().positive().optional(), existingCustomerReviewed:z.boolean().optional(),
   customer:screenshotCustomerSchema,
   items:z.array(z.object({sku:text(50),quantity:z.number().int().min(1).max(100),form:z.enum(['vial','plug_play','nasal','other']).optional()}).strict()).min(1).max(30),
-  discount:screenshotDiscountSchema, coldShippingRequested:z.boolean().optional(), freeBaseShippingRequested:z.boolean().optional(), internalNote:z.string().trim().max(1000).optional(),
+  discount:screenshotDiscountSchema, coldShippingRequested:z.boolean().optional(), freeBaseShippingRequested:z.boolean().optional(),
+  // Explicit admin-only fee waiver, including cooling; omission means false.
+  freeShippingRequested:z.boolean().optional(), internalNote:z.string().trim().max(1000).optional(),
   customerConfirmed:z.literal(true), addressWarningConfirmed:z.boolean().optional(),
 }).strict().superRefine((v,c)=>{
   if(new Set(v.items.map(i=>JSON.stringify([i.sku.toLowerCase(),i.form??'default']))).size!==v.items.length)c.addIssue({code:'custom',message:'DUPLICATE_SKU_FORM'});

@@ -5,8 +5,9 @@ import {realpathSync} from 'node:fs';
 import {Socket} from 'node:net';
 import pg from 'pg';
 const socket=process.env.SCREENSHOT_TEST_PG_SOCKET;
-if(!socket||!/^\/tmp\/369-screenshot-order\.[A-Za-z0-9]+\/socket$/.test(socket)||realpathSync(socket)!==socket||process.env.DATABASE_URL||process.env.RAILWAY_DB_URL||process.env.DOTENV_CONFIG_PATH!=='/dev/null'||process.env.SCREENSHOT_TEST_SANITIZED!=='1')throw Error('DEDICATED_UNIX_ONLY_FIXTURE_REQUIRED');
-const pool=new pg.Pool({host:socket,port:55464,user:'screenshot_local',database:'screenshot_local',max:12});
+const port=Number(process.env.SCREENSHOT_TEST_PG_PORT??55464);
+if(!socket||!/^\/tmp\/369-screenshot-order\.[A-Za-z0-9]+\/socket$/.test(socket)||![55464,55466].includes(port)||realpathSync(socket)!==socket||process.env.DATABASE_URL||process.env.RAILWAY_DB_URL||process.env.DOTENV_CONFIG_PATH!=='/dev/null'||process.env.SCREENSHOT_TEST_SANITIZED!=='1')throw Error('DEDICATED_UNIX_ONLY_FIXTURE_REQUIRED');
+const pool=new pg.Pool({host:socket,port,user:'screenshot_local',database:'screenshot_local',max:12});
 let app:any,service:any,contract:any,network=0,blockedSockets=0;
 const actor={id:1,username:'local-screenshot-admin',name:'Local',email:null,role:'admin'};
 const ctx=(user:any=actor)=>({req:{headers:{}},res:{setHeader:()=>{}},user});
@@ -19,9 +20,9 @@ const rejected=(reason:string)=>(e:any)=>conflict(e)&&e.message.startsWith(`${re
 const unknown=(e:any)=>e.code==='INTERNAL_SERVER_ERROR'&&e.message==='BOOKING_OUTCOME_UNKNOWN: Das Buchungsergebnis ist nicht eindeutig bestätigt. Bitte ausschließlich den Status der ursprünglichen Bestellung prüfen.';
 before(async()=>{
  mock.method(globalThis,'fetch',async()=>{network++;throw Error('NETWORK_FORBIDDEN');});
- const connect=Socket.prototype.connect;mock.method(Socket.prototype,'connect',function(this:Socket,...args:any[]){const a=Array.isArray(args[0])?args[0][0]:args[0];const p=typeof a==='string'?a:a?.path;if(p!==`${socket}/.s.PGSQL.55464`){blockedSockets++;throw Error('NON_FIXTURE_SOCKET_FORBIDDEN');}return Reflect.apply(connect,this,args);} as any);
+ const connect=Socket.prototype.connect;mock.method(Socket.prototype,'connect',function(this:Socket,...args:any[]){const a=Array.isArray(args[0])?args[0][0]:args[0];const p=typeof a==='string'?a:a?.path;if(p!==`${socket}/.s.PGSQL.${port}`){blockedSockets++;throw Error('NON_FIXTURE_SOCKET_FORBIDDEN');}return Reflect.apply(connect,this,args);} as any);
  const {ENV}=await import('./env.js');for(const k of Object.keys(ENV))if(/key|password|secret/i.test(k))(ENV as any)[k]='';
- const {closeDb}=await import('./db.js');await closeDb();ENV.databaseUrl=`postgresql://screenshot_local@localhost:55464/screenshot_local?host=${encodeURIComponent(socket!)}`;
+ const {closeDb}=await import('./db.js');await closeDb();ENV.databaseUrl=`postgresql://screenshot_local@localhost:${port}/screenshot_local?host=${encodeURIComponent(socket!)}`;
  await (await import('./priorityOrderIntegrity.js')).ensurePriorityOrderIntegritySchema();
  await (await import('./customerOrderBlockService.js')).ensureCustomerOrderBlockSchema();
  await (await import('./adminChangeLogService.js')).ensureAdminChangeLogSchema();
@@ -52,7 +53,7 @@ beforeEach(async()=>{
  INSERT INTO shop_settings(key,value) VALUES('bank_transfer_payment_instructions','{"enabled":true,"checkoutLabelDe":"Wise","checkoutLabelEn":"Wise","checkoutHintDe":"Wise","checkoutHintEn":"Wise","accounts":[{"id":"wise","labelDe":"Wise","labelEn":"Wise","accountHolder":"Synthetic Holder","iban":"DE00000000000000000000","bic":"SYNTHETIC"}]}');
  INSERT INTO communication_templates(template_key,channel,language,title,body_template) VALUES('order_confirmation','whatsapp','de','Local Order','Hallo {{firstName}}, Bestellung {{orderId}}\n{{items}}\nGesamt {{total}}\n{{paymentDetails}}');`);
 });
-after(async()=>{try{assert.equal(network,0);assert.equal(blockedSockets,0);console.log(`Screenshot isolation: HTTP=${network}; non-fixture sockets=${blockedSockets}; unix-only port 55464.`);}finally{await (await import('./db.js')).closeDb();(await import('./env.js')).ENV.databaseUrl='';await pool.end();mock.restoreAll();}});
+after(async()=>{try{assert.equal(network,0);assert.equal(blockedSockets,0);console.log(`Screenshot isolation: HTTP=${network}; non-fixture sockets=${blockedSockets}; unix-only port ${port}.`);}finally{await (await import('./db.js')).closeDb();(await import('./env.js')).ENV.databaseUrl='';await pool.end();mock.restoreAll();}});
 test('anonymous and wrong roles denied; secret unavailable only disables quote, not manual lookup',async()=>{
  await assert.rejects(caller(null).customers({name:'Test'}),(e:any)=>e.code==='UNAUTHORIZED');
  for(const role of ['packing','product_manager','user'])await assert.rejects(caller({...actor,role}).quote(request()),(e:any)=>e.code==='FORBIDDEN');
@@ -455,4 +456,100 @@ test('public read-only checkout preview uses authoritative sale+existing DIY sur
  const input={...manualInput(lines),orderSource:'shop'};const out=await withReadOnlyDatabase(()=>orderRouter.createCaller({...ctx(null),operationsPreview:{}} as any).create(input as any));assert('operationsPreview' in out);assert.equal(out.operationsPreview.items.find((i:any)=>i.shopProductId==='SEMAX-10MG')!.price,57);assert.equal(out.operationsPreview.subtotal,139.55);assert(!out.operationsPreview.items.some((i:any)=>i.shopProductId==='bac-wasser-3ml'));assert.deepEqual(await counts(),before);
  await pool.query("UPDATE articles SET selling_price=55,variants='[{\"label\":\"10 mg\",\"sku\":\"TRIPLE-10MG\",\"inventoryArticleId\":1,\"price\":55}]' WHERE sku='TRIPLE-10MG'");
  const mixed=await withReadOnlyDatabase(()=>orderRouter.createCaller({...ctx(null),operationsPreview:{}} as any).create(input as any));assert('operationsPreview' in mixed);assert.equal(mixed.operationsPreview.items.filter((i:any)=>i.shopProductId==='bac-wasser-3ml').length,1);assert.equal(mixed.operationsPreview.items.find((i:any)=>i.shopProductId==='bac-wasser-3ml')!.quantity,1);assert.deepEqual(await counts(),before);
+});
+
+// Full fee waiver is deliberately separate from existing free-base policy.
+test('admin complete shipping waiver: DE/EU/CH mandatory ready/option and optional cold quote equals persisted totals; base-only stays 7',async()=>{
+ await fullCatalogFixture();await pool.query('UPDATE articles SET stock=100');
+ const countries=[{country:'DE',zip:'10115',city:'Berlin',base:8},{country:'AT',zip:'1010',city:'Wien',base:15},{country:'CH',zip:'8000',city:'Zürich',base:18}];
+ const forms=[{sku:'READY-10',mandatory:true,requested:false},{sku:'TRIPLE-10MG',form:'plug_play',mandatory:true,requested:false},{sku:'SERUM',mandatory:false,requested:true},{sku:'NEEDLES',mandatory:false,requested:false}];
+ let booked=0;
+ for(const destination of countries)for(const selection of forms)for(const mode of ['normal','base','all']){
+  const {base,...address}=destination;const cold=selection.mandatory||selection.requested;
+  const r=request({customer:{...request().customer,...address},items:[{sku:selection.sku,quantity:1,...(selection.form?{form:selection.form}:{})}],coldShippingRequested:selection.requested,freeBaseShippingRequested:mode==='base',...(mode==='all'?{freeShippingRequested:true}:{})});
+  const {audit:beforeAudit,...before}=await counts(),q=await caller().quote(r);const {audit:afterAudit,...afterQuote}=await counts();assert.deepEqual(afterQuote,before);assert(afterAudit>=beforeAudit);
+  assert.equal(q.preview.freeShippingRequested,mode==='all');assert.equal(q.preview.freeShippingApplied,mode==='all');
+  assert.equal(q.preview.freeBaseShippingRequested,mode==='base');assert.equal(q.preview.freeBaseShippingApplied,mode!=='normal');
+  assert.equal(q.preview.shippingBase,mode==='normal'?base:0);assert.equal(q.preview.coldShippingSurcharge,cold&&mode!=='all'?7:0);
+  assert.equal(q.preview.shipping,(mode==='normal'?base:0)+(cold&&mode!=='all'?7:0));
+  assert.equal(q.preview.coldShippingMandatory,selection.mandatory);assert.equal(q.preview.coldShippingRequested,selection.requested);assert.equal(q.preview.coldShippingActive,cold);
+  assert.equal(q.preview.total,Math.round((q.preview.subtotal-q.preview.discount+q.preview.shipping)*100)/100);
+  const envelope=contract.verifyScreenshotQuote(q.quoteToken,actor.id);assert.equal(envelope.canonicalInput.freeShippingRequested,mode==='all');assert.equal(envelope.request.freeShippingRequested??false,mode==='all');
+  const out=await caller().execute({quoteToken:q.quoteToken,confirmed:true});booked++;
+  const stored=(await pool.query('SELECT shipping,subtotal,discount,total,internal_note FROM orders WHERE order_id=$1',[out.orderId])).rows[0];
+  for(const field of ['shipping','subtotal','discount','total'])assert.equal(Number(stored[field]),q.preview[field],`${address.country}/${selection.sku}/${mode}/${field}`);
+  if(cold)assert.match(stored.internal_note,/Kühlversand aktiv/);
+  const result=await caller().result({draftId:r.draftId});assert.equal(Number(result.order.shipping),q.preview.shipping);assert.equal(Number(result.order.total),q.preview.total);
+  const after=await counts(),stockAfter=await stocks();assert.equal((await caller().execute({quoteToken:q.quoteToken,confirmed:true})).orderId,out.orderId);assert.equal((await counts()).orders,after.orders);assert.equal((await counts()).stockHistory,after.stockHistory);assert.deepEqual(await stocks(),stockAfter);
+ }
+ assert.equal(await count('orders'),booked);assert.equal(await count('priority_checkout_receipts'),booked);assert.equal(await count('stock_history'),booked);
+});
+test('complete waiver concurrent execution exactly once; request/canonical hashes, replacement and signature bind full flag',async()=>{
+ await fullCatalogFixture();const r=request({items:[{sku:'TRIPLE-10MG',quantity:1,form:'plug_play'}],freeShippingRequested:true}),q=await caller().quote(r);
+ const initial=contract.verifyScreenshotQuote(q.quoteToken,actor.id);
+ for(const target of ['request','canonicalInput']){
+  const changed=structuredClone(initial);changed[target].freeShippingRequested=false;
+  await assert.rejects(caller().execute({quoteToken:contract.signScreenshotQuote(changed),confirmed:true}),rejected('QUOTE_CHANGED'));
+  assert.equal(await count('orders'),0);assert.equal(await count('stock_history'),0);assert.equal(await count('priority_checkout_receipts'),0);
+ }
+ const [payload,signature]=q.quoteToken.split('.');const tampered=JSON.parse(Buffer.from(payload,'base64url').toString('utf8'));tampered.canonicalInput.freeShippingRequested=false;
+ await assert.rejects(caller().execute({quoteToken:Buffer.from(JSON.stringify(tampered)).toString('base64url')+'.'+signature,confirmed:true}),rejected('QUOTE_INVALID'));
+ const paid=await caller().quote({...r,freeShippingRequested:false});assert.equal(paid.preview.shipping,22);assert.notEqual(contract.verifyScreenshotQuote(paid.quoteToken,actor.id).expectedHash,initial.expectedHash);assert.notEqual(contract.verifyScreenshotQuote(paid.quoteToken,actor.id).sourceHash,initial.sourceHash);
+ await assert.rejects(caller().execute({quoteToken:q.quoteToken,confirmed:true}),rejected('QUOTE_REPLACED'));
+ const current=await caller().quote(r);const [a,b]=await Promise.all([caller().execute({quoteToken:current.quoteToken,confirmed:true}),caller().execute({quoteToken:current.quoteToken,confirmed:true})]);assert.equal(a.orderId,b.orderId);
+ assert.equal(await count('orders'),1);assert.equal(await count('stock_history'),1);assert.equal(await count('priority_checkout_receipts'),1);assert.equal((await stocks())['TRIPLE-10MG'],19);
+ const saved=(await pool.query('SELECT shipping,total FROM orders WHERE order_id=$1',[a.orderId])).rows[0];assert.equal(Number(saved.shipping),0);assert.equal(Number(saved.total),current.preview.total);
+});
+test('full shipping waiver never bypasses mandatory or selected cold island exclusions, including execute destination guard',async()=>{
+ await fullCatalogFixture();const before=await counts();
+ for(const customer of [{country:'DE',zip:'25980',city:'Westerland'},{country:'IE',zip:'D01',city:'Dublin'}])for(const items of [[{sku:'READY-10',quantity:1}],[{sku:'TRIPLE-10MG',quantity:1,form:'plug_play'}],[{sku:'SERUM',quantity:1}]]){
+  await assert.rejects(caller().quote(request({customer:{...request().customer,...customer},items,freeShippingRequested:true,coldShippingRequested:items[0].sku==='SERUM'})),rejected('KUEHLVERSAND_INSEL_AUSGESCHLOSSEN'));
+ }
+ assert.deepEqual(await counts(),before);
+ const q=await caller().quote(request({items:[{sku:'READY-10',quantity:1}],freeShippingRequested:true}));
+ const changed=contract.verifyScreenshotQuote(q.quoteToken,actor.id);changed.canonicalInput.customer={...changed.canonicalInput.customer,country:'IE',zip:'D01',city:'Dublin'};
+ await assert.rejects(caller().execute({quoteToken:contract.signScreenshotQuote(changed),confirmed:true}),rejected('KUEHLVERSAND_INSEL_AUSGESCHLOSSEN'));assert.equal(await count('orders'),0);
+ const ordinary=await caller().quote(request({customer:{...request().customer,country:'IE',zip:'D01',city:'Dublin'},items:[{sku:'SERUM',quantity:1}],freeShippingRequested:true}));assert.equal(ordinary.preview.shipping,0);assert.equal(ordinary.preview.coldShippingActive,false);
+});
+test('direct canonical manual admin supports full waiver; public shop, admin shop and packing cannot grant it; idempotency binds flag',async()=>{
+ await fullCatalogFixture();const {orderRouter}=await import('./orderRouter.js');const {withReadOnlyDatabase}=await import('./db.js');
+ const items=[{name:'Serum',shopProductId:'SERUM',quantity:1,price:10,type:'cosmetic'}];
+ const base={...manualInput(items),freeShippingRequested:true,coldShippingRequested:true,shipping:15,total:25};
+ const preview=async(input:any,user:any)=>(await withReadOnlyDatabase(()=>orderRouter.createCaller({...ctx(user),operationsPreview:{}} as any).create(input))).operationsPreview;
+ for(const user of [null,{...actor,role:'user'},actor])for(const coldShippingRequested of [false,true]){
+  const input={...base,orderSource:'shop',shipping:0,total:10,coldShippingRequested};
+  const supplied=await preview(input,user);const control=await preview({...input,freeShippingRequested:false},user);
+  assert.equal(supplied.shipping,coldShippingRequested?22:15);assert.equal(supplied.shipping,control.shipping);assert.equal(supplied.total,control.total);
+ }
+ const packing=await preview(base,{...actor,role:'packing'});assert.equal(packing.shipping,22);assert.equal(packing.total,32);
+ await assert.rejects(preview(base,null),(e:any)=>e.code==='UNAUTHORIZED');await assert.rejects(preview(base,{...actor,role:'user'}),(e:any)=>e.code==='FORBIDDEN');
+ for(const coldShippingRequested of [false,true]){const admin=await preview({...base,coldShippingRequested},actor);assert.equal(admin.shipping,0);assert.equal(admin.total,10);}
+ const key=contract.screenshotHash({local:'full-waiver-direct-key'});const input={...base,checkoutIdempotencyKey:key};
+ const direct=orderRouter.createCaller(ctx() as any);const out=await direct.create(input as any);assert('orderId' in out);const saved=(await pool.query('SELECT shipping,total,internal_note FROM orders WHERE order_id=$1',[out.orderId])).rows[0];assert.equal(Number(saved.shipping),0);assert.equal(Number(saved.total),10);assert.match(saved.internal_note,/Kühlversand aktiv/);
+ const stockAfter=await stocks();const repeat=await direct.create(input as any);assert.equal(repeat.orderId,out.orderId);await assert.rejects(direct.create({...input,freeShippingRequested:false} as any),/CHECKOUT_INTENT_CONFLICT/);assert.equal(await count('orders'),1);assert.equal(await count('stock_history'),0);assert.deepEqual(await stocks(),stockAfter);assert.equal(await count('priority_checkout_receipts'),1);
+});
+test('exclusive campaign retains product discount, threshold base benefit and configured cooling for public; only manual admin waives all fees',async()=>{
+ await fullCatalogFixture();const {orderRouter}=await import('./orderRouter.js');const {withReadOnlyDatabase}=await import('./db.js');
+ const campaign={enabled:true,percentage:36.9,startsAt:'2020-01-01T00:00:00.000Z',expiresAt:'2099-01-01T00:00:00.000Z',labelDe:'December',labelEn:'December',freeShippingEnabled:true,freeShippingMinOrder:50,freeShippingRegions:['de','eu','ch'],coldShippingSurcharge:15,exclusiveCampaign:true,freeBacWaterPerPaidVial:true};
+ await pool.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1)",[JSON.stringify(campaign)]);
+ for(const quantity of [1,2]){
+  const r=request({items:[{sku:'TRIPLE-10MG',quantity,form:'plug_play'}],freeShippingRequested:true}),q=await caller().quote(r);assert.equal(q.preview.shipping,0);assert.equal(q.preview.shippingBase,0);assert.equal(q.preview.coldShippingSurcharge,0);assert.equal(q.preview.coldShippingMandatory,true);assert.equal(q.preview.discount,Math.round(q.preview.subtotal*36.9)/100);
+  const control=await caller().quote({...r,draftId:randomUUID(),freeShippingRequested:false});assert.equal(control.preview.shipping,quantity===1?30:15);assert.equal(control.preview.discount,q.preview.discount);assert.equal(control.preview.subtotal,q.preview.subtotal);
+  const out=await caller().execute({quoteToken:q.quoteToken,confirmed:true});const saved=(await pool.query('SELECT shipping,total,discount FROM orders WHERE order_id=$1',[out.orderId])).rows[0];assert.equal(Number(saved.shipping),0);assert.equal(Number(saved.total),q.preview.total);assert.equal(Number(saved.discount),q.preview.discount);
+  const input={...manualInput([{name:'3G',shopProductId:'TRIPLE-10MG',dosage:'10 mg',price:40.55,quantity,type:'peptide',isPlugPlay:true}]),orderSource:'shop',freeShippingRequested:true};
+  const publicCaller=orderRouter.createCaller({...ctx(null),operationsPreview:{}} as any);const supplied:any=await withReadOnlyDatabase(()=>publicCaller.create(input as any));const noFlag:any=await withReadOnlyDatabase(()=>publicCaller.create({...input,freeShippingRequested:false} as any));
+  const {addressValidation:requestedAddress,...requestedPricing}=supplied.operationsPreview;const {addressValidation:controlAddress,...controlPricing}=noFlag.operationsPreview;
+  assert.deepEqual(requestedPricing,controlPricing);assert.equal(requestedAddress.status,controlAddress.status);assert.equal(supplied.operationsPreview.shipping,quantity===1?30:15);
+ }
+ await assert.rejects(caller().quote(request({freeShippingRequested:true,discount:{mode:'percent',value:5}})),rejected('EXCLUSIVE_CAMPAIGN_DISCOUNT_FORBIDDEN'));
+});
+
+test('full waiver preserves promo product terms and both flags; locked config drift rejects even when fees stay zero',async()=>{
+ await fullCatalogFixture();await pool.query("INSERT INTO promo_codes(code,percentage,description) VALUES('NORMAL10',10,'Standard promotion')");
+ const r=request({items:[{sku:'TRIPLE-10MG',quantity:1,form:'plug_play'}],freeBaseShippingRequested:true,freeShippingRequested:true,discount:{mode:'code',code:'NORMAL10'}}),q=await caller().quote(r);
+ const control=await caller().quote({...r,draftId:randomUUID(),freeShippingRequested:false});assert.equal(control.preview.shipping,7);assert.equal(q.preview.shipping,0);assert.equal(q.preview.discount,control.preview.discount);assert.equal(q.preview.subtotal,control.preview.subtotal);assert.equal(q.preview.freeBaseShippingRequested,true);assert.equal(q.preview.freeShippingApplied,true);
+ const query=pg.Client.prototype.query;let changed=false;
+ const patch=mock.method(pg.Client.prototype,'query',async function(this:pg.Client,...args:any[]){const statement=typeof args[0]==='string'?args[0]:args[0]?.text??'';if(!changed&&statement.includes("hashtext('global_automatic_discount')")){changed=true;await pool.query("INSERT INTO shop_settings(key,value) VALUES('cold_shipping_local_fixture','changed')");}return Reflect.apply(query,this,args);} as any);
+ try{await assert.rejects(caller().execute({quoteToken:q.quoteToken,confirmed:true}),rejected('QUOTE_CHANGED'));assert.equal(changed,true);assert.equal(await count('orders'),0);assert.equal(await count('stock_history'),0);assert.equal(await count('priority_checkout_receipts'),0);assert.equal((await pool.query("SELECT current_uses FROM promo_codes WHERE code='NORMAL10'")).rows[0].current_uses,0);}finally{patch.mock.restore();}
+ const fresh=await caller().quote(r);const out=await caller().execute({quoteToken:fresh.quoteToken,confirmed:true});const saved=(await pool.query('SELECT shipping,total,discount FROM orders WHERE order_id=$1',[out.orderId])).rows[0];assert.equal(Number(saved.shipping),0);assert.equal(Number(saved.total),fresh.preview.total);assert.equal(Number(saved.discount),control.preview.discount);assert.equal((await pool.query("SELECT current_uses FROM promo_codes WHERE code='NORMAL10'")).rows[0].current_uses,1);
 });
