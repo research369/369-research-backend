@@ -188,10 +188,11 @@ async function bulkSchema(client: PoolClient): Promise<{ hash: string; tables: s
     JOIN pg_proc p ON p.oid=t.tgfoid WHERE n.nspname='public' AND NOT t.tgisinternal
     AND c.relname IN ('articles','internal_article_barcodes','bundle_items','product_audit_log') ORDER BY c.relname,t.tgname`)).rows;
   for (const t of triggers) {
+    const bodyHash = createHash("sha256").update(t.body.replace(/\s+/g, " ").trim()).digest("hex");
     const known = t.table_name === "articles" && t.tgname === "ops_console_article_guard"
       && /BEFORE UPDATE OR DELETE ON/.test(t.definition) && /FOR EACH ROW/.test(t.definition)
-      && t.tgenabled === "O" && createHash("sha256").update(t.body.replace(/\s+/g, " ").trim()).digest("hex") === OPS_GUARD_BODY;
-    if (!known) bulkFail(`UNREVIEWED_TRIGGER:${t.table_name}:${t.tgname}`);
+      && t.tgenabled === "O" && bodyHash === OPS_GUARD_BODY;
+    if (!known) bulkFail(`UNREVIEWED_TRIGGER:${t.table_name}:${t.tgname}`, [bodyHash]);
   }
   if (!triggers.some(t => t.table_name === "articles" && t.tgname === "ops_console_article_guard"))
     bulkFail("REVIEWED_OPS_VERSION_GUARD_REQUIRED");
