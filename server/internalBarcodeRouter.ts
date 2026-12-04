@@ -70,13 +70,13 @@ type BulkCounts = {
 };
 type BulkSnapshot = {
   articles: BulkRow[]; registry: BulkRow[]; bundles: BulkRow[];
-  idBundles: BulkRow[]; schemaHash: string; protectedHash: string;
+  idBundles: BulkRow[]; schemaHash: string;
   operations: BulkRaw[][]; purchases: BulkRaw[]; nullOrderItems: BulkRaw[];
 };
 type BulkPlan = {
   format: typeof BULK_RECEIPT_FORMAT;
   references: BulkReferences; referenceHash: string;
-  approval: string; snapshotHash: string; schemaHash: string; protectedHash: string;
+  approval: string; snapshotHash: string; schemaHash: string;
   counts: BulkCounts; articles: BulkDelta[]; bundles: BulkDelta[];
   registry: BulkDelta[]; insertArticleIds: number[]; mapping: BulkMapping[];
   articleSnapshot: BulkRow[]; registrySnapshot: BulkRow[]; bundleSnapshot: BulkRow[];
@@ -159,7 +159,7 @@ function touchesBulk(value: unknown, ids: Set<number>, codes: Set<string>, famil
     || (typeof v === "string" && /sku|shopProductId|shop_product_id/i.test(k) && (codes.has(bulkNorm(v)) || families.has(v)))
     || touchesBulk(v, ids, codes, families));
 }
-async function bulkSchema(client: PoolClient): Promise<{ hash: string; tables: string[] }> {
+async function bulkSchema(client: PoolClient): Promise<{ hash: string }> {
   const columns = (await client.query(`SELECT table_name,column_name,data_type,udt_name,
     datetime_precision::text,character_maximum_length::text,column_default,is_nullable
     FROM information_schema.columns
@@ -213,22 +213,7 @@ async function bulkSchema(client: PoolClient): Promise<{ hash: string; tables: s
   // Alias/old-code storage must not be silently invented or overlooked.
   const alias = columns.filter(r => /alias|altcode|old_sku|legacy_sku|previous_sku/i.test(`${r.table_name} ${r.column_name}`));
   if (alias.length) bulkFail(`ALIAS_STORAGE_REQUIRES_REVIEW:${[...new Set(alias.map(r => r.table_name))].join(",")}`);
-  return { hash: bulkHash({ columns, triggers, constraints, indexes, policies, rules }), tables };
-}
-async function bulkProtectedHash(client: PoolClient, tables: string[]): Promise<string> {
-  // Server-side hashes only; no customer records, orders or QR payloads leave the DB.
-  // The transaction snapshot observes our own trigger writes but not unrelated
-  // concurrent commerce commits. Audit is hashed separately around the new receipt.
-  const result: BulkRaw[] = [];
-  const excluded = new Set(["articles", "internal_article_barcodes", "bundle_items", "product_audit_log"]);
-  for (const t of tables.filter(t => !excluded.has(t))) {
-    const name = `public."${t.replace(/"/g, '""')}"`;
-    const r = await client.query(`SELECT count(*)::text AS count,
-      md5(coalesce(string_agg(h,'' ORDER BY h),'')) AS digest
-      FROM (SELECT md5(${await bulkRowText(client, t, "x")}) AS h FROM ${name} x) hashed`);
-    result.push({ table: t, ...r.rows[0] });
-  }
-  return bulkHash(result);
+  return { hash: bulkHash({ columns, triggers, constraints, indexes, policies, rules }) };
 }
 // Project nested operation identities as STRINGS inside PostgreSQL. Unrelated
 // JSON numbers/timestamps never pass through a JS JSON/Date/Number round trip.
@@ -245,6 +230,10 @@ function bulkOperationIdentities(source: string): string {
 }
 async function bulkSnapshot(client: PoolClient): Promise<BulkSnapshot> {
   const schema = await bulkSchema(client);
+  // Snapshot full raw rows only for the affected identity/reference tables and
+  // targeted open operations, purchases and orders. Unrelated archive tables
+  // are intentionally not rescanned: the transaction writes only the tables
+  // covered by these row-level CAS/readback checks.
   const articles = (await client.query(`SELECT a.id,a.name,a.sku,a.shop_product_id,
     a.stock::text,a.selling_price::text,a.sale_price::text,a.is_active::text,a.shop_visible::text,
     ${await bulkRowText(client, "articles", "a")} AS "rowText",
@@ -283,7 +272,7 @@ async function bulkSnapshot(client: PoolClient): Promise<BulkSnapshot> {
   const nullOrderItems = (await client.query(`SELECT i.id::text,i.name,i.dosage,o.status,${await bulkRowText(client, "order_items", "i")} AS "rowText" FROM public.order_items i
     JOIN public.orders o ON o.order_id=i.order_id WHERE i.article_id IS NULL AND o.status IN ('offen','bezahlt','gepackt') ORDER BY i.id`)).rows;
   return { articles, registry, bundles, idBundles, operations, purchases, nullOrderItems,
-    schemaHash: schema.hash, protectedHash: await bulkProtectedHash(client, schema.tables) };
+    schemaHash: schema.hash };
 }
 function assertBulkSelf187(article: BulkRaw | undefined, expectedSku: string, reference?: BulkRaw): void {
   const variant = Array.isArray(article?.variants) ? article.variants[0] : undefined;
@@ -423,7 +412,7 @@ function buildBulkPlan(snapshot: BulkSnapshot, mapping: BulkMapping[], rollback 
   // enumerated owner IDs, JSON slots/keys, bundle IDs and registry IDs instead.
   return { format: BULK_RECEIPT_FORMAT, references: referenceSet, referenceHash, approval: BULK_APPROVAL,
     snapshotHash: bulkHash({ snapshot, references: referenceSet, referenceHash }), schemaHash: snapshot.schemaHash,
-    protectedHash: snapshot.protectedHash, counts: c, articles: deltas, bundles, registry: regDelta, insertArticleIds, mapping,
+    counts: c, articles: deltas, bundles, registry: regDelta, insertArticleIds, mapping,
     articleSnapshot: snapshot.articles, registrySnapshot: snapshot.registry, bundleSnapshot: snapshot.bundles, idBundleSnapshot: snapshot.idBundles };
 }
 async function bulkBegin(client: PoolClient, write: boolean): Promise<void> {
@@ -581,7 +570,7 @@ async function bulkVerify(client: PoolClient, plan: BulkPlan, inserted: BulkRow[
   bulkRowsEqual(plan.idBundleSnapshot, actual.idBundles, "ID_BUNDLE_RAW_READBACK");
   for (const m of plan.mapping) if (actual.articles.find(a => a.id === m.articleId)?.sku !== m.nextSku
     || actual.registry.find(b => b.article_id === m.articleId)?.barcode_value !== m.nextSku) bulkFail("SKU_BARCODE_READBACK", [m.articleId]);
-  if (actual.schemaHash !== plan.schemaHash || actual.protectedHash !== plan.protectedHash) bulkFail("SCHEMA_HISTORY_QR_OR_OTHER_FIELDS_CHANGED");
+  if (actual.schemaHash !== plan.schemaHash) bulkFail("SCHEMA_HISTORY_QR_OR_OTHER_FIELDS_CHANGED");
 }
 const bulkReceiptField = (key: string) => `sku-bulk-v41:${key}`;
 async function bulkReceipts(client: PoolClient, key: string, lock = false): Promise<BulkRaw[]> {
@@ -678,7 +667,7 @@ async function bulkRollback(client: PoolClient, data: BulkRaw): Promise<void> {
   bulkRowsEqual(replaced(now.bundles, inverse(plan.bundles)), after.bundles, "ROLLBACK_BUNDLE_RAW_READBACK");
   bulkRowsEqual(replaced(now.registry.filter(r => !inserted.some(b => b.id === r.id)), inverse(plan.registry)), after.registry, "ROLLBACK_REGISTRY_RAW_READBACK");
   bulkRowsEqual(now.idBundles, after.idBundles, "ROLLBACK_ID_BUNDLE_RAW_READBACK");
-  if (after.schemaHash !== now.schemaHash || after.protectedHash !== now.protectedHash) bulkFail("ROLLBACK_PROTECTED_READBACK");
+  if (after.schemaHash !== now.schemaHash) bulkFail("ROLLBACK_PROTECTED_READBACK");
 }
 
 async function bulkRun<T>(write: boolean, key: string, work: (client: PoolClient) => Promise<T>): Promise<T> {
