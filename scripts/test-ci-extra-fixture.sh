@@ -29,7 +29,10 @@ if [[ "$database" != postgres ]]; then "$PG_BIN/createdb" -h "$fixture_root/sock
 case "$1" in
   permissions)
     export PERMISSIONS_TEST_PG_SOCKET="$fixture_root/socket" PERMISSIONS_TEST_PG_PORT="$port"
-    node --import tsx --test server/permissionsHardening.postgres.test.ts ;;
+    node --import tsx --test server/permissionsHardening.postgres.test.ts
+    # Keep workflow files unchanged; run agent authorization coverage in the
+    # existing permissions CI job with its own separately sanitized fixture.
+    bash scripts/test-external-agents.sh ;;
   ledger)
     node --import tsx scripts/export-ledger-test-schema.ts
     export LEDGER_LOCAL_POSTGRES=true

@@ -73,6 +73,7 @@ import {operationsRouter} from './operationsRouter.js';
 import {rppReadRouter} from './rppReadRouter.js';
 import {rppSyncRouter} from './rppSyncRouter.js';
 import {rppCreditRouter} from './rppCreditRouter.js';
+import { externalAgentRouter } from './externalAgentRouter.js';
 import {ensureRppReferralSchema,isRppReferralSchemaReady} from './rppReferralSchema.js';
 
 const app = express();
@@ -116,6 +117,13 @@ app.use('/api/rpp-sync', (err: any, _req: any, res: any, _next: any) => {
 app.use('/api/rpp-credit', express.json({ limit: '6kb', inflate: false }));
 app.use('/api/rpp-credit', (err: any, _req: any, res: any, _next: any) => {
   res.set('Cache-Control', 'no-store');res.status(err.status === 413 ? 413 : 400).json({ error: 'invalid_request' });
+});
+// Enforce the adapter limit before the legacy large upload parser. Its business
+// routes remain behind the unchanged readiness gate below.
+app.use('/api/agents/v1', express.json({ limit: '2mb', inflate: false }));
+app.use('/api/agents/v1', (err: any, _req: any, res: any, _next: any) => {
+  res.set('Cache-Control', 'no-store');
+  res.status(err.status === 413 ? 413 : 400).json({ ok: false, error: { code: 'BAD_REQUEST', message: 'Ungültige JSON-Anfrage.' } });
 });
 app.use(express.json({ limit: "50mb" }));
 
@@ -200,6 +208,7 @@ app.use("/api/jarvy-read", jarvyReadRouter);
 app.use('/api/guardian', guardianInventoryRouter);
 app.use('/api/pepgpt-read', pepgptOffersRouter);
 app.use('/api/operations', operationsRouter);
+app.use('/api/agents/v1', externalAgentRouter);
 app.use("/api/jarvy-orders", jarvyOrderRouter);
 app.use('/api/rpp-read', rppReadRouter);
 app.use('/api/rpp-sync', rppSyncRouter);
