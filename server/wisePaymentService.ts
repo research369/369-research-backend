@@ -1,3 +1,5 @@
+import { createWisePaymentReview, type WiseReviewDecideInput } from './wisePaymentReview.js';
+export type { WiseReviewItem, WiseReviewOrder, WiseReviewPreview, WiseReviewDecision, WiseReviewDecideInput } from './wisePaymentReview.js';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg, { type Pool, type PoolClient } from 'pg';
@@ -52,6 +54,7 @@ export function createWisePaymentService(options: {
       await client.query('BEGIN');
       await client.query("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='5000ms'");
       await client.query(await readFile(new URL('../drizzle/migrations/wise_0041_payment_reconciliation.sql', import.meta.url), 'utf8'));
+      await client.query(await readFile(new URL('../drizzle/migrations/wise_0042_manual_review.sql', import.meta.url), 'utf8'));
       await client.query('COMMIT'); installed = true;
     } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; }
     finally { client.release(); }
@@ -127,6 +130,8 @@ export function createWisePaymentService(options: {
         await tx.execute(sql`UPDATE wise_payment_ledger SET latest_evidence=${JSON.stringify(t)}::jsonb,latest_status=${t.status},review_reason=${t.status === 'outgoing_payment_sent' ? existing.review_reason : 'applied_transfer_status_regression_review'} WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`);
         return;
       }
+      const [manualResolution] = resultRows(await tx.execute(sql`SELECT 1 FROM wise_payment_review_resolutions WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`));
+      if (manualResolution) return;
       // A parser upgrade may retry only a reference-only rejection. Every other
       // review stays sticky; original evidence, activation and order guards remain.
       const referenceOnlyRetry = existing?.decision === 'review' && existing.review_reason === 'invalid_full_reference'
@@ -201,6 +206,8 @@ export function createWisePaymentService(options: {
             if (existing.order_id !== match.orderId) { result.reason = 'reference_mismatch'; return; }
             result = { ...result, decision: 'applied', reason: 'already_applied' }; return;
           }
+          const [manualResolution] = resultRows(await tx.execute(sql`SELECT 1 FROM wise_payment_review_resolutions WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`));
+          if (manualResolution) { result.reason = 'manual_review_already_resolved'; return; }
           let reason = wiseTransferReviewReason(t, account, at), decision = 'review', total: number | null = null, receipt: PaymentReceiptSnapshot | null = null;
           const [baseline] = resultRows(await tx.execute(sql`SELECT evidence FROM wise_transfer_baseline WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`));
           const immutableEvidence = (e: WiseTransfer) => JSON.stringify([parseWiseCreated(e.created)?.getTime(), euroCents(e.targetValue), e.targetCurrency, e.details?.reference, e.targetAccount, e.type, e.business, e.sourceAccount, euroCents(e.sourceValue), e.sourceCurrency]);
@@ -296,12 +303,13 @@ export function createWisePaymentService(options: {
     try {
       if (!(await client.query("SELECT to_regclass('public.wise_payment_control') IS NOT NULL AS present")).rows[0].present) return base;
       const c = (await client.query('SELECT * FROM wise_payment_control WHERE singleton=true')).rows[0];
-      const counts = (await client.query(`SELECT (SELECT count(*)::int FROM wise_payment_ledger WHERE decision='review' OR review_reason='applied_transfer_status_regression_review') AS reviews,(SELECT count(*)::int FROM priority_order_tasks t JOIN wise_payment_ledger l ON l.order_id=t.order_id AND l.decision='applied' WHERE t.state='pending' AND t.task IN ('payment_receipt','financial_status_bezahlt')) AS pending,(SELECT count(*)::int FROM priority_order_tasks t JOIN wise_payment_ledger l ON l.order_id=t.order_id AND l.decision='applied' WHERE t.task='payment_receipt' AND t.state IN ('running','unknown')) AS communication_reviews`)).rows[0];
+      const counts = (await client.query(`SELECT (SELECT count(*)::int FROM wise_payment_ledger WHERE (decision='review' OR review_reason='applied_transfer_status_regression_review') AND review_reason IS DISTINCT FROM 'manual_review_rejected') AS reviews,(SELECT count(*)::int FROM priority_order_tasks t JOIN wise_payment_ledger l ON l.order_id=t.order_id AND l.decision='applied' WHERE t.state='pending' AND t.task IN ('payment_receipt','financial_status_bezahlt')) AS pending,(SELECT count(*)::int FROM priority_order_tasks t JOIN wise_payment_ledger l ON l.order_id=t.order_id AND l.decision='applied' WHERE t.task='payment_receipt' AND t.state IN ('running','unknown')) AS communication_reviews`)).rows[0];
       const iso = (v: Date | null) => v?.toISOString() ?? null;
       return {...base,installed:true,enabled:c.enabled,activatedAt:iso(c.activated_at),baselineComplete:c.baseline_complete,lastScanAt:iso(c.last_scan_at),lastSuccessAt:iso(c.last_success_at),lastError:c.last_error,reviewCount:counts.reviews,pendingTaskCount:counts.pending,communicationReviewCount:counts.communication_reviews};
     } finally { client.release(); }
   }
-  return { install,setEnabled,status,cycle,reconcileOpenWiseOrdersWithoutReceipt };
+  const reviews = createWisePaymentReview({withSession,source:options.source,now});
+  return { install,setEnabled,status,cycle,reconcileOpenWiseOrdersWithoutReceipt,...reviews };
 }
 
 // Separate small native pool: no Wise network wait consumes a business pool slot.
@@ -319,6 +327,9 @@ export const installWisePaymentReconciliation = () => service.install();
 export const setWisePaymentEnabled = (enabled: boolean) => service.setEnabled(enabled);
 export const getWisePaymentStatus = () => service.status();
 export const runWisePaymentCycle = () => service.cycle();
+export const listWisePaymentReviews = (input: {offset?:number;limit?:number;resolved?:boolean}) => service.reviewList(input);
+export const previewWisePaymentReview = (input: {transferId:number;orderId?:string}) => service.reviewPreview(input);
+export const decideWisePaymentReview = (input: WiseReviewDecideInput, actor: string) => service.reviewDecide(input,actor);
 export const reconcileOpenWiseOrdersWithoutReceipt = (matches: WiseOpenCatchupMatch[]) => service.reconcileOpenWiseOrdersWithoutReceipt(matches);
 /** Native Railway process scheduling only. Startup never enables reconciliation.
  * The caller starts this AFTER existing readiness; errors do not affect readiness. */

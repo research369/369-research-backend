@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import test, { before, beforeEach, after, mock } from 'node:test';
 import { eq } from 'drizzle-orm';
 import { ENV } from './env.js';
@@ -9,6 +9,7 @@ import { ensurePriorityOrderIntegritySchema } from './priorityOrderIntegrity.js'
 import { ensurePartnerFinancialSchema } from './partnerFinancialSchema.js';
 import { ensureCrmCommunicationSchema } from './crmCommunicationSchema.js';
 import { createWisePaymentService } from './wisePaymentService.js';
+import { assertWiseSetupPrincipal } from './wisePaymentConfig.js';
 import { sendPaymentReceiptEmail } from './emailService.js';
 import { createWisePaymentSource, euroCents, normalizeWiseOrderReference, parseWiseCreated, WISE_PAYMENT_SCOPE, WISE_PENDING_STATUSES, type WisePaymentSource, type WiseTransfer } from './wisePaymentSource.js';
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
@@ -62,7 +63,7 @@ before(async()=>{
 beforeEach(async()=>{
  records=[];sourceFailure=false;sends=[];network=0;clock=new Date('2026-12-02T02:00:00Z');currentAccount=own;ENV.resendApiKey='';
  await pool.query(`DROP TRIGGER IF EXISTS wise_test_fail ON wise_payment_ledger;
- TRUNCATE wise_payment_journal_consumption,wise_payment_ledger,wise_transfer_baseline,wise_payment_control,priority_order_tasks,priority_checkout_receipts,priority_order_actions,priority_stock_returns,stock_history,order_items,orders,customers,articles,partners,partner_transactions,kwk_ledger,kwk_referrals,kwk_accounts,customer_communications CASCADE;
+ TRUNCATE wise_payment_review_resolutions,wise_payment_journal_consumption,wise_payment_ledger,wise_transfer_baseline,wise_payment_control,priority_order_tasks,priority_checkout_receipts,priority_order_actions,priority_stock_returns,stock_history,order_items,orders,customers,articles,partners,partner_transactions,kwk_ledger,kwk_referrals,kwk_accounts,customer_communications CASCADE;
  INSERT INTO wise_payment_control(singleton) VALUES(true);
  INSERT INTO articles(id,sku,name,stock,is_active,category,selling_price) VALUES(9001,'SYNTHETIC','Synthetic',9,1,'Peptide',10);`);
 });
@@ -427,4 +428,101 @@ test('VZ keeps exact amount and ambiguity guards and never reopens non-reference
  for(const original of seeded)assert.deepEqual(rows.find((row:any)=>row.transfer_id===original.transfer_id),original);
  for(const id of ['369-11410','369-11411','369-11412',...reasons.map((_,i)=>`369-${11600+i}`)])assert.equal((await state(id)).status,'offen');
  assert.equal(sends.length,0);assert.deepEqual(await tasks(),[]);assert.equal(network,0);
+});
+
+// Explicit current-review workflow: every fixture stays in the private runner cluster.
+async function manualFixture(reference='unclear reference', extra:any={}) {
+ await order(); const s=await activate(); const t=transfer(810,reference,extra);records=[t];await s.cycle();return s;
+}
+async function decide(s:any,action:'confirm'|'reject'|'reassign'='confirm',orderId:string|undefined='369-11408',key=randomUUID(),actor='admin') {
+ const preview=await s.reviewPreview({transferId:810,...(action==='reject'?{}:{orderId})});
+ const input={transferId:810,action,...(action==='reject'?{}:{orderId}),expectedFingerprint:preview.fingerprint,idempotencyKey:key,reason:'Synthetic explicit review'};
+ return {result:await s.reviewDecide(input,actor),input,preview};
+}
+test('manual review list is bounded, separates resolved and excludes completed/unknown preactivation history',async()=>{
+ await order();records=[transfer(800,'unclear',{created:'2026-12-01 00:00:00'})];const s=await activate();
+ records.push(transfer(801,'unclear',{created:'2026-12-01 00:01:00'}),transfer(810,'unclear'));await s.cycle();
+ const list=await s.reviewList({limit:1});assert.equal(list.total,1);assert.equal(list.items[0].transferId,810);assert.equal(list.items[0].resolution,null);
+ assert.deepEqual((await s.reviewList({offset:1})).items,[]);assert.equal((await s.reviewList({resolved:true})).total,0);
+ await assert.rejects(s.reviewPreview({transferId:800}),/WISE_REVIEW_NOT_FOUND/);await assert.rejects(s.reviewPreview({transferId:801}),/WISE_REVIEW_NOT_FOUND/);
+ await assert.rejects(s.reviewList({limit:101}),/WISE_REVIEW_INPUT_INVALID/);assert.equal(sends.length,0);
+});
+test('manual candidates require exact normalized reference, never select equal-amount/name-only orders; explicit exact ID resolves collision',async()=>{
+ await order();await order('369-11409',{externalOrderReference:'369-11408'});const s=await activate();records=[transfer(810)];await s.cycle();
+ const ambiguous=await s.reviewPreview({transferId:810});assert.equal(ambiguous.candidates.length,2);assert.equal(ambiguous.selectedOrder,null);assert.equal(ambiguous.canConfirm,false);
+ const explicit=await s.reviewPreview({transferId:810,orderId:'369-11409'});assert.equal(explicit.selectedOrder!.orderId,'369-11409');assert.equal(explicit.canConfirm,true);
+ records.push(transfer(811,'Synthetic Owner'));await s.cycle();const noGuess=await s.reviewPreview({transferId:811});assert.deepEqual(noGuess.candidates,[]);assert.equal(noGuess.selectedOrder,null);
+ await decide(s,'reassign','369-11409');assert.equal((await state('369-11409')).status,'bezahlt');assert.equal((await state()).status,'offen');assert.equal(network,0);
+});
+test('manual confirmation commits immutable evidence, canonical payment and receipt once; normal worker alone drains tasks',async()=>{
+ const s=await manualFixture(),before=(await ledger())[0];const {result,input}=await decide(s);
+ assert.equal(result.replayed,false);assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,0);
+ assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'pending'},{task:'payment_receipt',state:'pending'}]);
+ assert.deepEqual(originalLedgerSnapshot((await ledger())[0]),originalLedgerSnapshot(before));
+ const replay=await s.reviewDecide(input,'admin');assert.equal(replay.replayed,true);assert.equal(replay.decidedAt,result.decidedAt);
+ await s.cycle();await service().cycle();assert.equal(sends.length,1);assert.equal((await s.reviewList()).total,0);assert.equal((await s.reviewList({resolved:true})).items[0].resolution!.action,'confirm');
+ const audit=(await pool.query('SELECT * FROM wise_payment_review_resolutions')).rows[0];assert.deepEqual(audit.original_evidence,before.evidence);assert.equal(audit.previous_reason,'invalid_full_reference');assert.equal(audit.actor_username,'admin');
+ await assert.rejects(pool.query("UPDATE wise_payment_review_resolutions SET reason='changed'"),/WISE_REVIEW_AUDIT_IMMUTABLE/);
+ await assert.rejects(pool.query('DELETE FROM wise_payment_review_resolutions'),/WISE_REVIEW_AUDIT_IMMUTABLE/);
+ assert.equal((await pool.query('SELECT stock FROM articles WHERE id=9001')).rows[0].stock,9);assert.equal(network,0);
+});
+test('manual explicit selection cannot bypass exact amount, even though the real order is shown',async()=>{
+ const s=await manualFixture('unclear',{targetValue:79,sourceValue:79});const p=await s.reviewPreview({transferId:810,orderId:'369-11408'});
+ assert.equal(p.selectedOrder!.orderId,'369-11408');assert.equal(p.canConfirm,false);assert.equal(p.blockingReason,'WISE_REVIEW_EXACT_AMOUNT_MISMATCH');
+ await assert.rejects(decide(s),/WISE_REVIEW_EXACT_AMOUNT_MISMATCH/);assert.equal((await state()).status,'offen');assert.deepEqual(await tasks(),[]);
+});
+test('manual missing-reference override still enforces settled status, own EUR balance, source route and rate',async()=>{
+ const s=await manualFixture('unclear',{status:'processing'});
+ for(const extra of [{status:'processing'},{sourceAccount:123},{rate:1.1},{sourceCurrency:'USD'},{targetAccount:1}]){
+  records=[transfer(810,'unclear',extra)];const p=await s.reviewPreview({transferId:810,orderId:'369-11408'});assert.equal(p.canConfirm,false);await assert.rejects(decide(s),/WISE_REVIEW_/);
+ }
+ records=[transfer(810,'unclear',{status:'processing'})];currentAccount={...own,ownedByCustomer:false};assert.equal((await s.reviewPreview({transferId:810,orderId:'369-11408'})).canConfirm,false);
+ assert.equal((await state()).status,'offen');assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);
+});
+test('manual stale fingerprint rejects edited evidence; exact-actor/payload replay recovers committed results despite later changes or Wise outage',async()=>{
+ const s=await manualFixture();const preview=await s.reviewPreview({transferId:810,orderId:'369-11408'});
+ const input={transferId:810,action:'confirm' as const,orderId:'369-11408',expectedFingerprint:preview.fingerprint,idempotencyKey:randomUUID(),reason:'Synthetic'};
+ await pool.query("UPDATE orders SET email='edited@example.test' WHERE order_id='369-11408'");await assert.rejects(s.reviewDecide(input,'admin'),/WISE_REVIEW_STALE_FINGERPRINT/);
+ const p2=await s.reviewPreview({transferId:810,orderId:'369-11408'});records=[transfer(810,'changed reference')];await assert.rejects(s.reviewDecide({...input,expectedFingerprint:p2.fingerprint},'admin'),/WISE_REVIEW_STALE_FINGERPRINT/);
+ records=[transfer(810,'unclear reference')];const {input:accepted}=await decide(s);await assert.rejects(s.reviewDecide(accepted,'other-admin'),/WISE_REVIEW_IDEMPOTENCY_CONFLICT/);
+ await assert.rejects(s.reviewDecide({...accepted,reason:'Changed'},'admin'),/WISE_REVIEW_IDEMPOTENCY_CONFLICT/);
+ records=[transfer(810,'unclear reference',{status:'bounced_back'})];await s.cycle();
+ await pool.query("UPDATE orders SET shipped_at=$1 WHERE order_id='369-11408'",[new Date(clock)]);
+ const recovered=await s.reviewDecide(accepted,'admin');assert.equal(recovered.replayed,true);assert.equal(recovered.orderId,'369-11408');
+ const unavailable=createWisePaymentService({getPool:async()=>pool,source:{...source,async transfer(){throw Error('Synthetic Wise outage');},async account(){throw Error('Synthetic Wise outage');}},now:()=>new Date(clock)});
+ assert.deepEqual(await unavailable.reviewDecide(accepted,'admin'),recovered);assert.equal(sends.length,1);
+ assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'done'},{task:'payment_receipt',state:'done'}]);
+ assert.equal((await pool.query('SELECT count(*)::int n FROM wise_payment_review_resolutions')).rows[0].n,1);
+});
+test('manual rejection is audited, financially zero, sticky against parser upgrades and old silent catchup',async()=>{
+ await order();const s=await activate();const t=transfer(810,'VZ 369-11408');records=[t];await seedReview(t);
+ const before=await state();const {input,result}=await decide(s,'reject',undefined);assert.equal(result.orderId,null);
+ await s.cycle();await service().cycle();assert.equal((await ledger())[0].review_reason,'manual_review_rejected');assert.equal((await ledger())[0].decision,'review');
+ assert.equal((await s.reviewDecide(input,'admin')).replayed,true);assert.equal((await s.reviewList()).total,0);assert.equal((await s.reviewList({resolved:true})).total,1);
+ assert.equal((await s.reconcileOpenWiseOrdersWithoutReceipt([{transferId:810,orderId:'369-11408'}]))[0].reason,'manual_review_already_resolved');
+ assert.deepEqual(await state(),before);assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal((await s.status()).reviewCount,0);
+ assert.equal((await pool.query('SELECT count(*)::int n FROM stock_history')).rows[0].n,0);
+});
+test('manual concurrent decisions book once; another transfer cannot fully pay that order again',async()=>{
+ const s=await manualFixture();const p=await s.reviewPreview({transferId:810,orderId:'369-11408'});
+ const input={transferId:810,action:'confirm' as const,orderId:'369-11408',expectedFingerprint:p.fingerprint,idempotencyKey:randomUUID(),reason:'Synthetic'};
+ const results=await Promise.allSettled([s.reviewDecide(input,'admin'),s.reviewDecide(input,'admin')]);assert.equal(results.filter(r=>r.status==='fulfilled' && !r.value.replayed).length,1);assert.ok(results.every(r=>r.status==='fulfilled' || r.reason.message==='wise_busy'));
+ assert.equal((await s.reviewDecide(input,'admin')).replayed,true);assert.equal((await pool.query('SELECT count(*)::int n FROM wise_payment_review_resolutions')).rows[0].n,1);
+ records.push(transfer(811,'unclear'));await s.cycle();const second=await s.reviewPreview({transferId:811,orderId:'369-11408'});assert.equal(second.canConfirm,false);assert.equal(second.blockingReason,'WISE_REVIEW_ORDER_ALREADY_HAS_PAYMENT');assert.equal(sends.length,1);
+});
+test('manual applied status regression is listed read-only and cannot be rejected/reassigned into another payment',async()=>{
+ await order();const s=await activate();records=[transfer(810)];await s.cycle();records=[transfer(810,'369-11408',{status:'bounced_back'})];await s.cycle();
+ const list=await s.reviewList();assert.equal(list.total,1);assert.equal(list.items[0].decision,'applied');const p=await s.reviewPreview({transferId:810});assert.equal(p.canConfirm,false);assert.equal(p.blockingReason,'WISE_REVIEW_APPLIED_READ_ONLY');
+ await assert.rejects(decide(s,'reject',undefined),/WISE_REVIEW_APPLIED_READ_ONLY/);assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,1);
+});
+test('manual audit insertion failure rolls back payment, ledger and both tasks atomically',async()=>{
+ const s=await manualFixture();await pool.query(`CREATE OR REPLACE FUNCTION wise_review_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'SYNTHETIC_REVIEW_AUDIT_FAILURE'; END $$; CREATE TRIGGER wise_review_test_fail BEFORE INSERT ON wise_payment_review_resolutions FOR EACH ROW EXECUTE FUNCTION wise_review_fail()`);
+ try {await assert.rejects(decide(s),/SYNTHETIC_REVIEW_AUDIT_FAILURE/);assert.equal((await state()).status,'offen');assert.equal((await ledger())[0].decision,'review');assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);}
+ finally {await pool.query('DROP TRIGGER wise_review_test_fail ON wise_payment_review_resolutions');}
+});
+
+test('manual review authorization keeps the existing admin/exact granted-account principal, never all product managers',async()=>{
+ await assertWiseSetupPrincipal({id:1,username:'admin',role:'admin'});
+ for(const principal of [{id:3,username:'product_manager',role:'product_manager'},{id:2,username:'product_manager',role:'packing'},{id:2,username:'other',role:'product_manager'}])await assert.rejects(assertWiseSetupPrincipal(principal),e=>(e as any).code==='FORBIDDEN');
+ assert.equal(network,0);assert.deepEqual(await tasks(),[]);
 });

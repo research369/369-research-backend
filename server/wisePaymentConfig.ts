@@ -6,7 +6,7 @@ const PURPOSE = '369:wise-payment-api:read-token:v1';
 const PROFILE_ID = 82107617;
 const BALANCE_ID = 146183881;
 const TARGET_ACCOUNT_ID = 1316379192;
-const AUTHORIZATION = '2026-12-02 Pakko authorized automatic Wise order reconciliation and approved the payment receipt. This grant permits only Wise token configuration, enable/disable and status; no arbitrary order/payment amounts, refunds, payouts, users or general settings.';
+const AUTHORIZATION = '2026-12-02 Pakko authorized automatic Wise order reconciliation and approved the payment receipt. Extended 2026-12-04 by Pakko to explicit manual review (confirm/reject/reassign) of current unresolved Wise ledger entries, preserving every financial/source guard and excluding completed activation history. This grant permits only Wise token configuration, enable/disable, status and guarded manual review; no arbitrary order/payment amounts, refunds, payouts, users or general settings.';
 let schemaReady = false;
 
 function credentialKey(secret = process.env.WISE_CREDENTIAL_KEY ?? process.env.JWT_SECRET): Buffer {

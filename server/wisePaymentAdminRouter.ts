@@ -3,7 +3,7 @@ import { TRPCError } from '@trpc/server';
 import { router, protectedProcedure, middleware } from './trpc.js';
 import { recordAdminMutation } from './adminChangeLogService.js';
 import { assertWiseSetupPrincipal, getWiseCredentialStatus, saveWiseApiToken } from './wisePaymentConfig.js';
-import { getWisePaymentStatus, setWisePaymentEnabled, runWisePaymentCycle, reconcileOpenWiseOrdersWithoutReceipt } from './wisePaymentService.js';
+import { getWisePaymentStatus, setWisePaymentEnabled, runWisePaymentCycle, reconcileOpenWiseOrdersWithoutReceipt, listWisePaymentReviews, previewWisePaymentReview, decideWisePaymentReview } from './wisePaymentService.js';
 
 const wiseSetupProcedure = protectedProcedure.use(middleware(async ({ ctx, next }) => {
   await assertWiseSetupPrincipal(ctx.user);
@@ -16,6 +16,24 @@ function setupError(error: unknown): TRPCError {
 }
 /** No caller-supplied amounts/evidence or force-paid input; explicit catchup IDs are revalidated against Wise and locked current-open orders. */
 export const wisePaymentAdminRouter = router({
+  reviewList: wiseSetupProcedure.input(z.object({ offset: z.number().int().min(0).max(100000).default(0), limit: z.number().int().min(1).max(100).default(20), resolved: z.boolean().default(false) }).strict().default({})).query(async ({ input }) => {
+    try { return await listWisePaymentReviews(input); }
+    catch (error) { throw setupError(error); }
+  }),
+  reviewPreview: wiseSetupProcedure.input(z.object({ transferId: z.number().int().positive().safe(), orderId: z.string().min(1).max(32).optional() }).strict()).query(async ({ input }) => {
+    try { return await previewWisePaymentReview(input); }
+    catch (error) { throw setupError(error); }
+  }),
+  reviewDecide: wiseSetupProcedure.input(z.object({ transferId: z.number().int().positive().safe(), action: z.enum(['confirm','reject','reassign']), orderId: z.string().min(1).max(32).optional(), expectedFingerprint: z.string().regex(/^[a-f0-9]{64}$/), idempotencyKey: z.string().uuid(), reason: z.string().min(1).max(500).refine(value => value.trim().length > 0) }).strict().superRefine((input, ctx) => {
+    if (input.action === 'reject' && input.orderId !== undefined) ctx.addIssue({ code: 'custom', path: ['orderId'], message: 'WISE_REVIEW_REJECT_ORDER_FORBIDDEN' });
+    if (input.action === 'reassign' && !input.orderId) ctx.addIssue({ code: 'custom', path: ['orderId'], message: 'WISE_REVIEW_ORDER_SELECTION_REQUIRED' });
+  })).mutation(async ({ ctx, input }) => {
+    try {
+      const result = await decideWisePaymentReview(input, ctx.user!.username);
+      await recordAdminMutation({ path: 'wisePayment.reviewDecide', actor: ctx.user!.username, input });
+      return result;
+    } catch (error) { throw setupError(error); }
+  }),
   status: wiseSetupProcedure.query(async () => {
     try { return { ...(await getWisePaymentStatus()), credential: await getWiseCredentialStatus() }; }
     catch (error) { throw setupError(error); }
