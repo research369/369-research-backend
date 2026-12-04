@@ -53,6 +53,8 @@ Die aktuelle explizite Registry enthält 101 Prozeduren. Ihre Namen und tatsäch
 
 `article.update` verlangt konservativ `catalog.write`, `catalog.publish`, `inventory.write`, weil sein vorhandener breiter Variantenvertrag Sichtbarkeit und Inventarzuordnung enthalten kann. `article.create` und produktive Familienanlage verlangen `inventory.write` für den Anfangsbestand. `bundle.update` verlangt zusätzlich `catalog.publish` wegen `isActive`.
 
+`promoCode.create/update` akzeptieren optional das bestehende Datenbankfeld `validUntilExact` als `0` oder `1`. Ohne ausdrückliche Auswahl bleibt bei Erstellung `0` und bei Updates der bisherige Wert bestehen. `1` prüft `validUntil` als exakten inklusiven Zeitpunkt statt serverlokalem Tagesende; für den letzten Berliner Dezember-Millisekundenzeitpunkt ist `2026-12-31T22:59:59.999Z` zu verwenden. Die bestehende öffentliche Codeprüfung nutzt dieselbe Funktion; der neue Vertrag ändert ältere Codes nicht.
+
 Nicht freigegeben: Banküberweisungen, Payment-Matching/-Zuordnung, Benutzer-/Rollen-/Permissionverwaltung, SQL/Migrationen, Kundenlöschung, Bestelllöschung/Stornierung, allgemeine Statusmutation mit `bezahlt`/`storniert`, Produkt-Rollback mit möglichen Preis-/Publikationsnebenwirkungen, beliebiger externer Fetch und KI-Screenshot-Extraktion. Hierfür werden keine versteckten Umgehungsaufrufe angeboten. Kanonisches `order.update` darf bestehende Auftragsbedingungen gemäß dem vorhandenen atomaren Service bearbeiten; es markiert keine zusätzliche Zahlung oder Erstattung und ersetzt keine ausgestellte Originalrechnung.
 
 ## Aufruf und Belege

@@ -28,7 +28,7 @@ Schlüssel und Kundendaten werden nie im Repository abgelegt. Das private Überg
 
 ## Ergebniskriterien
 
-- [ ] Externe Agenten können die dokumentierten Shop-/WaWi-Daten lesen und über bestehende Fachfunktionen schreiben.
+- [x] Externe Agenten können die dokumentierten Shop-/WaWi-Daten lesen und über bestehende Fachfunktionen schreiben.
 - [x] Jeder Schlüssel ist getrennt verwaltet, widerrufbar und auf die eingestellten Funktionen begrenzt.
 - [x] Wiederholte oder unterbrochene Schreibaufrufe erzeugen keine automatische zweite Ausführung.
 - [x] Unabhängige schreibgeschützte Prüfung verfolgt Authentifizierung, Rechte und Fachaufrufe; Regressionen laufen nur in einer isolierten Datenbank.
@@ -43,4 +43,10 @@ Bestehende isolierte Bestell-/Lagerregressionen: 55 plus 65 Tests bestanden; RPP
 
 Separate GitHub-SSH-Schreibschlüssel sind eingerichtet: Backend Deploy-Key-ID `172061625`, Frontend-ID `172061626`. Lesen und Schreiben wurden mit temporären Testbranches geprüft; diese wurden wieder entfernt. Keine Hauptbranchänderung entstand durch die Zugangsproben. Persönliche GitHub-/Railway-/Netlify-Mastertoken werden nicht weitergegeben.
 
-Die oben offenen Ergebniskriterien benötigen den anschließenden exakten GitHub-/Railway-Liverelease, einmalige API-Provisionierung und produktiven Lesetest. Diese Nachweise samt endgültigem Stand werden in `setup-status.json` und `RELEASE.md` des privaten Zugangspakets festgehalten; der Plan ist keine vorweggenommene Livebestätigung.
+## Bestätigter Live-Stand
+
+Der API-Implementierungscommit `2e4f57ac31c31c708db879a83da2e21920f8ae77` hatte zunächst einen fehlgeschlagenen Railway-Release. Der danach von fremder Arbeit veröffentlichte erfolgreiche Commit `3fafa9cb3ed70a47e2830cee39ac079a30aa7da0` enthält die API unverändert. Sein exakter Railway-Commitstatus ist erfolgreich, `/health/ready` liefert 200, und die neue Route antwortet für anonyme Zugriffe mit 401.
+
+Der Starter-Agent wurde am 04.12.2026 einmalig erstellt und privat gespeichert: technische Benutzer-ID `4`, Schlüssel-ID `c3de5af0-8240-48d7-8377-67b8b0625cc8`. Live geprüft wurden alle 101 Discovery-Einträge mit tatsächlichen Eingabeschemas, 14 Scopes, native OpenAPI 3.0.3, 198 Katalogartikel und eine eindeutige Fuzzy-Katalogantwort auf `reta10` als Vial. Agentenschlüssel werden von normalem tRPC sowie der menschlichen Schlüsselverwaltung abgewiesen; eine nicht freigegebene Statusmutation liefert 404.
+
+Es wurden keine Testbestellung, Kundenanlage, Lagerkorrektur oder Nachricht produktiv erzeugt. Die API wird anschließend für Pakkos ausdrücklich beauftragte Dezember-Aktionskonfiguration genutzt; echte freigegebene Geschäftsänderungen sind von synthetischen Funktionstests zu unterscheiden. Endgültige Nachweise, Belege und Übergabestand stehen in `setup-status.json` und `RELEASE.md` des privaten Zugangspakets.

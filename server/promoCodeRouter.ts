@@ -254,6 +254,7 @@ export const promoCodeRouter = router({
       maxUses: z.number().min(0).optional(),
       validFrom: z.string().optional(), // ISO date string
       validUntil: z.string().optional(), // ISO date string
+      validUntilExact: z.number().int().min(0).max(1).optional().default(0),
       description: z.string().optional(),
     }))
     .mutation(async ({ input }) => {
@@ -276,6 +277,7 @@ export const promoCodeRouter = router({
         currentUses: 0,
         validFrom: input.validFrom ? new Date(input.validFrom) : null,
         validUntil: input.validUntil ? new Date(input.validUntil) : null,
+        validUntilExact: input.validUntilExact,
         description: input.description || null,
         isActive: 1,
       }).returning();
@@ -296,6 +298,7 @@ export const promoCodeRouter = router({
       maxUses: z.number().min(0).optional(),
       validFrom: z.string().nullable().optional(),
       validUntil: z.string().nullable().optional(),
+      validUntilExact: z.number().int().min(0).max(1).optional(),
       description: z.string().optional(),
       isActive: z.number().min(0).max(1).optional(),
     }))
@@ -312,6 +315,7 @@ export const promoCodeRouter = router({
       if (input.maxUses !== undefined) updateData.maxUses = input.maxUses;
       if (input.validFrom !== undefined) updateData.validFrom = input.validFrom ? new Date(input.validFrom) : null;
       if (input.validUntil !== undefined) updateData.validUntil = input.validUntil ? new Date(input.validUntil) : null;
+      if (input.validUntilExact !== undefined) updateData.validUntilExact = input.validUntilExact;
       if (input.description !== undefined) updateData.description = input.description || null;
       if (input.isActive !== undefined) updateData.isActive = input.isActive;
 
