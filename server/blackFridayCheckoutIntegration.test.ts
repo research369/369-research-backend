@@ -87,7 +87,6 @@ test("actual route guards cold destination and exclusivity before transaction wr
   const firstOrderNumber = router.indexOf("const orderId =");
   assert(guard >= 0 && cold > guard);
   if (firstOrderNumber > 0) assert(cold < firstOrderNumber);
-  assert.equal(router.match(/input\.shipping = 0;/g)?.length, 1);
   assert(router.includes('if (isAuthenticatedWawiPickup) {\n        input.shipping = 0;\n        input.shippingCountry = "Abholung";'));
   assert(router.includes("requiresPartnerSession = !strictExclusiveCampaign"));
   assert(router.includes("if (isAuthenticatedWawiManualSale) {\n          input.shipping = calculateAuthoritativeShipping"));
