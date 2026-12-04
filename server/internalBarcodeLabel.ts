@@ -1,6 +1,6 @@
 import bwipjs from "bwip-js/node";
 
-const BARCODE_VALUE_PATTERN = /^(?:23|36)[A-Z]{2}\d+(?:\.\d+)?[A-Z]{2}$/;
+const BARCODE_VALUE_PATTERN = /^\d{2}[A-Z]{2}\d+(?:\.\d+)?[A-Z]{2}$/;
 
 /** Vector artwork sized for one 40 x 20 mm NIIMBOT M2 label. */
 export function renderInternalBarcodeLabelSvg(barcodeValue: string): string {
