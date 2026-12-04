@@ -32,7 +32,7 @@ export async function readRppOrderSource(pool:Pool,claims:Claims){
   await c.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
   await c.query("SET LOCAL statement_timeout='5000ms'");
   const read=await c.query(`SELECT o.order_id,o.store_key,o.customer_id,o.order_date,o.status,o.paid_at,o.shipped_at,o.cancelled_at,o.updated_at,
-   o.subtotal,o.discount,o.shipping,o.total,o.credit_used,o.kwk_credit_used,o.partner_source_id,o.partner_code_id_snapshot,o.partner_program_snapshot,
+   o.subtotal,o.discount,o.shipping,o.total,o.credit_used,o.kwk_credit_used,COALESCE((to_jsonb(o)->>'rpp_credit_used_cents')::bigint,0)::text AS rpp_credit_used_cents,o.partner_source_id,o.partner_code_id_snapshot,o.partner_program_snapshot,
    rr.partner_contact_id::text AS rpp_partner_contact_id,rr.referral_code_snapshot AS rpp_referral_code,
    rr.first_order_id AS rpp_first_order_id
    FROM orders o
@@ -44,8 +44,9 @@ export async function readRppOrderSource(pool:Pool,claims:Claims){
   if(subtotalCents-discountCents+shippingCents!==totalCents)throw Error('Inconsistent WaWi order');
   // This is the SAME basis helper used by current partner/credit settlement.
   // Portal code does not perform its own discount/VAT/invoice calculation.
-  const basisCents=cents(calculateCommissionBase({subtotal:Number(o.subtotal),totalProductDiscount:Number(o.discount),creditUsed:(partnerCreditCents+kwkCreditCents)/100}));
-  const order={orderId:o.order_id,storeId:o.store_key,customerId:o.customer_id===null?null:String(o.customer_id),occurredAt:timestamp(o.order_date),paidAt:timestamp(o.paid_at),shippedAt:timestamp(o.shipped_at),cancelledAt:timestamp(o.cancelled_at),updatedAt:timestamp(o.updated_at),status:o.status,basisCents,basisSource:'WAWI_COMMISSION_BASE_V1',shippingCents,creditTenderCents:partnerCreditCents+kwkCreditCents,
+  const rppCreditCents=Number(o.rpp_credit_used_cents??'0');if(!Number.isSafeInteger(rppCreditCents)||rppCreditCents<0||rppCreditCents>1_000_000_000_000)throw Error('Invalid RPP credit tender');
+  const basisCents=cents(calculateCommissionBase({subtotal:Number(o.subtotal),totalProductDiscount:Number(o.discount),creditUsed:(partnerCreditCents+kwkCreditCents+rppCreditCents)/100}));
+  const order={orderId:o.order_id,storeId:o.store_key,customerId:o.customer_id===null?null:String(o.customer_id),occurredAt:timestamp(o.order_date),paidAt:timestamp(o.paid_at),shippedAt:timestamp(o.shipped_at),cancelledAt:timestamp(o.cancelled_at),updatedAt:timestamp(o.updated_at),status:o.status,basisCents,basisSource:'WAWI_COMMISSION_BASE_V1',shippingCents,creditTenderCents:partnerCreditCents+kwkCreditCents+rppCreditCents,
    attribution:{programKey:o.partner_program_snapshot??null,partnerSourceId:o.partner_source_id===null?null:String(o.partner_source_id),codeIdSnapshot:o.partner_code_id_snapshot===null?null:String(o.partner_code_id_snapshot),
     rppPartnerContactId:o.rpp_partner_contact_id??null,rppReferralCode:o.rpp_referral_code??null,
     rppFirstOrder:o.rpp_first_order_id===null?null:o.rpp_first_order_id===o.order_id}};

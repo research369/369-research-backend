@@ -30,6 +30,7 @@ jobs:
           - test-product-variant-release.sh
           - test-rpp-read.sh
           - test-rpp-referral.sh
+          - test-rpp-credit.sh
           - test-screenshot-order.sh
           - extra:permissions
           - extra:ledger
