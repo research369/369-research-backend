@@ -429,7 +429,7 @@ function buildBulkPlan(snapshot: BulkSnapshot, mapping: BulkMapping[], rollback 
 async function bulkBegin(client: PoolClient, write: boolean): Promise<void> {
   await client.query(write ? "BEGIN ISOLATION LEVEL SERIALIZABLE" : "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
   await client.query("SET LOCAL lock_timeout='2s'");
-  await client.query("SET LOCAL statement_timeout='8s'");
+  await client.query(write ? "SET LOCAL statement_timeout='8s'" : "SET LOCAL statement_timeout='45s'");
   await client.query("SET LOCAL idle_in_transaction_session_timeout='15s'");
   // Fix every PostgreSQL textual temporal representation for snapshot/CAS/receipt.
   await client.query("SET LOCAL TIME ZONE 'UTC'");
