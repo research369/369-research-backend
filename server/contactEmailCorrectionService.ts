@@ -20,6 +20,7 @@ export const contactEmailCorrectionInputSchema = z.object({
 export type ContactEmailCorrectionInput = z.input<typeof contactEmailCorrectionInputSchema>;
 export type ContactEmailCorrectionResult = {
   success: true; customerId: number; orderId: string; email: string; unchanged: boolean;
+  deliveryIssuesResolved?: number;
 };
 const conflict = (message: string) => new TRPCError({ code: 'CONFLICT', message });
 
@@ -111,8 +112,37 @@ export async function correctCustomerOrderEmail(
       await client.query(`UPDATE orders SET email = $2${metadata.rows[0]?.present ? ', updated_at = NOW()' : ''} WHERE order_id = $1`,
       [input.orderId, input.email]);
     }
+    // Resolve only obsolete delivery incidents for this exact customer/order. The old
+    // address must be provable from the values locked above, or from an earlier
+    // committed correction receipt (important for an unchanged replay with a new id).
+    const resolved = await client.query(`
+      UPDATE customer_communications AS comm
+      SET delivery_issue_resolved_at = NOW(),
+          delivery_issue_resolved_by = $4,
+          delivery_issue_resolution = $5
+      WHERE comm.customer_id = $1 AND comm.order_id = $2
+        AND comm.delivery_issue_resolved_at IS NULL
+        AND lower(trim(comm.delivery_status)) IN ('delayed','bounced','failed','suppressed')
+        AND lower(trim(comm.recipient_email)) <> lower(trim($3))
+        AND (
+          lower(trim(comm.recipient_email)) = lower(trim($6))
+          OR lower(trim(comm.recipient_email)) = lower(trim($7))
+          OR EXISTS (
+            SELECT 1 FROM customer_order_email_corrections prior
+            WHERE prior.customer_id = $1 AND prior.order_id = $2
+              AND lower(trim(prior.new_email)) = lower(trim($3))
+              AND (lower(trim(comm.recipient_email)) = lower(trim(prior.old_customer_email))
+                OR lower(trim(comm.recipient_email)) = lower(trim(prior.old_order_email)))
+          )
+        )
+      RETURNING id`,
+    [input.customerId, input.orderId, input.email, actor.username, input.reason,
+      input.expectedCustomerEmail, input.expectedOrderEmail]);
+    const deliveryIssuesResolved = resolved.rowCount ?? 0;
     const result: ContactEmailCorrectionResult = { success: true, customerId: input.customerId,
-      orderId: input.orderId, email: input.email, unchanged: !customerChanged && !orderChanged };
+      orderId: input.orderId, email: input.email,
+      unchanged: !customerChanged && !orderChanged && deliveryIssuesResolved === 0,
+      ...(deliveryIssuesResolved > 0 ? { deliveryIssuesResolved } : {}) };
     await client.query(`INSERT INTO customer_order_email_corrections
       (request_id, actor_id, actor_name, customer_id, order_id, old_customer_email, old_order_email, new_email, reason, payload_hash, result)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,

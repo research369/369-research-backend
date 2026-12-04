@@ -41,7 +41,8 @@ before(async () => {
     CREATE TABLE orders(order_id VARCHAR(32) PRIMARY KEY, customer_id INTEGER, email VARCHAR(320), updated_at TIMESTAMPTZ,
       status TEXT, total NUMERIC, paid_at TIMESTAMPTZ, tracking_number TEXT, street TEXT, stock INTEGER);
     CREATE TABLE customer_communications(id INTEGER PRIMARY KEY, customer_id INTEGER, order_id TEXT,
-      recipient_email TEXT, delivery_status TEXT, delivery_issue_resolved_at TIMESTAMPTZ, body TEXT);
+      recipient_email TEXT, delivery_status TEXT, delivery_issue_resolved_at TIMESTAMPTZ,
+      delivery_issue_resolution TEXT, delivery_issue_resolved_by TEXT, body TEXT);
     CREATE TABLE operations_account_capability_grants(user_id INTEGER, capability TEXT CHECK(capability='operations_read'));
     INSERT INTO operations_account_capability_grants VALUES(2,'operations_read');`);
   await pool.query(migration);
@@ -58,8 +59,13 @@ beforeEach(async () => {
       VALUES('369-11420',497,'francy24@hotail.de','2026-01-01','zugestellt',199.95,'2026-01-01','DELIVERED','Original address',7),
       ('369-11419',497,'francy24@hotail.de','2026-01-01','zugestellt',9.95,'2026-01-01','KEEP','Historical address',4),
       ('369-11421',498,'other@example.invalid','2026-01-01','bezahlt',10.00,'2026-01-01',NULL,'Other address',2);
-    INSERT INTO customer_communications VALUES(1,497,'369-11420','francy24@hotail.de','delayed',NULL,'original sent mail'),
-      (2,497,'369-11420','francy24@hotmail.de','delivered',NULL,'already delivered resend');`);
+    INSERT INTO customer_communications VALUES
+      (1,497,'369-11420','francy24@hotail.de','delayed',NULL,NULL,NULL,'original sent mail'),
+      (2,497,'369-11420','francy24@hotmail.de','delivered',NULL,NULL,NULL,'already delivered resend'),
+      (3,497,'369-11419','francy24@hotail.de','delayed',NULL,NULL,NULL,'other order'),
+      (4,497,'369-11420','unknown@example.invalid','bounced',NULL,NULL,NULL,'unknown recipient'),
+      (5,497,'369-11420','francy24@hotail.de','failed','2026-01-02','already resolved','old-actor','preserved resolved'),
+      (6,497,'369-11420','francy24@hotail.de','suppressed',NULL,NULL,NULL,'original body');`);
 });
 after(async () => {
   await pool.end();
@@ -100,7 +106,7 @@ test('delivered-order correction updates only exact customer/target email and ti
   const before = await snapshot();
   const value = input();
   const result = await run(value);
-  assert.deepEqual(result, { success: true, customerId: 497, orderId: '369-11420', email: value.email, unchanged: false });
+  assert.deepEqual(result, { success: true, customerId: 497, orderId: '369-11420', email: value.email, unchanged: false, deliveryIssuesResolved: 2 });
   const after = await snapshot();
   const strip = (row: any) => { const { email, updated_at, ...rest } = row; return rest; };
   assert.deepEqual(after.customers.map(strip), before.customers.map(strip));
@@ -109,7 +115,14 @@ test('delivered-order correction updates only exact customer/target email and ti
   assert.equal(after.orders.find(o => o.order_id === value.orderId)!.email, value.email);
   assert.deepEqual(after.customers[1], before.customers[1]);
   assert.deepEqual(after.orders.filter(o => o.order_id !== value.orderId), before.orders.filter(o => o.order_id !== value.orderId));
-  assert.deepEqual(after.mail, before.mail);
+  const mailImmutable = (row: any) => { const { delivery_issue_resolved_at, delivery_issue_resolution, delivery_issue_resolved_by, ...rest } = row; return rest; };
+  assert.deepEqual(after.mail.map(mailImmutable), before.mail.map(mailImmutable));
+  assert.equal(after.mail.find(m => m.id === 1)!.delivery_issue_resolved_by, actor.username);
+  assert.equal(after.mail.find(m => m.id === 1)!.delivery_issue_resolution, value.reason);
+  assert.equal(after.mail.find(m => m.id === 6)!.delivery_issue_resolved_by, actor.username);
+  assert.equal(after.mail.find(m => m.id === 3)!.delivery_issue_resolved_at, null);
+  assert.equal(after.mail.find(m => m.id === 4)!.delivery_issue_resolved_at, null);
+  assert.equal(after.mail.find(m => m.id === 5)!.delivery_issue_resolved_by, 'old-actor');
   const receipt = (await pool.query('SELECT * FROM customer_order_email_corrections')).rows[0];
   assert.equal(receipt.old_customer_email, value.expectedCustomerEmail);
   assert.equal(receipt.old_order_email, value.expectedOrderEmail);
@@ -149,6 +162,20 @@ test('concurrent duplicate request commits exactly once; competing stale request
   await rejectsCode(run(input({ email: 'competing@example.invalid' })), 'CONFLICT');
   const receipt = (await pool.query('SELECT result FROM customer_order_email_corrections')).rows[0];
   assert.deepEqual(receipt.result, results[0]);
+});
+
+test('new unchanged request resolves a later obsolete incident using committed ledger proof', async () => {
+  const first = await run();
+  assert.equal(first.deliveryIssuesResolved, 2);
+  await pool.query(`INSERT INTO customer_communications
+    VALUES(7,497,'369-11420','francy24@hotail.de','bounced',NULL,NULL,NULL,'late original')`);
+  const replay = await run(input({
+    expectedCustomerEmail: 'francy24@hotmail.de', expectedOrderEmail: 'francy24@hotmail.de',
+    requestId: randomUUID(),
+  }));
+  assert.deepEqual(replay, { success: true, customerId: 497, orderId: '369-11420',
+    email: 'francy24@hotmail.de', unchanged: false, deliveryIssuesResolved: 1 });
+  assert.equal((await pool.query('SELECT delivery_issue_resolved_by FROM customer_communications WHERE id=7')).rows[0].delivery_issue_resolved_by, actor.username);
 });
 
 test('receipt-write failure rolls both customer and order updates back', async () => {

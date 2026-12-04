@@ -33,6 +33,9 @@ before(async () => {
     CREATE TABLE customers(id INTEGER PRIMARY KEY,email TEXT,updated_at TIMESTAMPTZ,street TEXT);
     CREATE TABLE orders(order_id TEXT PRIMARY KEY,customer_id INTEGER,email TEXT,updated_at TIMESTAMPTZ,
       total NUMERIC,status TEXT,street TEXT);
+    CREATE TABLE customer_communications(id SERIAL PRIMARY KEY,customer_id INTEGER,order_id TEXT,
+      recipient_email TEXT,delivery_status TEXT,delivery_issue_resolved_at TIMESTAMPTZ,
+      delivery_issue_resolution TEXT,delivery_issue_resolved_by TEXT);
     CREATE TABLE admin_change_events(id SERIAL PRIMARY KEY,actor TEXT,action TEXT,entity TEXT,entity_id TEXT,
       summary TEXT,metadata JSONB,created_at TIMESTAMPTZ DEFAULT NOW());`);
   await fixture.query(readFileSync(new URL('../drizzle/migrations/20261203_contact_email_write.sql', import.meta.url), 'utf8'));
