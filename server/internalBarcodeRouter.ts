@@ -189,7 +189,7 @@ async function bulkSchema(client: PoolClient): Promise<{ hash: string; tables: s
     AND c.relname IN ('articles','internal_article_barcodes','bundle_items','product_audit_log') ORDER BY c.relname,t.tgname`)).rows;
   for (const t of triggers) {
     const bodyHash = createHash("sha256").update(t.body.replace(/\s+/g, " ").trim()).digest("hex");
-    const expectedEvents = /BEFORE UPDATE OR DELETE ON/.test(t.definition);
+    const expectedEvents = /BEFORE (?:UPDATE OR DELETE|DELETE OR UPDATE) ON/.test(t.definition);
     const rowLevel = /FOR EACH ROW/.test(t.definition);
     const known = t.table_name === "articles" && t.tgname === "ops_console_article_guard"
       && expectedEvents && rowLevel
@@ -762,7 +762,7 @@ async function skuSingleOpsGuard(client: PoolClient): Promise<boolean> {
     FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_proc p ON p.oid=t.tgfoid
     WHERE n.nspname='public' AND NOT t.tgisinternal AND c.relname IN ('articles','internal_article_barcodes','bundle_items') ORDER BY c.relname,t.tgname`)).rows;
   for (const t of triggers) if (!(hasVersion && t.relname === "articles" && t.tgname === "ops_console_article_guard" && t.tgenabled === "O"
-    && /BEFORE UPDATE OR DELETE ON/.test(t.definition) && /FOR EACH ROW/.test(t.definition)
+    && /BEFORE (?:UPDATE OR DELETE|DELETE OR UPDATE) ON/.test(t.definition) && /FOR EACH ROW/.test(t.definition)
     && createHash("sha256").update(t.body.replace(/\s+/g, " ").trim()).digest("hex") === OPS_GUARD_BODY)) bulkFail("UNREVIEWED_SINGLE_WRITE_TRIGGER");
   if (hasVersion && (!columns.some(c => c.column_name === "ops_version" && c.udt_name === "int8")
     || !triggers.some(t => t.tgname === "ops_console_article_guard"))) bulkFail("REVIEWED_OPS_VERSION_GUARD_REQUIRED");
