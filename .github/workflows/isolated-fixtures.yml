@@ -14,6 +14,7 @@ jobs:
       matrix:
         suite:
           - test-account-security.sh
+          - test-contact-email.sh
           - test-campaign-account-permissions.sh
           - test-operations-permissions-cleanup.sh
           - test-order-recipient-correction.sh
@@ -30,6 +31,7 @@ jobs:
           - test-product-variant-release.sh
           - test-rpp-read.sh
           - test-rpp-referral.sh
+          - test-rpp-credit.sh
           - test-screenshot-order.sh
           - extra:permissions
           - extra:ledger

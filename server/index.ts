@@ -72,6 +72,7 @@ import {pepgptOffersRouter} from './pepgptOffersRouter.js';
 import {operationsRouter} from './operationsRouter.js';
 import {rppReadRouter} from './rppReadRouter.js';
 import {rppSyncRouter} from './rppSyncRouter.js';
+import {rppCreditRouter} from './rppCreditRouter.js';
 import {ensureRppReferralSchema,isRppReferralSchemaReady} from './rppReferralSchema.js';
 
 const app = express();
@@ -111,6 +112,10 @@ app.use('/api/rpp-sync', express.json({ limit: '6kb', inflate: false }));
 app.use('/api/rpp-sync', (err: any, _req: any, res: any, _next: any) => {
   res.set('Cache-Control', 'no-store');
   res.status(err.status === 413 ? 413 : 400).json({ error: 'invalid_request' });
+});
+app.use('/api/rpp-credit', express.json({ limit: '6kb', inflate: false }));
+app.use('/api/rpp-credit', (err: any, _req: any, res: any, _next: any) => {
+  res.set('Cache-Control', 'no-store');res.status(err.status === 413 ? 413 : 400).json({ error: 'invalid_request' });
 });
 app.use(express.json({ limit: "50mb" }));
 
@@ -198,6 +203,7 @@ app.use('/api/operations', operationsRouter);
 app.use("/api/jarvy-orders", jarvyOrderRouter);
 app.use('/api/rpp-read', rppReadRouter);
 app.use('/api/rpp-sync', rppSyncRouter);
+app.use('/api/rpp-credit', rppCreditRouter);
 
 // Manueller Backup-Trigger (gesichert mit WAWI_INTERNAL_KEY)
 app.post("/api/backup/trigger", async (req: any, res: any) => {
