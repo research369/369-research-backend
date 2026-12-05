@@ -30,12 +30,62 @@ function optionalSection(title: string, value: unknown): string {
   return `<section class="content-section"><h2>${escapeHtml(title)}</h2><p>${escapeHtml(text)}</p></section>`;
 }
 
+function safeVideoEmbedUrl(value: unknown): string | null {
+  if (typeof value !== "string" || !value.trim() || value.length > 2048) return null;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
+    const host = url.hostname.toLowerCase();
+    const youtubeIdPattern = /^[A-Za-z0-9_-]{11}$/;
+    if (host === "youtu.be") {
+      const id = url.pathname.split("/").filter(Boolean)[0] || "";
+      return youtubeIdPattern.test(id) ? `https://www.youtube-nocookie.com/embed/${id}` : null;
+    }
+    if (["youtube.com", "www.youtube.com", "m.youtube.com"].includes(host)) {
+      const match = url.pathname.match(/^\/(?:embed|shorts|live)\/([A-Za-z0-9_-]{11})(?:\/|$)/);
+      const id = url.pathname === "/watch" ? url.searchParams.get("v") || "" : match?.[1] || "";
+      return youtubeIdPattern.test(id) ? `https://www.youtube-nocookie.com/embed/${id}` : null;
+    }
+    if (["youtube-nocookie.com", "www.youtube-nocookie.com"].includes(host)) {
+      const match = url.pathname.match(/^\/embed\/([A-Za-z0-9_-]{11})(?:\/|$)/);
+      return match ? `https://www.youtube-nocookie.com/embed/${match[1]}` : null;
+    }
+    if (["vimeo.com", "www.vimeo.com"].includes(host)) {
+      const match = url.pathname.match(/(?:^|\/)(\d{1,20})(?:\/([A-Za-z0-9]+))?\/?$/);
+      const id = match?.[1] || "";
+      const privacyHash = url.searchParams.get("h") || match?.[2] || "";
+      if (!/^\d{1,20}$/.test(id) || (privacyHash && !/^[A-Za-z0-9]+$/.test(privacyHash))) return null;
+      return `https://player.vimeo.com/video/${id}${privacyHash ? `?h=${encodeURIComponent(privacyHash)}` : ""}`;
+    }
+    if (host === "player.vimeo.com") {
+      const match = url.pathname.match(/^\/video\/(\d{1,20})(?:\/([A-Za-z0-9]+))?\/?$/);
+      const privacyHash = url.searchParams.get("h") || match?.[2] || "";
+      if (!match || (privacyHash && !/^[A-Za-z0-9]+$/.test(privacyHash))) return null;
+      return `https://player.vimeo.com/video/${match[1]}${privacyHash ? `?h=${encodeURIComponent(privacyHash)}` : ""}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeVideoEntries(value: unknown): Array<{ title: string; url: string }> {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== "object") return [];
+    const title = typeof (entry as Record<string, unknown>).title === "string" ? (entry as Record<string, string>).title.trim() : "";
+    const url = typeof (entry as Record<string, unknown>).url === "string" ? (entry as Record<string, string>).url.trim() : "";
+    return title && safeVideoEmbedUrl(url) ? [{ title, url }] : [];
+  });
+}
+
 function renderProductCard(input: {
   articleName: string;
   strength?: string | null;
   batchNumber?: string | null;
   protocolText?: string | null;
   productNote?: string | null;
+  videos?: Array<{ title: string; url: string }>;
   recommendations?: Array<{ id: string; name: string }>;
 }): string {
   const name = escapeHtml(input.articleName);
@@ -43,6 +93,13 @@ function renderProductCard(input: {
   const batch = String(input.batchNumber ?? "").trim();
   const detail = optionalSection("Protokoll:", input.protocolText);
   const note = optionalSection("Ergänzung zum Produkt", input.productNote);
+  const videos = (input.videos || []).flatMap((video) => {
+    const title = String(video.title || "").trim();
+    const embedUrl = safeVideoEmbedUrl(video.url);
+    return title && embedUrl
+      ? [`<section class="video-section"><h2>${escapeHtml(title)}</h2><div class="video-frame"><iframe title="${escapeHtml(title)}" src="${escapeHtml(embedUrl)}" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe></div></section>`]
+      : [];
+  }).join("");
   const recommendations = (input.recommendations || []).slice(0, 3);
   const recommendationsHtml = recommendations.length
     ? `<section class="content-section"><h2>Passende Produkte</h2><ul>${recommendations.map((item) => `<li><a href="https://www.369research.eu/product/${encodeURIComponent(item.id)}">${escapeHtml(item.name)}</a></li>`).join("")}</ul></section>`
@@ -64,7 +121,7 @@ function renderProductCard(input: {
     @keyframes foil{0%,24%{transform:translateX(-48%) rotate(9deg)}70%,100%{transform:translateX(48%) rotate(9deg)}}
     .eyebrow{margin:0 0 32px;color:#66707d;font-size:11px;font-weight:700;letter-spacing:.2em;text-transform:uppercase}.product-name{margin:0;color:#171b20;font-family:Georgia,"Times New Roman",serif;font-size:clamp(28px,7vw,42px);font-weight:600;line-height:1.08;overflow-wrap:anywhere;text-shadow:0 1px #fff}
     .strength{margin:12px 0 0;color:#4d5661;font-size:17px;font-weight:600;letter-spacing:.035em}.batch{display:inline-flex;gap:8px;align-items:center;margin-top:24px;padding:8px 12px;border:1px solid #9098a344;border-radius:999px;background:#ffffff75;color:#444d58;font-size:12px}
-    .content{margin:26px 4px 0}.content-section{padding:18px 0;border-bottom:1px solid #cbd0d6}.content-section h2{margin:0 0 8px;color:#555f6a;font-size:13px;font-weight:700;letter-spacing:.02em}.content-section p{margin:0;color:#242a30;font-size:15px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}.content-section ul{display:grid;gap:8px;margin:0;padding:0;list-style:none}.content-section a{color:#303b48;text-decoration:underline;text-underline-offset:3px}
+    .content{margin:26px 4px 0}.content-section{padding:18px 0;border-bottom:1px solid #cbd0d6}.content-section h2{margin:0 0 8px;color:#555f6a;font-size:13px;font-weight:700;letter-spacing:.02em}.content-section p{margin:0;color:#242a30;font-size:15px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}.content-section ul{display:grid;gap:8px;margin:0;padding:0;list-style:none}.content-section a{color:#303b48;text-decoration:underline;text-underline-offset:3px}.video-section{padding:18px 0;border-bottom:1px solid #cbd0d6}.video-section h2{margin:0 0 10px;color:#303944;font-size:16px;font-weight:650}.video-frame{position:relative;overflow:hidden;aspect-ratio:16/9;border-radius:16px;background:#171a1f;box-shadow:0 8px 24px #25303d20}.video-frame iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
     @media(prefers-reduced-motion:reduce){.card:before{animation:none;transform:translateX(0) rotate(9deg);opacity:.28}}
     @media(max-width:420px){body{padding:18px 12px}.card{min-height:230px;padding:28px 22px;border-radius:22px}.eyebrow{margin-bottom:26px}}
   </style>
@@ -76,7 +133,7 @@ function renderProductCard(input: {
     ${strength ? `<p class="strength">${escapeHtml(strength)}</p>` : ""}
     ${batch ? `<p class="batch"><span>Batch</span><strong>${escapeHtml(batch)}</strong></p>` : ""}
   </article>
-  <div class="content">${detail}${note}${recommendationsHtml}</div>
+  <div class="content">${detail}${note}${videos}${recommendationsHtml}</div>
 </main></body></html>`;
 }
 
@@ -94,6 +151,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
               p.strength_label,
               p.protocol_text,
               p.product_note,
+              p.video_entries,
               p.recommended_shop_product_ids,
               t.batch_id,
               CASE WHEN b.article_id = t.article_id THEN b.batch_number ELSE NULL END AS batch_number
@@ -125,7 +183,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-src https://www.youtube-nocookie.com https://player.vimeo.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       "X-Robots-Tag": "noindex, nofollow",
     });
     return res.status(200).type("html").send(renderProductCard({
@@ -134,6 +192,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
       batchNumber: row.batch_number,
       protocolText: row.protocol_text,
       productNote: row.product_note,
+      videos: normalizeVideoEntries(row.video_entries),
       recommendations: recommendationIds.flatMap((id: string) => {
         const name = recommendationNames.get(id);
         return typeof name === "string" ? [{ id, name }] : [];
@@ -154,7 +213,7 @@ export const productQrAdminRouter = router({
       const result = await pool.query(
         `SELECT a.id AS article_id, COALESCE(p.display_name, a.name) AS article_name,
                 p.strength_label, a.is_active,
-                p.protocol_text, p.product_note, p.recommended_shop_product_ids,
+                p.protocol_text, p.product_note, p.video_entries, p.recommended_shop_product_ids,
                 p.updated_at, p.updated_by,
                 (SELECT COUNT(*)::int FROM product_qr_tokens t WHERE t.article_id = a.id) AS token_count
            FROM articles a
@@ -171,6 +230,7 @@ export const productQrAdminRouter = router({
         isActive: Number(row.is_active) === 1,
         protocolText: row.protocol_text || "",
         productNote: row.product_note || "",
+        videos: normalizeVideoEntries(row.video_entries),
         recommendedShopProductIds: Array.isArray(row.recommended_shop_product_ids) ? row.recommended_shop_product_ids : [],
         tokenCount: Number(row.token_count || 0),
         updatedAt: row.updated_at || null,
@@ -183,6 +243,10 @@ export const productQrAdminRouter = router({
       articleId: z.number().int().positive(),
       protocolText: z.string().max(20000),
       productNote: z.string().max(20000),
+      videos: z.array(z.object({
+        title: z.string().trim().min(1).max(160),
+        url: z.string().trim().min(1).max(2048).refine((value) => safeVideoEmbedUrl(value) !== null, "Nur gültige HTTPS-YouTube- oder Vimeo-URLs sind erlaubt"),
+      }).strict()).max(20).optional(),
       recommendedShopProductIds: z.array(z.string().trim().min(1).max(120)).max(3),
     }))
     .mutation(async ({ input, ctx }) => {
@@ -202,14 +266,15 @@ export const productQrAdminRouter = router({
       }
       await pool.query(
         `INSERT INTO product_qr_pages
-          (article_id, protocol_text, product_note, recommended_shop_product_ids, updated_by)
-         VALUES ($1, $2, $3, $4::jsonb, $5)
+          (article_id, protocol_text, product_note, video_entries, recommended_shop_product_ids, updated_by)
+         VALUES ($1, $2, $3, COALESCE($4::jsonb, '[]'::jsonb), $5::jsonb, $6)
          ON CONFLICT (article_id) DO UPDATE SET
            protocol_text = EXCLUDED.protocol_text,
            product_note = EXCLUDED.product_note,
+           video_entries = CASE WHEN $4::jsonb IS NULL THEN product_qr_pages.video_entries ELSE EXCLUDED.video_entries END,
            recommended_shop_product_ids = EXCLUDED.recommended_shop_product_ids,
            updated_at = NOW(), updated_by = EXCLUDED.updated_by`,
-        [input.articleId, input.protocolText, input.productNote, JSON.stringify(input.recommendedShopProductIds), ctx.user?.username || "product_manager"],
+        [input.articleId, input.protocolText, input.productNote, input.videos === undefined ? null : JSON.stringify(input.videos), JSON.stringify(input.recommendedShopProductIds), ctx.user?.username || "product_manager"],
       );
       return { success: true };
     }),

@@ -16,6 +16,7 @@ export async function ensureProductQrSchema(): Promise<void> {
       protocol_text TEXT NOT NULL DEFAULT '',
       product_note TEXT NOT NULL DEFAULT '',
       recommended_shop_product_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+      video_entries JSONB NOT NULL DEFAULT '[]'::jsonb,
       coa_enabled BOOLEAN NOT NULL DEFAULT FALSE,
       created_at TIMESTAMP NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
@@ -27,6 +28,7 @@ export async function ensureProductQrSchema(): Promise<void> {
     );
     ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS display_name TEXT;
     ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS strength_label VARCHAR(100);
+    ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS video_entries JSONB NOT NULL DEFAULT '[]'::jsonb;
 
     CREATE TABLE IF NOT EXISTS product_qr_tokens (
       token VARCHAR(80) PRIMARY KEY,
