@@ -39,6 +39,7 @@ import { ensureNasalDiySetSchema } from "./nasalDiySetSchema.js";
 import { ensureAddressValidationSchema } from "./addressValidationSchema.js";
 import { ensureCustomerDossierSchema } from "./customerDossierSchema.js";
 import { ensureQrCampaignSchema } from "./qrCampaignSchema.js";
+import { ensureProductQrSchema } from "./productQrSchema.js";
 import { ensureInternalBarcodeSchema } from "./internalBarcodeSchema.js";
 import { ensureDiscountProvenanceSchema } from "./discountProvenanceSchema.js";
 import { ensureShipmentLabelOverrideConfig } from "./shipmentLabelOverrideConfig.js";
@@ -50,6 +51,7 @@ import { repairFinnCurrentShippingAddress } from "./finnCurrentShippingAddressRe
 import { ensurePartnerFinancialSchema, isPartnerFinancialSchemaReady } from "./partnerFinancialSchema.js";
 import { ensureFollowUpTermsSchema } from "./followUpTermsSchema.js";
 import { qrRedirectRouter } from "./qrRedirectRouter.js";
+import { productQrPublicRouter } from "./productQrRouter.js";
 import { ensurePeps4petsCheckoutSchema, isPeps4petsCheckoutSchemaReady } from "./peps4petsCheckoutSchema.js";
 import { ensureGoodieSchema } from "./goodieSchema.js";
 import { ensureCustomerOrderBlockSchema } from "./customerOrderBlockService.js";
@@ -200,9 +202,9 @@ app.use((_req, res, next) => {
 // provider event itself waits for the same ready gate as all other business routes.
 app.use(resendWebhookRouter);
 
-// First-party marketing QR redirects. Only `/r/*` is mounted here; `/i/*` remains
-// reserved for the prepared individual product/serial URLs.
+// First-party marketing and product QR flows use separate routers and tables.
 app.use(qrRedirectRouter);
+app.use(productQrPublicRouter);
 
 app.use("/api/jarvy-read", jarvyReadRouter);
 app.use('/api/guardian', guardianInventoryRouter);
@@ -508,6 +510,14 @@ async function start() {
     await ensureQrCampaignSchema();
   } catch (err) {
     console.warn("[Server] QR campaign schema migration failed:", err);
+  }
+
+  // Product QR pages use separate tables and the reserved /i/:token namespace.
+  // The additive setup is isolated from marketing attribution and inventory writes.
+  try {
+    await ensureProductQrSchema();
+  } catch (err) {
+    console.warn("[Server] Product QR schema migration failed:", err);
   }
 
   // Additive, admin-only registry for reusable internal variant barcodes.
