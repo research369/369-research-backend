@@ -278,6 +278,12 @@ test("real allowlist verifies every native metadata type and exports actual Zod 
   for(const excluded of ["order.create","order.cancel","order.delete","order.deleteNoRestock","order.updateStatus","customer.delete","shopSettings.set","shopSettings.getAll","productAdmin.rollback","partnerBanking.transfer","screenshotOrder.extract"])
     assert.equal(actual.has(excluded),false,excluded);
   assert.deepEqual(actual.get("crmCommunication.sendEmail")?.scopes,["communications.send"]);
+  const reopenPreview=actual.get('order.manualPaidReopenPreview')!,reopen=actual.get('order.reopenManualPaid')!;
+  assert.equal(reopenPreview.type,'query');assert.deepEqual(reopenPreview.scopes,['orders.read']);
+  assert.equal(reopen.type,'mutation');assert.deepEqual(reopen.scopes,['orders.write']);
+  await reopen.validateInput({orderId:'369-11421',reason:'Synthetic correction'});
+  await assert.rejects(reopen.validateInput({orderId:'369-11421',reason:'Synthetic',status:'bezahlt'}));
+  await assert.rejects(reopen.validateInput({orderId:'369-11421',reason:'Synthetic',sendShippingEmail:true}));
   const productQrImport=actual.get("productQr.importTokens")!;
   assert.equal(productQrImport.type,"mutation");assert.deepEqual(productQrImport.scopes,["catalog.write"]);
   assert.deepEqual(productQrImport.allowedAgentIds,["c3de5af0-8240-48d7-8377-67b8b0625cc8"]);

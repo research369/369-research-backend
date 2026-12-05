@@ -3,7 +3,8 @@ import { randomUUID, createHash } from 'node:crypto';
 import test, { before, beforeEach, after, mock } from 'node:test';
 import { eq } from 'drizzle-orm';
 import { ENV } from './env.js';
-import { getDb,getPool,closeDb } from './db.js';
+import { getDb,getPool,closeDb,withReadOnlyDatabase } from './db.js';
+import { manualPaidReopenPreview } from './manualPaidReopenService.js';
 import { orders } from '../drizzle/schema.js';
 import { ensurePriorityOrderIntegritySchema } from './priorityOrderIntegrity.js';
 import { ensurePartnerFinancialSchema } from './partnerFinancialSchema.js';
@@ -739,4 +740,90 @@ test('review order reads use a bounded read-only snapshot and reset local settin
   assert.equal((await s.reviewOrders({transferId:810})).total,1);
   assert.deepEqual(await reviewReadSnapshot(),before);assert.equal(network,0);
  } finally {await nativeReadPool.end();}
+});
+
+// Manual-paid correction: never a payment authorization or communication event.
+async function reopen(id='369-11408',actor='synthetic-admin') {
+ return db.transaction((tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:id,status:'offen',actor}));
+}
+async function reopenAudits(id='369-11408') {return (await pool.query("SELECT * FROM priority_order_actions WHERE order_id=$1 AND action LIKE 'reopen:%' ORDER BY created_at,action",[id])).rows;}
+test('manual paid -> normal open clears assertion and audits old time once; old unseen transfers review, explicit assign alone authorizes receipt',async()=>{
+ await order();const before=await state(),s=await activate();
+ const paidAt=new Date('2026-12-02T02:01:20Z');await db.transaction((tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'bezahlt',observedPaidAt:paidAt}));
+ await runOrderStatusFinancialTask(db,'369-11408','bezahlt');
+ await reopen();await reopen();const opened=await state(),audit=await reopenAudits();
+ assert.equal(opened.status,'offen');assert.equal(opened.paid_at,null);assert.equal(audit.length,1);assert.equal(audit[0].actor,'synthetic-admin');assert.equal(JSON.parse(audit[0].reason).oldPaidAt,paidAt.toISOString());
+ for(const key of ['total','subtotal','shipping','discount','packed_at','shipped_at','delivered_at','cancelled_at'])assert.deepEqual(opened[key],before[key]);
+ records=[transfer(810)];await s.cycle();await s.cycle();const row=(await ledger())[0];
+ assert.equal(row.decision,'review');assert.equal(row.review_reason,'manual_paid_reopened');assert.equal(sends.length,0);assert.equal((await state()).paid_at,null);
+ assert.ok((await s.reviewOrders({transferId:810})).orders.some(o=>o.orderId==='369-11408'));
+ const preview=await s.reviewPreview({transferId:810});assert.equal(preview.canConfirm,true);assert.equal(preview.selectedOrder!.orderId,'369-11408');assert.equal(sends.length,0);
+ assert.equal((await s.reconcileOpenWiseOrdersWithoutReceipt([{orderId:'369-11408',transferId:810}]))[0].reason,'manual_paid_reopened');assert.equal((await state()).paid_at,null);assert.equal(sends.length,0);
+ await decide(s);assert.equal(sends.length,0);assert.equal((await state()).status,'bezahlt');await s.cycle();await s.cycle();assert.equal(sends.length,1);assert.equal(network,0);
+});
+test('already_paid observed then reopened atomically becomes sticky review retaining all original evidence, activation and resolutions',async()=>{
+ await order();const s=await activate();records=[transfer(810)];await db.transaction((tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'bezahlt'}));await s.cycle();
+ const old=(await ledger())[0],cutoff=(await s.status()).activatedAt;assert.equal(old.decision,'already_paid');
+ await reopen();const changed=(await ledger())[0];
+ assert.deepEqual({...changed,decision:old.decision,review_reason:old.review_reason},old);
+ assert.equal(changed.decision,'review');assert.equal(changed.review_reason,'manual_paid_reopened');
+ assert.equal((await s.reviewList()).total,1);await s.cycle();await service().cycle();assert.deepEqual((await ledger())[0],changed);
+ assert.equal((await s.status()).activatedAt,cutoff);assert.equal((await pool.query('SELECT count(*)::int n FROM wise_payment_review_resolutions')).rows[0].n,0);
+ assert.equal(sends.length,0);assert.equal((await state()).paid_at,null);assert.ok((await tasks()).every((t:any)=>t.task!=='payment_receipt'));assert.equal(network,0);
+});
+test('pending and unseen old pending become sticky review, completion never auto pays; truly new post-reopen incoming retains automation',async()=>{
+ await order();const s=await activate();records=[transfer(820,'369-11408',{status:'processing'})];await s.cycle();assert.equal((await ledger())[0].decision,'pending');
+ await db.transaction((tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'bezahlt'}));await reopen();assert.equal((await ledger())[0].decision,'review');
+ records.push(transfer(821,'369-11408',{status:'processing'}));await s.cycle();assert.ok((await ledger()).every((r:any)=>r.decision==='review'&&r.review_reason==='manual_paid_reopened'));
+ records=records.map(r=>({...r,status:'outgoing_payment_sent'}));await s.cycle();assert.equal((await state()).paid_at,null);assert.equal(sends.length,0);
+ // Synthetic clock advances past the real PostgreSQL correction timestamp.
+ const created=new Date(Date.now()+5000);clock=new Date(created.getTime()+5000);
+ records=[transfer(822,'369-11408',{created:created.toISOString().replace('T',' ').replace(/\.\d{3}Z$/,'')})];await s.cycle();
+ assert.equal((await ledger()).find((r:any)=>Number(r.transfer_id)===822).decision,'applied');assert.equal(sends.length,1);assert.equal(network,0);
+});
+test('true applied Wise, bank, fulfilment and receipt evidence deny false-open without erasing any historical rows',async()=>{
+ await order();const s=await activate();records=[transfer()];await s.cycle();const before=await state(),history=await ledger();
+ await assert.rejects(reopen(),/WISE_APPLIED_PAYMENT_REVIEW_REQUIRED/);assert.deepEqual(await state(),before);assert.deepEqual(await ledger(),history);assert.equal((await reopenAudits()).length,0);
+ for(const [id,extra,reason] of [
+  ['369-12000',{status:'bezahlt',paidAt:clock,bunqPaymentId:'synthetic-bank'},'BANK_PAYMENT'],
+  ['369-12001',{status:'bezahlt',paidAt:clock,packedAt:clock},'FULFILMENT'],
+  ['369-12002',{status:'versendet',paidAt:clock,shippedAt:clock,trackingNumber:'SYNTHETIC'},'FULFILMENT'],
+ ] as [string,any,string][]){await order(id,extra);const original=await state(id);await assert.rejects(reopen(id),new RegExp(reason));assert.deepEqual(await state(id),original);}
+ await order('369-12003',{status:'bezahlt',paidAt:clock});await pool.query("INSERT INTO priority_order_tasks(order_id,task,state) VALUES('369-12003','payment_receipt','unknown')");
+ await assert.rejects(reopen('369-12003'),/PAYMENT_HISTORY/);assert.equal(sends.length,1);assert.equal(network,0);
+});
+test('already open stray paidAt repair works without old audit; second real reopen keeps separate audit and cutoff',async()=>{
+ const paid=new Date('2026-12-02T02:01:20Z');await order('369-11408',{status:'offen',paidAt:paid});await reopen();assert.equal((await state()).paid_at,null);
+ await db.transaction((tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'bezahlt',observedPaidAt:new Date('2026-12-03T02:01:20Z')}));await reopen();await reopen();
+ const audits=await reopenAudits();assert.equal(audits.length,2);assert.notEqual(audits[0].action,audits[1].action);assert.deepEqual(audits.map((r:any)=>JSON.parse(r.reason).oldPaidAt),[paid.toISOString(),'2026-12-03T02:01:20.000Z']);assert.equal(sends.length,0);
+});
+test('reopen waits on the exact Wise writer session key BEFORE canonical order lock; worker observes repaired state, no deadlock',async()=>{
+ await order('369-11408',{status:'bezahlt',paidAt:clock});const client=await pool.connect();
+ await client.query("SELECT pg_advisory_lock(hashtextextended('369:wise-payment-reconciliation:v1',0))");
+ let settled=false;const correction=reopen().then(()=>{settled=true;});
+ try {await new Promise(r=>setTimeout(r,80));assert.equal(settled,false);await client.query('BEGIN');await client.query("SELECT * FROM orders WHERE order_id='369-11408' FOR UPDATE NOWAIT");await client.query('COMMIT');}
+ finally{await client.query("SELECT pg_advisory_unlock(hashtextextended('369:wise-payment-reconciliation:v1',0))");client.release();}
+ await correction;assert.equal((await state()).paid_at,null);assert.equal((await reopenAudits()).length,1);assert.equal(sends.length,0);
+});
+test('reopen audit failure rolls back marker, Wise review and pending tasks in the same transaction',async()=>{
+ await order('369-11408',{status:'bezahlt',paidAt:clock});const s=await activate();records=[transfer()];await s.cycle();const before=await state(),old=await ledger(),oldTasks=await tasks();
+ await pool.query(`CREATE OR REPLACE FUNCTION reopen_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'REOPEN_AUDIT_FAIL'; END $$; CREATE TRIGGER reopen_audit_fail BEFORE INSERT ON priority_order_actions FOR EACH ROW EXECUTE FUNCTION reopen_fail()`);
+ try {await assert.rejects(reopen(),/REOPEN_AUDIT_FAIL|Failed query/);assert.deepEqual(await state(),before);assert.deepEqual(await ledger(),old);assert.deepEqual(await tasks(),oldTasks);}
+ finally{await pool.query('DROP TRIGGER reopen_audit_fail ON priority_order_actions');}
+ assert.equal(sends.length,0);
+});
+
+test('real reopen preview exposes paid/pending observations, finance/receipt states, guards and hashes without any mutation/API/install',async()=>{
+ await order('369-11408',{status:'bezahlt',paidAt:clock});const s=await activate();records=[transfer(850),transfer(851,'VZ 369 11408',{status:'processing'})];await s.cycle();
+ const original=await ledger(),originalTasks=await tasks(),originalOrder=await state();
+ const p=await withReadOnlyDatabase(async()=>manualPaidReopenPreview(await getDb(),'369-11408'));
+ assert.equal(p.canReopen,true);assert.equal(p.wiseLedger.length,2);assert.equal(p.counts.wiseLedger,2);assert.equal(p.wiseLedger[0].decision,'already_paid');assert.equal(p.wiseLedger[1].decision,'pending');assert.equal(p.wiseLedger[0].evidence_sha256,original[0].evidence_sha256);
+ assert.deepEqual(await ledger(),original);assert.deepEqual(await tasks(),originalTasks);assert.deepEqual(await state(),originalOrder);assert.equal(sends.length,0);assert.equal(network,0);
+ await reopen();const after=await withReadOnlyDatabase(async()=>manualPaidReopenPreview(await getDb(),'369-11408'));assert.equal(after.alreadyOpenUnpaid,true);assert.equal(after.audits.length,1);assert.equal(after.wiseLedger.length,2);
+});
+test('latest distinct reopen cutoff catches transfer between two manual corrections, not just before first correction',async()=>{
+ await order('369-11408',{status:'bezahlt',paidAt:clock});const s=await activate();await reopen();
+ await db.transaction((tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'bezahlt'}));await reopen();const audits=await reopenAudits();
+ const base=new Date('2026-12-02T02:00:00Z');await pool.query('UPDATE priority_order_actions SET created_at=$1 WHERE order_id=$2 AND action=$3',[new Date(base.getTime()+30_000),'369-11408',audits[0].action]);await pool.query('UPDATE priority_order_actions SET created_at=$1 WHERE order_id=$2 AND action=$3',[new Date(base.getTime()+90_000),'369-11408',audits[1].action]);
+ records=[transfer(860,'369-11408',{created:'2026-12-02 02:01:00'})];await s.cycle();assert.equal((await ledger())[0].review_reason,'manual_paid_reopened');assert.equal((await state()).paid_at,null);assert.equal(sends.length,0);
 });

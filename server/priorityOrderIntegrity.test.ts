@@ -520,3 +520,139 @@ test('ACTUAL order.update: paid invoice remains immutable archive, amendment bin
   await pool.query('CREATE TRIGGER priority_fail_audit BEFORE INSERT ON priority_order_actions FOR EACH ROW EXECUTE FUNCTION priority_fail()');const before=await editSnapshot();
   try{await assert.rejects(caller().update({...next,shipping:10,total:301.55}),/LOCAL_INJECTED|Failed query/);assert.deepEqual(await editSnapshot(),before);}finally{await pool.query('DROP TRIGGER priority_fail_audit ON priority_order_actions');}
 });
+
+// Canonical manual-paid reopen without optional Wise schema/migrations.
+test('normal admin updateStatus back to open repairs stray/manual assertion, preserves stock/prices/history and records actor once',async()=>{
+ await seedOrder('REOPEN');await movement('REOPEN',9001,-1);
+ const original=(await pool.query("SELECT * FROM orders WHERE order_id='REOPEN'")).rows[0],items=(await pool.query('SELECT * FROM order_items')).rows,history=(await pool.query('SELECT * FROM stock_history')).rows;
+ const paid=await caller().updateStatus({orderId:'REOPEN',status:'bezahlt'});assert.equal(paid.emailSent,false);
+ const savedPaid=(await pool.query("SELECT paid_at FROM orders WHERE order_id='REOPEN'")).rows[0].paid_at;
+ const p=await caller().manualPaidReopenPreview({orderId:'REOPEN'});assert.equal(p.canReopen,true);assert.equal(p.installed.wise,false);assert.equal(p.financialTasks[0].state,'done');assert.equal(p.counts.kwkEntries,0);
+ const reopened=await caller().updateStatus({orderId:'REOPEN',status:'offen'});assert.equal(reopened.emailSent,false);await caller().updateStatus({orderId:'REOPEN',status:'offen'});
+ const order=(await pool.query("SELECT * FROM orders WHERE order_id='REOPEN'")).rows[0];assert.equal(order.paid_at,null);assert.equal(order.status,'offen');
+ for(const key of ['total','subtotal','discount','shipping','credit_used','kwk_credit_used','partner_commission','packed_at','shipped_at','delivered_at','cancelled_at'])assert.deepEqual(order[key],original[key]);
+ assert.deepEqual((await pool.query('SELECT * FROM order_items')).rows,items);assert.deepEqual((await pool.query('SELECT * FROM stock_history')).rows,history);assert.equal(await stock(),9);
+ const audit=(await pool.query("SELECT * FROM priority_order_actions WHERE action LIKE 'reopen:%'")).rows;assert.equal(audit.length,1);assert.equal(audit[0].actor,'local-admin');assert.equal(JSON.parse(audit[0].reason).oldPaidAt,savedPaid.toISOString());assert.equal(external,0);
+ assert.equal((await caller().manualPaidReopenPreview({orderId:'REOPEN'})).alreadyOpenUnpaid,true);
+});
+test('operations preview is read-only and exact admin mutation uses the same correction guard, not a status/payment/mail bypass',async()=>{
+ await seedOrder('REOPEN',{status:'offen',paidAt:new Date('2026-12-05T01:16:47.608Z')});
+ const before=await editSnapshot();await caller().manualPaidReopenPreview({orderId:'REOPEN'});assert.deepEqual(await editSnapshot(),before);
+ const result=await caller().reopenManualPaid({orderId:'REOPEN',reason:'Synthetic mistaken manual payment'});assert.equal(result.emailSent,false);assert.equal(result.paymentOrRefundInitiated,false);
+ const audit=(await pool.query("SELECT reason FROM priority_order_actions WHERE order_id='REOPEN'")).rows[0];assert.equal(JSON.parse(audit.reason).operatorReason,'Synthetic mistaken manual payment');
+ const nonadmin=orderRouter.createCaller({req:{headers:{}},res:{},user:{id:3,username:'synthetic-pack',role:'packing'}} as any);
+ await assert.rejects(nonadmin.manualPaidReopenPreview({orderId:'REOPEN'}));await assert.rejects(nonadmin.reopenManualPaid({orderId:'REOPEN',reason:'Synthetic denied'}));
+ await assert.rejects(caller().reopenManualPaid({orderId:'REOPEN',reason:'Synthetic',status:'bezahlt'} as any));assert.equal(external,0);
+});
+test('manual paid KWK release is additively compensated back to pending; repeated reopen/repaid releases net once without partner/redemption loss',async()=>{
+ await seedOrder('REOPEN',{kwkCode:'KWK-2'});
+ await pool.query("INSERT INTO kwk_referrals(kwk_id,order_id,commission_amount) VALUES(2,'REOPEN',5); INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(2,'REOPEN','pending_credit',5,'pending')");
+ await caller().updateStatus({orderId:'REOPEN',status:'bezahlt'});
+ const originals=(await pool.query("SELECT * FROM kwk_ledger WHERE order_id='REOPEN' ORDER BY id")).rows;assert.equal(originals.length,2);
+ assert.equal((await pool.query('SELECT credit_available FROM kwk_accounts WHERE id=2')).rows[0].credit_available,'5.00');
+ await caller().updateStatus({orderId:'REOPEN',status:'offen'});await caller().updateStatus({orderId:'REOPEN',status:'offen'});
+ assert.deepEqual((await pool.query("SELECT * FROM kwk_ledger WHERE order_id='REOPEN' ORDER BY id LIMIT 2")).rows,originals);
+ const balance=(await pool.query('SELECT credit_available,credit_pending FROM kwk_accounts WHERE id=2')).rows[0];assert.deepEqual(balance,{credit_available:'0.00',credit_pending:'5.00'});
+ assert.equal((await pool.query("SELECT status FROM kwk_referrals WHERE order_id='REOPEN'")).rows[0].status,'pending');assert.equal(await count('partner_transactions'),0);
+ await caller().updateStatus({orderId:'REOPEN',status:'bezahlt'});await caller().updateStatus({orderId:'REOPEN',status:'bezahlt'});
+ assert.deepEqual((await pool.query('SELECT credit_available,credit_pending FROM kwk_accounts WHERE id=2')).rows[0],{credit_available:'5.00',credit_pending:'0.00'});
+ await caller().updateStatus({orderId:'REOPEN',status:'offen'});await caller().updateStatus({orderId:'REOPEN',status:'bezahlt'});
+ assert.equal((await pool.query('SELECT credit_available FROM kwk_accounts WHERE id=2')).rows[0].credit_available,'5.00');
+ assert.equal((await pool.query("SELECT count(*)::int n FROM priority_order_actions WHERE order_id='REOPEN' AND action LIKE 'reopen:%'")).rows[0].n,2);assert.equal(external,0);
+ // Subsequent real cancellation must compensate the net, not all old releases twice.
+ await caller().updateStatus({orderId:'REOPEN',status:'storniert'});assert.equal((await pool.query('SELECT credit_available FROM kwk_accounts WHERE id=2')).rows[0].credit_available,'0.00');
+});
+test('pending-only KWK and checkout redemptions remain untouched; spent/ambiguous credit and genuine partner booking safely deny with no false open',async()=>{
+ await seedOrder('PENDING');await pool.query("INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(2,'PENDING','pending_credit',5,'pending')");
+ await pool.query("UPDATE orders SET status='bezahlt',paid_at=now() WHERE order_id='PENDING'");
+ const pending=(await pool.query('SELECT * FROM kwk_ledger')).rows;await caller().updateStatus({orderId:'PENDING',status:'offen'});assert.deepEqual((await pool.query('SELECT * FROM kwk_ledger')).rows,pending);
+ await seedOrder('SPENT');await pool.query("INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(2,'SPENT','pending_credit',5,'pending')");await caller().updateStatus({orderId:'SPENT',status:'bezahlt'});
+ await pool.query("INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(2,'ANOTHER','redeemed',-5,'confirmed')");await syncKwkAccountCache(2,pool);
+ const spent=await editSnapshot();const p=await caller().manualPaidReopenPreview({orderId:'SPENT'});assert.equal(p.canReopen,false);assert.match(p.blockingReason!,/KWK_CREDIT_ALREADY_SPENT/);
+ await assert.rejects(caller().updateStatus({orderId:'SPENT',status:'offen'}),/KWK_CREDIT_ALREADY_SPENT/);assert.deepEqual(await editSnapshot(),spent);
+ await seedOrder('REDEMPTION',{status:'bezahlt',paidAt:new Date(),creditUsed:'3',kwkCreditUsed:'2'});
+ await pool.query("INSERT INTO partners(id,partner_number,name,code,credit_balance) VALUES(1,'SYNTHETIC','Synthetic','SYNTHETIC',7); INSERT INTO partner_transactions(partner_id,type,amount,balance_after,order_id,status) VALUES(1,'einloesung',-3,7,'REDEMPTION','normal'); INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(1,'REDEMPTION','redeemed',-2,'confirmed')");
+ const redemptions=(await pool.query("SELECT * FROM partner_transactions WHERE order_id='REDEMPTION'")).rows,kwk=(await pool.query("SELECT * FROM kwk_ledger WHERE order_id='REDEMPTION'")).rows;
+ await caller().updateStatus({orderId:'REDEMPTION',status:'offen'});assert.deepEqual((await pool.query("SELECT * FROM partner_transactions WHERE order_id='REDEMPTION'")).rows,redemptions);assert.deepEqual((await pool.query("SELECT * FROM kwk_ledger WHERE order_id='REDEMPTION'")).rows,kwk);
+ await seedOrder('PARTNER',{status:'bezahlt',paidAt:new Date()});await pool.query("INSERT INTO partner_transactions(partner_id,type,amount,balance_after,order_id,status) VALUES(1,'provision',5,12,'PARTNER','normal')");const partner=await editSnapshot();await assert.rejects(caller().updateStatus({orderId:'PARTNER',status:'offen'}),/PARTNER_BOOKING_REVIEW_REQUIRED/);assert.deepEqual(await editSnapshot(),partner);assert.equal(external,0);
+});
+
+test('running financial task and ambiguous legacy KWK pending do not silently reopen or change financial history',async()=>{
+ await seedOrder('RUNNING',{status:'bezahlt',paidAt:new Date()});await pool.query("INSERT INTO priority_order_tasks(order_id,task,state) VALUES('RUNNING','financial_status_bezahlt','running')");
+ const running=await editSnapshot();await assert.rejects(caller().updateStatus({orderId:'RUNNING',status:'offen'}),/FINANCIAL_TASK_RUNNING_RETRY/);assert.deepEqual(await editSnapshot(),running);
+ await seedOrder('AMBIGUOUS',{status:'bezahlt',paidAt:new Date()});await pool.query("INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(1,'AMBIGUOUS','pending_credit',5,'pending'),(2,'AMBIGUOUS','pending_credit',5,'pending')");
+ const ambiguous=await editSnapshot();await assert.rejects(caller().updateStatus({orderId:'AMBIGUOUS',status:'offen'}),/KWK_OWNER_REVIEW_REQUIRED/);assert.deepEqual(await editSnapshot(),ambiguous);assert.equal(external,0);
+});
+
+// Successful status requests keep their pre-existing generic Admin access log.
+// Only correction/business state must stay unchanged for ordinary unpaid flows.
+const unpaidStatusSnapshot=async()=>{const {admin_change_events,...state}=await editSnapshot();return state;};
+test('ordinary unpaid open -> packed -> open retains packedAt, NULL paidAt and existing tasks without a correction audit',async()=>{
+ await seedOrder('UNPAID-PACKED');await movement('UNPAID-PACKED',9001,-1);
+ await caller().updateStatus({orderId:'UNPAID-PACKED',status:'gepackt'});
+ const before=await unpaidStatusSnapshot();assert(before.orders[0].packed_at);assert.equal(before.orders[0].paid_at,null);
+ const result=await caller().updateStatus({orderId:'UNPAID-PACKED',status:'offen'});assert.equal(result.emailSent,false);
+ before.orders[0].status='offen';assert.deepEqual(await unpaidStatusSnapshot(),before);
+ // The ordinary already-open/unpaid request is idempotent too.
+ await caller().updateStatus({orderId:'UNPAID-PACKED',status:'offen'});assert.deepEqual(await unpaidStatusSnapshot(),before);
+ assert.equal(await count('priority_order_actions'),0);assert.equal(external,0);
+});
+test('ordinary unpaid open with fulfilment headers or archived label/photos stays unchanged on repeated open, with zero sends or financial side effects',async()=>{
+ await pool.query(await readFile(new URL('../drizzle/migrations/0031_dhl_label_generations.sql',import.meta.url),'utf8'));
+ // Reuse the real photo archive DDL, not its old packing_photo_data backfill.
+ await pool.query((await readFile(new URL('../drizzle/migrations/0016_packing_photo_history.sql',import.meta.url),'utf8')).split('-- Das bislang einzige Packfoto')[0]);
+ await seedOrder('UNPAID-HEADER',{packingPhotoAt:new Date('2026-12-04T12:00:00Z'),packingPhotoUrl:'local-photo',shippingLabelUrl:'local-label',shippingLabelContent:'original-label',trackingNumber:'LOCAL-TRACKING'});
+ await seedOrder('UNPAID-ARCHIVE');
+ await pool.query(`INSERT INTO dhl_label_generations(id,order_id,generation,state,recipient_snapshot,order_snapshot,reason,actor,label_content)
+   VALUES('00000000-0000-4000-8000-000000000001','UNPAID-ARCHIVE',1,'active','{}','{}','Local original label','local-admin','original archived label');
+   INSERT INTO packing_photo_history(order_id,photo_data,source) VALUES('UNPAID-ARCHIVE','original archived photo','initial');
+   INSERT INTO priority_order_tasks(order_id,task,state) VALUES('UNPAID-HEADER','financial_status_gepackt','running'),('UNPAID-HEADER','payment_receipt','unknown');
+   INSERT INTO partners(id,name,email,code,partner_number) VALUES(9,'Synthetic','partner@example.test','P9','OWN9');
+   INSERT INTO partner_transactions(partner_id,order_id,type,amount,balance_after,status) VALUES(9,'UNPAID-HEADER','provision',5,5,'normal');
+   INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(1,'UNPAID-HEADER','pending_credit',5,'pending'),(2,'UNPAID-HEADER','pending_credit',5,'pending');`);
+ const before=await unpaidStatusSnapshot(),labels=(await pool.query('SELECT * FROM dhl_label_generations ORDER BY id')).rows,photos=(await pool.query('SELECT * FROM packing_photo_history ORDER BY id')).rows;
+ for(const orderId of ['UNPAID-HEADER','UNPAID-ARCHIVE'])for(let n=0;n<2;n++)assert.equal((await caller().updateStatus({orderId,status:'offen'})).emailSent,false);
+ assert.deepEqual(await unpaidStatusSnapshot(),before);assert.deepEqual((await pool.query('SELECT * FROM dhl_label_generations ORDER BY id')).rows,labels);assert.deepEqual((await pool.query('SELECT * FROM packing_photo_history ORDER BY id')).rows,photos);
+ assert.equal(await count('priority_order_actions'),0);assert.equal(external,0);
+});
+test('explicit manual-paid endpoint denies packed/shipped/delivered/collected/cancelled source statuses even with NULL paidAt; internal scope flag is not public input',async()=>{
+ for(const status of ['gepackt','versendet','zugestellt','abgeholt','storniert'])for(const paidAt of [null,new Date('2026-12-04T12:00:00Z')]){
+  const orderId=`EXPLICIT-${status}-${paidAt?'PAID':'UNPAID'}`;await seedOrder(orderId,{status,paidAt});const before=await editSnapshot();
+  await assert.rejects(caller().reopenManualPaid({orderId,reason:'Synthetic explicit correction only'}),/ORDER_MANUAL_PAID_REOPEN_FULFILMENT_REVIEW_REQUIRED/);
+  assert.deepEqual(await editSnapshot(),before);
+ }
+ await seedOrder('EXPLICIT-STRICT');await assert.rejects(caller().reopenManualPaid({orderId:'EXPLICIT-STRICT',reason:'Synthetic correction',correctionOnly:false} as any));
+ assert.equal(await count('priority_order_actions'),0);assert.equal(external,0);
+});
+test('manual-paid preview reports false for non-correction source statuses without writing, while ordinary unpaid open remains idempotent',async()=>{
+ for(const status of ['gepackt','versendet','storniert'])for(const paidAt of [null,new Date('2026-12-04T12:00:00Z')]){
+  const orderId=`PREVIEW-${status}-${paidAt?'PAID':'UNPAID'}`;await seedOrder(orderId,{status,paidAt});const before=await editSnapshot();
+  const preview=await caller().manualPaidReopenPreview({orderId});assert.equal(preview.canReopen,false);assert.match(preview.blockingReason!,/ORDER_MANUAL_PAID_REOPEN_FULFILMENT_REVIEW_REQUIRED/);
+  assert.deepEqual(await editSnapshot(),before);
+ }
+ await seedOrder('UNPAID-OPEN');const before=await unpaidStatusSnapshot();const preview=await caller().manualPaidReopenPreview({orderId:'UNPAID-OPEN'});assert.equal(preview.alreadyOpenUnpaid,true);assert.equal(preview.canReopen,true);
+ for(let n=0;n<2;n++)assert.equal((await caller().updateStatus({orderId:'UNPAID-OPEN',status:'offen'})).emailSent,false);
+ assert.deepEqual(await unpaidStatusSnapshot(),before);assert.equal(await count('priority_order_actions'),0);assert.equal(external,0);
+});
+test('bank markers and applied/resolved Wise evidence with missing paidAt remain protected in ordinary status, explicit correction and preview',async()=>{
+ for(const [orderId,markers] of [['BANK-ID-NULL',{bunqPaymentId:'local-payment'}],['BANK-TIME-NULL',{bunqMatchedAt:new Date('2026-12-04T12:00:00Z')}]] as [string,any][]){
+  await seedOrder(orderId,{status:'gepackt',paidAt:null,...markers});const before=await editSnapshot();
+  await assert.rejects(caller().updateStatus({orderId,status:'offen'}),/BANK_PAYMENT_REVIEW_REQUIRED/);await assert.rejects(caller().reopenManualPaid({orderId,reason:'Synthetic bank evidence guard'}),/BANK_PAYMENT_REVIEW_REQUIRED/);
+  const preview=await caller().manualPaidReopenPreview({orderId});assert.equal(preview.canReopen,false);assert.match(preview.blockingReason!,/BANK_PAYMENT_REVIEW_REQUIRED/);assert.deepEqual(await editSnapshot(),before);
+ }
+ // Existing lazy migrations in this same disposable Priority cluster, never a new port or provider.
+ for(const migration of ['wise_0041_payment_reconciliation.sql','wise_0042_manual_review.sql'])await pool.query(await readFile(new URL('../drizzle/migrations/'+migration,import.meta.url),'utf8'));
+ for(const orderId of ['WISE-APPLIED-NULL','WISE-RESOLVED-NULL'])await seedOrder(orderId,{status:'gepackt',paidAt:null});
+ await pool.query(`INSERT INTO wise_payment_ledger(profile_id,balance_id,transfer_id,amount_cents,currency,first_observed_at,confirmed_observed_at,decision,order_id,matched_order_total_cents,receipt_snapshot,evidence,evidence_sha256,latest_evidence,latest_status)
+   VALUES(82107617,146183881,910,3800,'EUR',now(),now(),'applied','WISE-APPLIED-NULL',3800,'{}','{}',repeat('a',64),'{}','outgoing_payment_sent'),
+   (82107617,146183881,911,3800,'EUR',now(),NULL,'review','WISE-RESOLVED-NULL',NULL,NULL,'{}',repeat('b',64),'{}','outgoing_payment_sent');
+   INSERT INTO wise_payment_review_resolutions(profile_id,balance_id,transfer_id,idempotency_key,actor_username,previous_reason,chosen_order_id,action,decided_at,reason,evidence_fingerprint,original_evidence,original_evidence_sha256,decision_evidence,request_payload)
+   VALUES(82107617,146183881,911,'00000000-0000-4000-8000-000000000002','local-admin','synthetic review','WISE-RESOLVED-NULL','confirm',now(),'Synthetic original authorization',repeat('b',64),'{}',repeat('b',64),'{}','{}');`);
+ const before=await editSnapshot(),ledger=(await pool.query('SELECT * FROM wise_payment_ledger ORDER BY transfer_id')).rows,resolutions=(await pool.query('SELECT * FROM wise_payment_review_resolutions ORDER BY transfer_id')).rows;
+ for(const [orderId,reason] of [['WISE-APPLIED-NULL','WISE_APPLIED_PAYMENT_REVIEW_REQUIRED'],['WISE-RESOLVED-NULL','WISE_RESOLVED_PAYMENT_REVIEW_REQUIRED']]){
+  await assert.rejects(caller().updateStatus({orderId,status:'offen'}),new RegExp(reason));await assert.rejects(caller().reopenManualPaid({orderId,reason:'Synthetic Wise evidence guard'}),new RegExp(reason));
+  const preview=await caller().manualPaidReopenPreview({orderId});assert.equal(preview.canReopen,false);assert.match(preview.blockingReason!,new RegExp(reason));
+ }
+ assert.deepEqual(await editSnapshot(),before);assert.deepEqual((await pool.query('SELECT * FROM wise_payment_ledger ORDER BY transfer_id')).rows,ledger);assert.deepEqual((await pool.query('SELECT * FROM wise_payment_review_resolutions ORDER BY transfer_id')).rows,resolutions);
+ assert.equal(await count('priority_order_actions'),0);assert.equal(external,0);
+});

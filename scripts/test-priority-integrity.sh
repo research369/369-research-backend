@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ "${PRIORITY_INTEGRITY_SANITIZED:-}" != 1 ]]; then
+  exec env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 NODE_ENV=test PRIORITY_INTEGRITY_SANITIZED=1 bash "$0" "$@"
+fi
 export DATABASE_URL='' RAILWAY_DB_URL='' DOTENV_CONFIG_PATH=/dev/null
-export RESEND_API_KEY='' BUNQ_API_KEY='' DHL_API_KEY='' DHL_TRACKING_API_KEY='' FORGE_API_KEY=''
+export RESEND_API_KEY='' BUNQ_API_KEY='' WISE_API_TOKEN='' DHL_API_KEY='' DHL_TRACKING_API_KEY='' FORGE_API_KEY=''
 PG_BIN="$(pg_config --bindir)"
 TEST_ROOT="$(mktemp -d /tmp/369-priority-integrity.XXXXXX)"
 mkdir "$TEST_ROOT/socket"

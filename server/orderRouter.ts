@@ -1,4 +1,5 @@
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
+import { manualPaidReopenPreview } from './manualPaidReopenService.js';
 import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
 import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically } from './orderStockReturnService.js';
@@ -2280,11 +2281,11 @@ export const orderRouter = router({
   // ADMIN: Update order status
   updateStatus: adminProcedure
     .input(updateStatusSchema)
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
 
-      let financialRepairRequired = await db.transaction(tx => transitionOrderStatusInTransaction(tx, input));
+      let financialRepairRequired = await db.transaction(tx => transitionOrderStatusInTransaction(tx, {...input,actor:ctx.user?.username || 'Admin'}));
       if (isFinanciallyPaidStatus(input.status)) {
         financialRepairRequired = await runOrderStatusFinancialTask(db, input.orderId, input.status);
       }
@@ -2316,6 +2317,22 @@ export const orderRouter = router({
         emailSent: emailResult.sent,
         emailError: emailResult.error,
       };
+    }),
+
+  // Narrow operations access, no generic status/communication privilege. Same
+  // canonical guards are rechecked under writer/order locks by the mutation.
+  manualPaidReopenPreview: adminProcedure
+    .input(z.object({orderId:z.string().trim().min(1).max(32)}).strict())
+    .query(({input}) => withReadOnlyDatabase(async () => {
+      const db=await getDb();if(!db)throw Error('Database not available');
+      return manualPaidReopenPreview(db,input.orderId);
+    })),
+  reopenManualPaid: adminProcedure
+    .input(z.object({orderId:z.string().trim().min(1).max(32),reason:z.string().trim().min(5).max(500)}).strict())
+    .mutation(async ({input,ctx}) => {
+      const db=await getDb();if(!db)throw Error('Database not available');
+      await db.transaction(tx=>transitionOrderStatusInTransaction(tx,{orderId:input.orderId,status:'offen',actor:ctx.user?.username || 'Admin',reopenReason:input.reason,correctionOnly:true}));
+      return {success:true,orderId:input.orderId,status:'offen' as const,emailSent:false,paymentOrRefundInitiated:false};
     }),
 
   // ADMIN: Get order statistics

@@ -12,9 +12,10 @@ import { createWisePaymentSource, euroCents, normalizeWiseOrderReference, parseW
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
 import { queueOrderTask, resultRows, runOrderTask } from './priorityOrderIntegrity.js';
 import { sendPaymentReceiptEmail, type PaymentReceiptSnapshot } from './emailService.js';
+import { WISE_PAYMENT_LOCK, wasManualPaidReopened, isOldReopenedPendingTransfer } from './manualPaidReopenService.js';
 
 const S = WISE_PAYMENT_SCOPE;
-const LOCK = '369:wise-payment-reconciliation:v1';
+const LOCK = WISE_PAYMENT_LOCK;
 const MAX_RETAINED_DETAILS = 50;
 const MAX_TASKS = 50;
 const safeErrors = new Set(['wise_token_missing','wise_auth_denied','wise_api_failed','wise_invalid_response','wise_response_too_large','wise_scope_validation_failed','wise_transfer_scope_invalid','wise_pagination_incomplete','wise_list_incomplete','wise_list_inconsistent','wise_filter_not_honored','wise_transfer_identity_invalid','wise_retained_pending_limit','wise_busy','wise_database_unavailable','wise_baseline_incomplete','wise_journal_identity_invalid']);
@@ -174,6 +175,8 @@ export function createWisePaymentService(options: {
       }
       else if (existing && (new Date(existing.transfer_created_at).getTime() !== created.getTime() || existing.amount_cents !== String(euroCents(t.targetValue)) || existing.currency !== t.targetCurrency || existing.evidence.details?.reference !== t.details?.reference)) {
         decision = 'review'; reason = 'pending_transfer_evidence_changed';
+      } else if (reason === 'pending_transfer' && await isOldReopenedPendingTransfer(tx,t.details?.reference,created)) {
+        decision = 'review'; reason = 'manual_paid_reopened';
       } else if (!reason) {
         const reference = normalizeWiseOrderReference(t.details.reference)!;
         // External alias collisions are explicitly ambiguous, never pick one.
@@ -187,6 +190,7 @@ export function createWisePaymentService(options: {
           if (applied) reason = 'order_already_has_full_payment';
           else if (order.paidAt) { decision = 'already_paid'; reason = 'order_already_paid_no_receipt'; }
           else if (order.status !== 'offen' || order.shippedAt || order.deliveredAt || order.cancelledAt || order.bunqPaymentId || order.bunqMatchedAt) reason = 'order_not_open_or_payment_marker';
+          else if (await wasManualPaidReopened(tx, orderId, created)) reason = 'manual_paid_reopened';
           else if (total === null || total <= 0 || total !== euroCents(t.targetValue)) reason = 'exact_amount_mismatch';
           else if (!['de','en','it'].includes(order.communicationLanguage) || !['369research','peps4pets'].includes(order.storeKey)) reason = 'unsupported_order_language_or_brand';
           else if (order.storeKey === 'peps4pets' && !order.externalOrderReference) reason = 'missing_brand_order_reference';
@@ -228,6 +232,7 @@ export function createWisePaymentService(options: {
           }
           const [manualResolution] = resultRows(await tx.execute(sql`SELECT 1 FROM wise_payment_review_resolutions WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`));
           if (manualResolution) { result.reason = 'manual_review_already_resolved'; return; }
+          if (existing?.review_reason === 'manual_paid_reopened') { result.reason = 'manual_paid_reopened'; return; }
           let reason = wiseTransferReviewReason(t, account, at), decision = 'review', total: number | null = null, receipt: PaymentReceiptSnapshot | null = null;
           const [baseline] = resultRows(await tx.execute(sql`SELECT evidence FROM wise_transfer_baseline WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`));
           const immutableEvidence = (e: WiseTransfer) => JSON.stringify([parseWiseCreated(e.created)?.getTime(), euroCents(e.targetValue), e.targetCurrency, e.details?.reference, e.targetAccount, e.type, e.business, e.sourceAccount, euroCents(e.sourceValue), e.sourceCurrency]);
@@ -240,6 +245,7 @@ export function createWisePaymentService(options: {
             const order = found[0]; total = euroCents(order.total);
             if (order.paidAt) reason = 'order_already_paid_no_receipt';
             else if (order.status !== 'offen' || order.shippedAt || order.deliveredAt || order.cancelledAt || order.bunqPaymentId || order.bunqMatchedAt) reason = 'order_not_open_or_payment_marker';
+            else if (await wasManualPaidReopened(tx, order.orderId, parseWiseCreated(t.created))) reason = 'manual_paid_reopened';
             else if (total === null || amount === null || total !== amount) reason = 'exact_amount_mismatch';
             else {
               const [applied] = resultRows(await tx.execute(sql`SELECT transfer_id FROM wise_payment_ledger WHERE order_id=${match.orderId} AND decision='applied'`));

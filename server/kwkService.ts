@@ -365,7 +365,7 @@ export async function cancelCreditInTransaction(orderId: string, client: Partner
     const cancellations = rows.filter(e => e.type === "cancelled" && e.status === "confirmed");
     if (cancellations.length > 1) throw new Error("KWK_CANCELLATION_CONFLICT_REVIEW");
     if (!cancellations.length) {
-      const net = rows.reduce((sum,e) => ["credit_released", "refund", "redeemed"].includes(e.type) && e.status === "confirmed" ? sum + parsePartnerMoney(e.amount) : sum, 0);
+      const net = rows.reduce((sum,e) => ["credit_released", "refund", "redeemed", "manual_correction"].includes(e.type) && e.status === "confirmed" ? sum + parsePartnerMoney(e.amount) : sum, 0);
       // Even zero net gets an immutable cancellation marker: replay cannot later restore credit.
       await client.query(`INSERT INTO kwk_ledger(kwk_id,order_id,amount,type,status,note,created_by)
         VALUES($1,$2,$3,'cancelled','confirmed',$4,'system')`, [id, orderId, (-net).toFixed(2), `Storno-Gegenbuchung für Bestellung ${orderId}`]);

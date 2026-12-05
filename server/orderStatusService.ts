@@ -6,6 +6,7 @@ import { isFinanciallyPaidStatus } from './paidFinancialStatus.js';
 import { queueOrderTask, resultRows, runOrderTask } from './priorityOrderIntegrity.js';
 import { bookPaidPartnerCommission } from './partnerCreditService.js';
 import { releaseCredit } from './kwkService.js';
+import { clearManualPaidAssertion, lockManualPaidReopen } from './manualPaidReopenService.js';
 
 export interface OrderStatusTransition {
   orderId: string;
@@ -15,10 +16,15 @@ export interface OrderStatusTransition {
   internalNote?: string;
   /** A payment observation, NOT an invented Wise creditedTime. */
   observedPaidAt?: Date;
+  actor?: string;
+  reopenReason?: string;
+  /** Internal only: explicit manual-payment correction, not generic status access. */
+  correctionOnly?: boolean;
 }
 /** Extracted from order.updateStatus. Caller supplies its transaction; always uses
  * the canonical order lock shared with editing/cleanup. No stock mutations. */
 export async function transitionOrderStatusInTransaction(tx: any, input: OrderStatusTransition) {
+  const wiseInstalled = input.status === 'offen' ? await lockManualPaidReopen(tx) : false;
   const previous = await lockOrder(tx, input.orderId);
   const now = new Date();
   const updateData: Record<string, any> = { status: input.status };
@@ -36,8 +42,17 @@ export async function transitionOrderStatusInTransaction(tx: any, input: OrderSt
     const [obligation] = resultRows(await tx.execute(sql`SELECT EXISTS(SELECT 1 FROM priority_stock_returns WHERE order_id=${input.orderId}) OR EXISTS(SELECT 1 FROM priority_order_tasks WHERE order_id=${input.orderId} AND task='financial_cancellation') OR EXISTS(SELECT 1 FROM partner_transactions WHERE order_id=${input.orderId}) OR EXISTS(SELECT 1 FROM kwk_ledger WHERE order_id=${input.orderId}) AS blocked`));
     if (obligation?.blocked) throw Error('ORDER_CANCELLED_REOPEN_REVIEW_REQUIRED');
   }
+  if (input.status === 'offen' && await clearManualPaidAssertion(tx, previous, input.actor || 'system', wiseInstalled, { reason: input.reopenReason, correctionOnly: input.correctionOnly })) {
+    updateData.paidAt = null;
+    updateData.updatedAt = now;
+  }
   await tx.update(orders).set(updateData).where(eq(orders.orderId, input.orderId));
   if (input.status === 'storniert') return (await reverseOrderFinancesInTransaction(tx, input.orderId)).repairRequired;
+  // A prior manual assertion may already have completed this task. A NEW paid
+  // assertion needs its own release attempt; repeated paid clicks do not rearm it.
+  if (isFinanciallyPaidStatus(input.status) && !previous.paidAt) {
+    await tx.execute(sql`UPDATE priority_order_tasks SET state='pending',updated_at=now() WHERE order_id=${input.orderId} AND task=${`financial_status_${input.status}`} AND state='done'`);
+  }
   if (isFinanciallyPaidStatus(input.status)) await queueOrderTask(tx, input.orderId, `financial_status_${input.status}`);
   return false;
 }
