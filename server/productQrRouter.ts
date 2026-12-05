@@ -1,9 +1,13 @@
 import { Router } from "express";
+import { randomUUID } from "node:crypto";
+import { basename } from "node:path";
+import { Readable } from "node:stream";
 import QRCode from "qrcode";
 import { z } from "zod";
 import { adminProcedure, productManagerProcedure, router } from "./trpc.js";
 import { getPool } from "./db.js";
 import { createOpaqueToken, QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
+import { deleteProductQrDocument, getProductQrDocument, MAX_DOCUMENT_BYTES, putProductQrDocument } from "./productQrDocumentStore.js";
 
 const tokenSchema = z.string().regex(/^[A-Za-z0-9_-]{8,80}$/);
 
@@ -79,6 +83,19 @@ function normalizeVideoEntries(value: unknown): Array<{ title: string; url: stri
   });
 }
 
+const documentMimeTypes = new Set(["application/pdf", "image/jpeg", "image/png"]);
+function safeDocumentFilename(value: string): string {
+  const file = basename(value).replace(/[\u0000-\u001f\u007f]/g, "").trim();
+  return (file || "Dokument").slice(0, 255);
+}
+
+function validateDocumentBytes(bytes: Buffer, contentType: string): boolean {
+  if (contentType === "application/pdf") return bytes.subarray(0, 5).toString("ascii") === "%PDF-";
+  if (contentType === "image/png") return bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+  if (contentType === "image/jpeg") return bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  return false;
+}
+
 function renderProductCard(input: {
   articleName: string;
   strength?: string | null;
@@ -86,6 +103,7 @@ function renderProductCard(input: {
   protocolText?: string | null;
   productNote?: string | null;
   videos?: Array<{ title: string; url: string }>;
+  documents?: Array<{ id: string; title: string; url: string }>;
   recommendations?: Array<{ id: string; name: string }>;
 }): string {
   const name = escapeHtml(input.articleName);
@@ -100,6 +118,9 @@ function renderProductCard(input: {
       ? [`<section class="video-section"><h2>${escapeHtml(title)}</h2><div class="video-frame"><iframe title="${escapeHtml(title)}" src="${escapeHtml(embedUrl)}" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe></div></section>`]
       : [];
   }).join("");
+  const documents = (input.documents || []).length
+    ? `<section class="content-section"><h2>Dokumente</h2><ul>${input.documents!.map((document) => `<li><a href="${escapeHtml(document.url)}">${escapeHtml(document.title)}</a></li>`).join("")}</ul></section>`
+    : "";
   const recommendations = (input.recommendations || []).slice(0, 3);
   const recommendationsHtml = recommendations.length
     ? `<section class="content-section"><h2>Passende Produkte</h2><ul>${recommendations.map((item) => `<li><a href="https://www.369research.eu/product/${encodeURIComponent(item.id)}">${escapeHtml(item.name)}</a></li>`).join("")}</ul></section>`
@@ -133,11 +154,59 @@ function renderProductCard(input: {
     ${strength ? `<p class="strength">${escapeHtml(strength)}</p>` : ""}
     ${batch ? `<p class="batch"><span>Batch</span><strong>${escapeHtml(batch)}</strong></p>` : ""}
   </article>
-  <div class="content">${detail}${note}${videos}${recommendationsHtml}</div>
+  <div class="content">${detail}${note}${videos}${documents}${recommendationsHtml}</div>
 </main></body></html>`;
 }
 
 export const productQrPublicRouter = Router();
+
+productQrPublicRouter.get("/i/:token/documents/:documentId", async (req, res) => {
+  const token = tokenSchema.safeParse(req.params.token);
+  const documentId = z.string().uuid().safeParse(req.params.documentId);
+  if (!token.success || !documentId.success) return res.status(404).send("Dokument nicht gefunden");
+  const pool = await getPool();
+  if (!pool) return res.status(503).send("Dokument derzeit nicht verfügbar");
+
+  try {
+    const result = await pool.query(
+      `SELECT d.object_key, d.content_type, d.original_filename
+         FROM product_qr_tokens t
+         JOIN articles a ON a.id = t.article_id AND a.is_active = 1
+         JOIN product_qr_documents d ON d.id = $2 AND d.article_id = t.article_id
+          AND d.is_active = TRUE AND d.is_public = TRUE
+          AND (d.batch_id IS NULL OR d.batch_id = t.batch_id)
+         LEFT JOIN batches b ON b.id = d.batch_id AND b.article_id = d.article_id
+        WHERE t.token = $1 AND t.is_active = TRUE
+          AND (d.batch_id IS NULL OR b.id IS NOT NULL AND b.is_active = 1)
+        LIMIT 1`,
+      [token.data, documentId.data],
+    );
+    if (result.rows.length === 0) return res.status(404).send("Dokument nicht gefunden");
+    const row = result.rows[0];
+    const object = await getProductQrDocument(row.object_key);
+    if (!object.Body) return res.status(404).send("Dokument nicht gefunden");
+    res.set({
+      "Cache-Control": "no-store",
+      "Content-Type": row.content_type,
+      "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(row.original_filename)}`,
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "X-Robots-Tag": "noindex, nofollow",
+    });
+    if (object.Body instanceof Readable) {
+      object.Body.on("error", (error) => {
+        console.error("[Product QR] Document stream failed", error instanceof Error ? error.name : "unknown");
+        if (!res.headersSent) res.status(503).send("Dokument derzeit nicht verfügbar");
+        else res.destroy();
+      });
+      return object.Body.pipe(res);
+    }
+    return res.end(Buffer.from(await object.Body.transformToByteArray()));
+  } catch (error) {
+    console.error("[Product QR] Document retrieval failed", error);
+    return res.status(503).send("Dokument derzeit nicht verfügbar");
+  }
+});
 
 productQrPublicRouter.get("/i/:token", async (req, res) => {
   const token = tokenSchema.safeParse(req.params.token);
@@ -148,6 +217,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT COALESCE(p.display_name, a.name) AS article_name,
+              t.article_id,
               p.strength_label,
               p.protocol_text,
               p.product_note,
@@ -179,6 +249,15 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
         )
       : { rows: [] as Array<{ shop_product_id: string; name: string }> };
     const recommendationNames = new Map<string, string>(recommendationRows.rows.map((item: any) => [item.shop_product_id, item.name]));
+    const documentRows = await pool.query(
+      `SELECT d.id, d.title
+         FROM product_qr_documents d
+         LEFT JOIN batches b ON b.id = d.batch_id AND b.article_id = d.article_id
+        WHERE d.article_id = $1 AND d.is_active = TRUE AND d.is_public = TRUE
+          AND (d.batch_id IS NULL OR d.batch_id = $2 AND b.is_active = 1)
+        ORDER BY d.created_at, d.id`,
+      [row.article_id, row.batch_id],
+    );
     res.set({
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
@@ -193,6 +272,11 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
       protocolText: row.protocol_text,
       productNote: row.product_note,
       videos: normalizeVideoEntries(row.video_entries),
+      documents: documentRows.rows.map((document: any) => ({
+        id: document.id,
+        title: document.title,
+        url: `/i/${encodeURIComponent(token.data)}/documents/${encodeURIComponent(document.id)}`,
+      })),
       recommendations: recommendationIds.flatMap((id: string) => {
         const name = recommendationNames.get(id);
         return typeof name === "string" ? [{ id, name }] : [];
@@ -223,6 +307,13 @@ export const productQrAdminRouter = router({
       );
       if (result.rows.length === 0) throw new Error("Artikel nicht gefunden");
       const row = result.rows[0];
+      const documents = await pool.query(
+        `SELECT id, batch_id, title, original_filename, content_type, size_bytes, is_public, is_active, created_at
+           FROM product_qr_documents
+          WHERE article_id = $1 AND is_active = TRUE
+          ORDER BY created_at DESC, id`,
+        [input.articleId],
+      );
       return {
         articleId: Number(row.article_id),
         articleName: wawiIdentity(row.article_name, row.display_name, row.strength_label).displayName,
@@ -231,11 +322,105 @@ export const productQrAdminRouter = router({
         protocolText: row.protocol_text || "",
         productNote: row.product_note || "",
         videos: normalizeVideoEntries(row.video_entries),
+        documents: documents.rows.map((document: any) => ({
+          id: document.id,
+          batchId: document.batch_id == null ? null : Number(document.batch_id),
+          title: document.title,
+          originalFilename: document.original_filename,
+          contentType: document.content_type,
+          sizeBytes: Number(document.size_bytes),
+          isPublic: document.is_public === true,
+          createdAt: document.created_at,
+        })),
         recommendedShopProductIds: Array.isArray(row.recommended_shop_product_ids) ? row.recommended_shop_product_ids : [],
         tokenCount: Number(row.token_count || 0),
         updatedAt: row.updated_at || null,
         updatedBy: row.updated_by || null,
       };
+    }),
+
+  uploadDocuments: productManagerProcedure
+    .input(z.object({
+      articleId: z.number().int().positive(),
+      files: z.array(z.object({
+        title: z.string().trim().min(1).max(240),
+        filename: z.string().trim().min(1).max(1024),
+        contentType: z.enum(["application/pdf", "image/jpeg", "image/png"]),
+        base64: z.string().min(1).max(11_184_812),
+      }).strict()).min(1).max(3),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const article = await pool.query("SELECT id FROM articles WHERE id = $1 LIMIT 1", [input.articleId]);
+      if (article.rows.length === 0) throw new Error("Artikel nicht gefunden");
+      const uploaded: Array<{ id: string; batchId: number | null; title: string; originalFilename: string; contentType: "application/pdf" | "image/jpeg" | "image/png"; sizeBytes: number; isPublic: boolean; createdAt: unknown }> = [];
+      const failed: Array<{ filename: string; reason: string }> = [];
+      for (const file of input.files) {
+        const bytes = Buffer.from(file.base64, "base64");
+        if (bytes.length === 0 || bytes.length > MAX_DOCUMENT_BYTES || bytes.toString("base64") !== file.base64) {
+          failed.push({ filename: safeDocumentFilename(file.filename), reason: "Datei ist leer, zu groß oder ungültig kodiert" });
+          continue;
+        }
+        if (!documentMimeTypes.has(file.contentType) || !validateDocumentBytes(bytes, file.contentType)) {
+          failed.push({ filename: safeDocumentFilename(file.filename), reason: "Nur gültige PDF-, JPEG- oder PNG-Dateien sind erlaubt" });
+          continue;
+        }
+        const id = randomUUID();
+        const extension = file.contentType === "application/pdf" ? "pdf" : file.contentType === "image/jpeg" ? "jpg" : "png";
+        const objectKey = `product-qr/${input.articleId}/${id}.${extension}`;
+        try {
+          await putProductQrDocument(objectKey, bytes, file.contentType);
+          const inserted = await pool.query(
+            `INSERT INTO product_qr_documents
+              (id, article_id, title, original_filename, object_key, content_type, size_bytes, is_public, created_by, updated_by)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, $8, $8)
+             RETURNING id, batch_id, title, original_filename, content_type, size_bytes, is_public, created_at`,
+            [id, input.articleId, file.title, safeDocumentFilename(file.filename), objectKey, file.contentType, bytes.length, ctx.user?.username || "product_manager"],
+          );
+          const row = inserted.rows[0];
+          uploaded.push({
+            id: row.id,
+            batchId: null,
+            title: row.title,
+            originalFilename: row.original_filename,
+            contentType: row.content_type,
+            sizeBytes: Number(row.size_bytes),
+            isPublic: row.is_public === true,
+            createdAt: row.created_at,
+          });
+        } catch {
+          await deleteProductQrDocument(objectKey).catch(() => undefined);
+          failed.push({ filename: safeDocumentFilename(file.filename), reason: "Datei konnte nicht gespeichert werden" });
+        }
+      }
+      return { uploaded, failed };
+    }),
+
+  updateDocument: productManagerProcedure
+    .input(z.object({
+      articleId: z.number().int().positive(),
+      id: z.string().uuid(),
+      title: z.string().trim().min(1).max(240),
+      batchId: z.number().int().positive().nullable(),
+      isPublic: z.boolean(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      if (input.batchId != null) {
+        const batch = await pool.query("SELECT id FROM batches WHERE id = $1 AND article_id = $2 AND is_active = 1 LIMIT 1", [input.batchId, input.articleId]);
+        if (batch.rows.length === 0) throw new Error("Charge gehört nicht zu diesem Artikel oder ist nicht aktiv");
+      }
+      const result = await pool.query(
+        `UPDATE product_qr_documents
+            SET title = $3, batch_id = $4, is_public = $5, updated_at = NOW(), updated_by = $6
+          WHERE id = $1 AND article_id = $2 AND is_active = TRUE
+          RETURNING id`,
+        [input.id, input.articleId, input.title, input.batchId, input.isPublic, ctx.user?.username || "product_manager"],
+      );
+      if (result.rows.length === 0) throw new Error("QR-Dokument nicht gefunden");
+      return { success: true };
     }),
 
   savePage: productManagerProcedure
