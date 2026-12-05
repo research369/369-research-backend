@@ -1,0 +1,456 @@
+import { Router } from "express";
+import QRCode from "qrcode";
+import { z } from "zod";
+import { adminProcedure, productManagerProcedure, router } from "./trpc.js";
+import { getPool } from "./db.js";
+import { createOpaqueToken, QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
+
+const tokenSchema = z.string().regex(/^[A-Za-z0-9_-]{8,80}$/);
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function wawiIdentity(name: string, storedName?: string | null, storedStrength?: string | null) {
+  const source = String(storedName || name || "").trim();
+  if (storedStrength) return { displayName: source, strength: String(storedStrength).trim() };
+  const match = source.match(/^(.*?)(?:\s*\(\s*|\s+)(\d+(?:[.,]\d+)?\s*(?:mg|mcg|µg|g|iu|ml))\s*\)?$/i);
+  if (!match) return { displayName: source, strength: "" };
+  return { displayName: match[1].trim(), strength: match[2].replace(/\s+/g, " ").trim() };
+}
+
+function optionalSection(title: string, value: unknown): string {
+  const text = String(value ?? "").trim();
+  if (!text) return "";
+  return `<section class="content-section"><h2>${escapeHtml(title)}</h2><p>${escapeHtml(text)}</p></section>`;
+}
+
+function renderProductCard(input: {
+  articleName: string;
+  strength?: string | null;
+  batchNumber?: string | null;
+  protocolText?: string | null;
+  productNote?: string | null;
+  recommendations?: Array<{ id: string; name: string }>;
+}): string {
+  const name = escapeHtml(input.articleName);
+  const strength = String(input.strength ?? "").trim();
+  const batch = String(input.batchNumber ?? "").trim();
+  const detail = optionalSection("Protokoll:", input.protocolText);
+  const note = optionalSection("Ergänzung zum Produkt", input.productNote);
+  const recommendations = (input.recommendations || []).slice(0, 3);
+  const recommendationsHtml = recommendations.length
+    ? `<section class="content-section"><h2>Passende Produkte</h2><ul>${recommendations.map((item) => `<li><a href="https://www.369research.eu/product/${encodeURIComponent(item.id)}">${escapeHtml(item.name)}</a></li>`).join("")}</ul></section>`
+    : "";
+
+  return `<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>${name}</title>
+  <style>
+    :root{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#20242a;background:#eceef1;font-synthesis:none;text-rendering:optimizeLegibility}
+    *{box-sizing:border-box}body{margin:0;min-height:100vh;padding:32px 16px;background:radial-gradient(ellipse at 50% 0%,#fff 0%,#eceef1 60%,#e0e3e7 100%)}
+    main{width:min(100%,520px);margin:0 auto}.card{position:relative;overflow:hidden;isolation:isolate;min-height:260px;padding:34px 30px;border:1px solid #d5d9de;border-radius:26px;background:linear-gradient(135deg,#fafbfc 0%,#dfe3e8 18%,#fff 34%,#c9ced5 51%,#f8f9fa 68%,#d7dbe0 84%,#fff 100%);box-shadow:0 20px 55px #25303d24,inset 0 1px 0 #ffffffd9,inset 0 -1px 0 #aab0b9;}
+    .card:before{content:"";position:absolute;z-index:-1;inset:-55%;background:linear-gradient(110deg,transparent 39%,#ffffff00 44%,#ffffffab 49%,#ffffff18 54%,transparent 60%);transform:translateX(-48%) rotate(9deg);animation:foil 9s ease-in-out infinite}
+    .card:after{content:"";position:absolute;z-index:-1;inset:0;background:radial-gradient(ellipse at 15% 10%,#ffffffa8,transparent 45%),radial-gradient(ellipse at 90% 95%,#aeb6c033,transparent 45%);pointer-events:none}
+    @keyframes foil{0%,24%{transform:translateX(-48%) rotate(9deg)}70%,100%{transform:translateX(48%) rotate(9deg)}}
+    .eyebrow{margin:0 0 32px;color:#66707d;font-size:11px;font-weight:700;letter-spacing:.2em;text-transform:uppercase}.product-name{margin:0;color:#171b20;font-family:Georgia,"Times New Roman",serif;font-size:clamp(28px,7vw,42px);font-weight:600;line-height:1.08;overflow-wrap:anywhere;text-shadow:0 1px #fff}
+    .strength{margin:12px 0 0;color:#4d5661;font-size:17px;font-weight:600;letter-spacing:.035em}.batch{display:inline-flex;gap:8px;align-items:center;margin-top:24px;padding:8px 12px;border:1px solid #9098a344;border-radius:999px;background:#ffffff75;color:#444d58;font-size:12px}
+    .content{margin:26px 4px 0}.content-section{padding:18px 0;border-bottom:1px solid #cbd0d6}.content-section h2{margin:0 0 8px;color:#555f6a;font-size:13px;font-weight:700;letter-spacing:.02em}.content-section p{margin:0;color:#242a30;font-size:15px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}.content-section ul{display:grid;gap:8px;margin:0;padding:0;list-style:none}.content-section a{color:#303b48;text-decoration:underline;text-underline-offset:3px}
+    @media(prefers-reduced-motion:reduce){.card:before{animation:none;transform:translateX(0) rotate(9deg);opacity:.28}}
+    @media(max-width:420px){body{padding:18px 12px}.card{min-height:230px;padding:28px 22px;border-radius:22px}.eyebrow{margin-bottom:26px}}
+  </style>
+</head>
+<body><main>
+  <article class="card" aria-label="Produktkarte">
+    <p class="eyebrow">369 Research</p>
+    <h1 class="product-name">${name}</h1>
+    ${strength ? `<p class="strength">${escapeHtml(strength)}</p>` : ""}
+    ${batch ? `<p class="batch"><span>Batch</span><strong>${escapeHtml(batch)}</strong></p>` : ""}
+  </article>
+  <div class="content">${detail}${note}${recommendationsHtml}</div>
+</main></body></html>`;
+}
+
+export const productQrPublicRouter = Router();
+
+productQrPublicRouter.get("/i/:token", async (req, res) => {
+  const token = tokenSchema.safeParse(req.params.token);
+  if (!token.success) return res.status(404).send("QR-Code nicht gefunden");
+  const pool = await getPool();
+  if (!pool) return res.status(503).send("Information derzeit nicht verfügbar");
+
+  try {
+    const result = await pool.query(
+      `SELECT COALESCE(p.display_name, a.name) AS article_name,
+              p.strength_label,
+              p.protocol_text,
+              p.product_note,
+              p.recommended_shop_product_ids,
+              t.batch_id,
+              CASE WHEN b.article_id = t.article_id THEN b.batch_number ELSE NULL END AS batch_number
+         FROM product_qr_tokens t
+         JOIN articles a ON a.id = t.article_id AND a.is_active = 1
+         LEFT JOIN product_qr_pages p ON p.article_id = t.article_id
+         LEFT JOIN batches b ON b.id = t.batch_id AND b.article_id = t.article_id AND b.is_active = 1
+        WHERE t.token = $1 AND t.is_active = TRUE
+        LIMIT 1`,
+      [token.data],
+    );
+    if (result.rows.length === 0) return res.status(404).send("QR-Code nicht gefunden");
+
+    const row = result.rows[0];
+    const recommendationIds = Array.isArray(row.recommended_shop_product_ids)
+      ? row.recommended_shop_product_ids.filter((id: unknown): id is string => typeof id === "string").slice(0, 3)
+      : [];
+    const recommendationRows = recommendationIds.length
+      ? await pool.query(
+          `SELECT DISTINCT ON (shop_product_id) shop_product_id, name
+             FROM articles
+            WHERE shop_product_id = ANY($1::text[]) AND is_active = 1 AND shop_visible = 1
+            ORDER BY shop_product_id, updated_at DESC`,
+          [recommendationIds],
+        )
+      : { rows: [] as Array<{ shop_product_id: string; name: string }> };
+    const recommendationNames = new Map<string, string>(recommendationRows.rows.map((item: any) => [item.shop_product_id, item.name]));
+    res.set({
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "X-Robots-Tag": "noindex, nofollow",
+    });
+    return res.status(200).type("html").send(renderProductCard({
+      articleName: wawiIdentity(row.article_name, row.display_name, row.strength_label).displayName,
+      strength: wawiIdentity(row.article_name, row.display_name, row.strength_label).strength,
+      batchNumber: row.batch_number,
+      protocolText: row.protocol_text,
+      productNote: row.product_note,
+      recommendations: recommendationIds.flatMap((id: string) => {
+        const name = recommendationNames.get(id);
+        return typeof name === "string" ? [{ id, name }] : [];
+      }),
+    }));
+  } catch (error) {
+    console.error("[Product QR] Page lookup failed", error);
+    return res.status(503).send("Information derzeit nicht verfügbar");
+  }
+});
+
+export const productQrAdminRouter = router({
+  page: productManagerProcedure
+    .input(z.object({ articleId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const result = await pool.query(
+        `SELECT a.id AS article_id, COALESCE(p.display_name, a.name) AS article_name,
+                p.strength_label, a.is_active,
+                p.protocol_text, p.product_note, p.recommended_shop_product_ids,
+                p.updated_at, p.updated_by,
+                (SELECT COUNT(*)::int FROM product_qr_tokens t WHERE t.article_id = a.id) AS token_count
+           FROM articles a
+           LEFT JOIN product_qr_pages p ON p.article_id = a.id
+          WHERE a.id = $1 LIMIT 1`,
+        [input.articleId],
+      );
+      if (result.rows.length === 0) throw new Error("Artikel nicht gefunden");
+      const row = result.rows[0];
+      return {
+        articleId: Number(row.article_id),
+        articleName: wawiIdentity(row.article_name, row.display_name, row.strength_label).displayName,
+        strength: wawiIdentity(row.article_name, row.display_name, row.strength_label).strength,
+        isActive: Number(row.is_active) === 1,
+        protocolText: row.protocol_text || "",
+        productNote: row.product_note || "",
+        recommendedShopProductIds: Array.isArray(row.recommended_shop_product_ids) ? row.recommended_shop_product_ids : [],
+        tokenCount: Number(row.token_count || 0),
+        updatedAt: row.updated_at || null,
+        updatedBy: row.updated_by || null,
+      };
+    }),
+
+  savePage: productManagerProcedure
+    .input(z.object({
+      articleId: z.number().int().positive(),
+      protocolText: z.string().max(20000),
+      productNote: z.string().max(20000),
+      recommendedShopProductIds: z.array(z.string().trim().min(1).max(120)).max(3),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const article = await pool.query("SELECT id FROM articles WHERE id = $1 LIMIT 1", [input.articleId]);
+      if (article.rows.length === 0) throw new Error("Artikel nicht gefunden");
+      const uniqueIds = [...new Set(input.recommendedShopProductIds)];
+      if (uniqueIds.length !== input.recommendedShopProductIds.length) throw new Error("Shop-Produkte dürfen nicht doppelt ausgewählt werden");
+      if (uniqueIds.length) {
+        const shopProducts = await pool.query(
+          `SELECT DISTINCT shop_product_id FROM articles
+            WHERE shop_product_id = ANY($1::text[]) AND is_active = 1 AND shop_visible = 1`,
+          [uniqueIds],
+        );
+        if (shopProducts.rows.length !== uniqueIds.length) throw new Error("Mindestens ein ausgewähltes Shop-Produkt ist nicht mehr verfügbar");
+      }
+      await pool.query(
+        `INSERT INTO product_qr_pages
+          (article_id, protocol_text, product_note, recommended_shop_product_ids, updated_by)
+         VALUES ($1, $2, $3, $4::jsonb, $5)
+         ON CONFLICT (article_id) DO UPDATE SET
+           protocol_text = EXCLUDED.protocol_text,
+           product_note = EXCLUDED.product_note,
+           recommended_shop_product_ids = EXCLUDED.recommended_shop_product_ids,
+           updated_at = NOW(), updated_by = EXCLUDED.updated_by`,
+        [input.articleId, input.protocolText, input.productNote, JSON.stringify(input.recommendedShopProductIds), ctx.user?.username || "product_manager"],
+      );
+      return { success: true };
+    }),
+
+  generateTokens: adminProcedure
+    .input(z.object({
+      articleId: z.number().int().positive(),
+      count: z.number().int().min(1).max(1000),
+      batchId: z.number().int().positive().nullable().optional(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const article = await client.query("SELECT id, is_active FROM articles WHERE id = $1 LIMIT 1 FOR SHARE", [input.articleId]);
+        if (article.rows.length === 0) throw new Error("Artikel nicht gefunden");
+        if (Number(article.rows[0].is_active) !== 1) throw new Error("Für einen inaktiven Artikel werden keine neuen QR-Codes erzeugt");
+        if (input.batchId != null) {
+          const batch = await client.query("SELECT id FROM batches WHERE id = $1 AND article_id = $2 AND is_active = 1 LIMIT 1 FOR SHARE", [input.batchId, input.articleId]);
+          if (batch.rows.length === 0) throw new Error("Charge gehört nicht zu diesem Artikel oder ist nicht aktiv");
+        }
+
+        const created = new Set<string>();
+        while (created.size < input.count) {
+          const tokens = Array.from({ length: input.count - created.size }, () => createOpaqueToken());
+          const inserted = await client.query(
+            `INSERT INTO product_qr_tokens (token, article_id, batch_id, updated_by)
+             SELECT u.token, $1, $3, $4 FROM UNNEST($2::text[]) AS u(token)
+             ON CONFLICT (token) DO NOTHING
+             RETURNING token`,
+            [input.articleId, tokens, input.batchId ?? null, ctx.user?.username || "admin"],
+          );
+          for (const row of inserted.rows) created.add(row.token);
+        }
+        await client.query("COMMIT");
+        const tokens = [...created];
+        return { count: tokens.length, urls: tokens.map((token) => `${QR_PUBLIC_BASE_URL}/i/${token}`) };
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    }),
+
+  tokens: adminProcedure
+    .input(z.object({
+      articleId: z.number().int().positive(),
+      offset: z.number().int().min(0).default(0),
+      limit: z.number().int().min(1).max(100).default(50),
+    }))
+    .query(async ({ input }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const result = await pool.query(
+        `SELECT t.token, t.serial_code, t.batch_id, b.batch_number, t.is_active, t.created_at
+           FROM product_qr_tokens t
+           LEFT JOIN batches b ON b.id = t.batch_id AND b.article_id = t.article_id
+          WHERE t.article_id = $1
+          ORDER BY t.created_at DESC, t.token ASC
+          LIMIT $2 OFFSET $3`,
+        [input.articleId, input.limit, input.offset],
+      );
+      return result.rows.map((row) => ({
+        token: row.token,
+        url: `${QR_PUBLIC_BASE_URL}/i/${row.token}`,
+        serialCode: row.serial_code || null,
+        batchId: row.batch_id == null ? null : Number(row.batch_id),
+        batchNumber: row.batch_number || null,
+        isActive: row.is_active === true,
+        createdAt: row.created_at,
+      }));
+    }),
+
+  batches: adminProcedure
+    .input(z.object({ articleId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const result = await pool.query(
+        `SELECT id, batch_number FROM batches
+          WHERE article_id = $1 AND is_active = 1
+          ORDER BY created_at DESC, id DESC`,
+        [input.articleId],
+      );
+      return result.rows.map((row) => ({ id: Number(row.id), batchNumber: String(row.batch_number) }));
+    }),
+
+  importTokens: adminProcedure
+    .input(z.object({
+      entries: z.array(z.object({
+        qrUrl: z.string().url().max(500),
+        articleId: z.number().int().positive(),
+        serialCode: z.string().trim().min(1).max(200).nullable().optional(),
+      }).strict()).min(1).max(14650),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      const prepared = input.entries.map((entry) => {
+        let parsed: URL;
+        try { parsed = new URL(entry.qrUrl); } catch { throw new Error("Eine QR-URL ist ungültig"); }
+        const match = parsed.pathname.match(/^\/i\/([A-Za-z0-9_-]{8,80})$/);
+        if (
+          parsed.origin !== new URL(QR_PUBLIC_BASE_URL).origin ||
+          parsed.username || parsed.password ||
+          !match || parsed.search || parsed.hash ||
+          `${parsed.origin}${parsed.pathname}` !== `${QR_PUBLIC_BASE_URL}/i/${match?.[1]}`
+        ) throw new Error("QR-URLs müssen exakt dem bestehenden /i/<token>-Format entsprechen");
+        return { token: match[1], articleId: entry.articleId, serialCode: entry.serialCode || null };
+      });
+      const tokens = prepared.map((entry) => entry.token);
+      const serials = prepared.flatMap((entry) => entry.serialCode ? [entry.serialCode] : []);
+      if (new Set(tokens).size !== tokens.length) throw new Error("Die Importdatei enthält doppelte QR-Tokens");
+      if (new Set(serials).size !== serials.length) throw new Error("Die Importdatei enthält doppelte Seriencodes");
+
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const articleIds = [...new Set(prepared.map((entry) => entry.articleId))];
+        const articles = await client.query(
+          "SELECT id, is_active FROM articles WHERE id = ANY($1::int[]) FOR SHARE",
+          [articleIds],
+        );
+        const activeIds = new Set(articles.rows.filter((row) => Number(row.is_active) === 1).map((row) => Number(row.id)));
+        const invalidIds = articleIds.filter((id) => !activeIds.has(id));
+        if (invalidIds.length) throw new Error(`Artikel fehlen oder sind inaktiv: ${invalidIds.join(", ")}`);
+
+        const existing = await client.query(
+          "SELECT token, article_id, serial_code FROM product_qr_tokens WHERE token = ANY($1::varchar[]) FOR UPDATE",
+          [tokens],
+        );
+        const existingByToken = new Map<string, { articleId: number; serialCode: string | null }>(
+          existing.rows.map((row) => [row.token, { articleId: Number(row.article_id), serialCode: row.serial_code || null }]),
+        );
+        for (const entry of prepared) {
+          const current = existingByToken.get(entry.token);
+          if (current && (current.articleId !== entry.articleId || (entry.serialCode && current.serialCode !== entry.serialCode))) {
+            throw new Error(`QR-Token ${entry.token} ist bereits anders zugeordnet; der Import wurde vollständig abgebrochen`);
+          }
+        }
+
+        const inserted = await client.query(
+          `INSERT INTO product_qr_tokens (token, article_id, serial_code, updated_by)
+           SELECT u.token, u.article_id, u.serial_code, $4
+             FROM UNNEST($1::varchar[], $2::int[], $3::varchar[]) AS u(token, article_id, serial_code)
+           ON CONFLICT (token) DO NOTHING
+           RETURNING token`,
+          [
+            prepared.map((entry) => entry.token),
+            prepared.map((entry) => entry.articleId),
+            prepared.map((entry) => entry.serialCode),
+            ctx.user?.username || "admin",
+          ],
+        );
+        await client.query("COMMIT");
+        return { imported: inserted.rows.length, alreadyPresent: prepared.length - inserted.rows.length, total: prepared.length };
+      } catch (error: any) {
+        await client.query("ROLLBACK");
+        if (error?.code === "23505") throw new Error("Ein Seriencode ist bereits einem anderen QR-Token zugeordnet; der Import wurde abgebrochen");
+        throw error;
+      } finally {
+        client.release();
+      }
+    }),
+
+  qrAsset: adminProcedure
+    .input(z.object({ token: tokenSchema }))
+    .query(async ({ input }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const result = await pool.query("SELECT token FROM product_qr_tokens WHERE token = $1 AND is_active = TRUE LIMIT 1", [input.token]);
+      if (result.rows.length === 0) throw new Error("QR-Token nicht gefunden");
+      const dynamicUrl = `${QR_PUBLIC_BASE_URL}/i/${result.rows[0].token}`;
+      const pngDataUrl = await QRCode.toDataURL(dynamicUrl, { width: 900, margin: 2, errorCorrectionLevel: "M" });
+      return { dynamicUrl, pngDataUrl };
+    }),
+
+  bindToken: adminProcedure
+    .input(z.object({
+      token: tokenSchema,
+      articleId: z.number().int().positive(),
+      serialCode: z.string().trim().max(200).optional().nullable(),
+      batchId: z.number().int().positive().optional().nullable(),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const article = await client.query("SELECT id FROM articles WHERE id = $1 LIMIT 1 FOR SHARE", [input.articleId]);
+        if (article.rows.length === 0) throw new Error("Artikel nicht gefunden");
+        if (input.batchId != null) {
+          const batch = await client.query("SELECT id FROM batches WHERE id = $1 AND article_id = $2 AND is_active = 1 LIMIT 1 FOR SHARE", [input.batchId, input.articleId]);
+          if (batch.rows.length === 0) throw new Error("Charge gehört nicht zu diesem Artikel oder ist nicht aktiv");
+        }
+        await client.query(
+          `INSERT INTO product_qr_tokens (token, article_id, batch_id, serial_code, updated_by)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [input.token, input.articleId, input.batchId ?? null, input.serialCode || null, ctx.user?.username || "admin"],
+        );
+        await client.query("COMMIT");
+        return { success: true };
+      } catch (error: any) {
+        await client.query("ROLLBACK");
+        if (error?.code === "23505") throw new Error("Dieser QR-Token ist bereits vergeben und wurde nicht geändert");
+        throw error;
+      } finally {
+        client.release();
+      }
+    }),
+
+  assignBatch: adminProcedure
+    .input(z.object({ token: tokenSchema, batchId: z.number().int().positive().nullable() }))
+    .mutation(async ({ input, ctx }) => {
+      const pool = await getPool();
+      if (!pool) throw new Error("Database not available");
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const tokenResult = await client.query("SELECT article_id FROM product_qr_tokens WHERE token = $1 FOR UPDATE", [input.token]);
+        if (tokenResult.rows.length === 0) throw new Error("QR-Token nicht gefunden");
+        const articleId = Number(tokenResult.rows[0].article_id);
+        if (input.batchId != null) {
+          const batch = await client.query("SELECT id FROM batches WHERE id = $1 AND article_id = $2 AND is_active = 1 LIMIT 1 FOR SHARE", [input.batchId, articleId]);
+          if (batch.rows.length === 0) throw new Error("Charge gehört nicht zu diesem Artikel oder ist nicht aktiv");
+        }
+        await client.query(
+          "UPDATE product_qr_tokens SET batch_id = $2, updated_at = NOW(), updated_by = $3 WHERE token = $1",
+          [input.token, input.batchId, ctx.user?.username || "admin"],
+        );
+        await client.query("COMMIT");
+        return { success: true };
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    }),
+});

@@ -27,6 +27,7 @@ import { communicationTemplateRouter } from "./communicationTemplateRouter.js";
 import { addressValidationRouter } from "./addressValidationRouter.js";
 import { customerDossierRouter } from "./customerDossierRouter.js";
 import { qrCampaignRouter } from "./qrCampaignRouter.js";
+import { productQrAdminRouter } from "./productQrRouter.js";
 import { goodieRouter } from "./goodieRouter.js";
 import { customerDataChangeRouter } from "./customerDataChangeRouter.js";
 import { dashboardRouter } from "./dashboardRouter.js";
@@ -63,6 +64,7 @@ export const appRouter = router({
   addressValidation: addressValidationRouter,
   customerDossier: customerDossierRouter,
   qrCampaign: qrCampaignRouter,
+  productQr: productQrAdminRouter,
   goodie: goodieRouter,
   customerDataChange: customerDataChangeRouter,
   dashboard: dashboardRouter,
