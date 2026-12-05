@@ -62,6 +62,17 @@ test('customer sponsor returns only verified immutable RPP IDs and fails closed 
   assert.equal((await request({assertion:token({email_verified_at:Math.floor(Date.now()/1000)+100})},readKey,{},'POST','customer-sponsor')).status,401);
   assert.equal((await request({assertion:token(),customerId:'1'},readKey,{},'POST','customer-sponsor')).status,400);
 });
+for(const historicalCustomer of [null,2]) test(`partner identity is independent of historical order customer ${historicalCustomer}`,async()=>{
+  await customer();await order({customer:historicalCustomer});
+  const before=await pool.query('SELECT * FROM orders ORDER BY id');
+  const identity=await request({assertion:token()},readKey,{},'POST','customer-sponsor');
+  assert.equal(identity.status,200);
+  assert.deepEqual(identity.body,{v:1,status:'ok',storeKey:'369research',customerId:'1',sponsorContactId:null});
+  // Registration must not turn conflicting historical orders into qualifying revenue.
+  assert.deepEqual((await go()).body,{status:'manual_review'});
+  assert.deepEqual((await pool.query('SELECT * FROM orders ORDER BY id')).rows,before.rows);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM rpp_customer_referrals')).rows[0].n,0);
+});
 after(async () => { server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); await pool.end(); });
 
 test('150 euro exact threshold and multiple orders are calculated in integer cents', async () => {

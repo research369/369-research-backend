@@ -72,19 +72,16 @@ export async function readRppCustomerSponsor(pool: Pool, claims: Claims) {
     if(matches.rows.length===0)result={v:1,status:'unlinked'};
     if(matches.rows.length===1&&matches.rows[0].exact_match===true){
       const customerId=matches.rows[0].id;
-      const conflicts=await client.query(`SELECT EXISTS(SELECT 1 FROM orders WHERE store_key=$2
-        AND lower(btrim(email))=lower($1) AND customer_id::text IS DISTINCT FROM $3) AS conflict,
-        EXISTS(SELECT 1 FROM orders WHERE store_key=$2 AND lower(btrim(email))=lower($1)
-          AND customer_id IS NOT NULL AND customer_id::text<>$3) AS conflicting_customer`,[claims.email,STORE,customerId]);
-      if(conflicts.rows[0]?.conflict===false){
-        reviewReason='sponsor_unavailable';
-        const referral=await client.query(`SELECT r.partner_contact_id::text AS sponsor_id,p.active
-          FROM rpp_customer_referrals r LEFT JOIN rpp_partner_codes p ON p.partner_contact_id=r.partner_contact_id
-          WHERE r.store_key=$1 AND r.customer_id::text=$2`,[STORE,customerId]);
-        if(referral.rows.length===0)result={v:1,status:'ok',storeKey:STORE,customerId,sponsorContactId:null};
-        else if(referral.rows.length===1&&referral.rows[0].active===true)
-          result={v:1,status:'ok',storeKey:STORE,customerId,sponsorContactId:referral.rows[0].sponsor_id};
-      } else reviewReason=conflicts.rows[0]?.conflicting_customer===false?'unlinked_historical_orders':'order_customer_conflict';
+      // Customer identity and sponsor come from immutable server IDs. Historical
+      // order email fields do not select a customer or assign any orders here.
+      // Their stricter financial-aggregate checks remain in readRppAggregate.
+      reviewReason='sponsor_unavailable';
+      const referral=await client.query(`SELECT r.partner_contact_id::text AS sponsor_id,p.active
+        FROM rpp_customer_referrals r LEFT JOIN rpp_partner_codes p ON p.partner_contact_id=r.partner_contact_id
+        WHERE r.store_key=$1 AND r.customer_id::text=$2`,[STORE,customerId]);
+      if(referral.rows.length===0)result={v:1,status:'ok',storeKey:STORE,customerId,sponsorContactId:null};
+      else if(referral.rows.length===1&&referral.rows[0].active===true)
+        result={v:1,status:'ok',storeKey:STORE,customerId,sponsorContactId:referral.rows[0].sponsor_id};
     }
     await client.query('COMMIT');
     // Operator diagnostics only: never log email, contact/customer IDs, assertions or order data.
