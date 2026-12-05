@@ -39,7 +39,7 @@ Ein `.write`-Scope enthält **nicht automatisch** `.read`, `.publish` oder `.sen
 
 Nach Registry- und Eingabevorbereitung werden Benutzerbindung, Aktivität und benötigte Scopes erneut aus der Datenbank geprüft. Für Mutationen geschieht das innerhalb derselben gesperrten Claim-Transaktion vor Belegerstellung oder Replay; für Queries unmittelbar vor dem Fachaufruf. Nur die dabei frisch geladene Identität wird an den Fachservice übergeben. Ein vor dieser finalen Autorisierungsgrenze gespeicherter Rechteentzug verhindert die Ausführung. Bereits autorisierte laufende Fachaufrufe werden nicht nachträglich abgebrochen.
 
-Die aktuelle explizite Registry enthält 101 Prozeduren. Ihre Namen und tatsächlichen tRPC-Typen werden gegen `appRouter._def.procedures` geprüft; fehlende Prozeduren oder Typabweichungen sperren die Registry. Neue Prozeduren werden nicht durch Prefix-Aufzählung automatisch veröffentlicht. Discovery liefert das tatsächliche Zod-Eingabeschema über `zod-to-json-schema`; eigene Zod-Refinements, Transforms und geschäftliche Prüfungen sind weiterhin maßgeblich und nicht vollständig im JSON-Schema darstellbar.
+Die aktuelle explizite Registry enthält 102 Prozeduren. Ihre Namen und tatsächlichen tRPC-Typen werden gegen `appRouter._def.procedures` geprüft; fehlende Prozeduren oder Typabweichungen sperren die Registry. Neue Prozeduren werden nicht durch Prefix-Aufzählung automatisch veröffentlicht. Discovery liefert das tatsächliche Zod-Eingabeschema über `zod-to-json-schema`; eigene Zod-Refinements, Transforms und geschäftliche Prüfungen sind weiterhin maßgeblich und nicht vollständig im JSON-Schema darstellbar.
 
 | Bereich | Beispiele und Grenzen |
 |---|---|
@@ -49,6 +49,7 @@ Die aktuelle explizite Registry enthält 101 Prozeduren. Ihre Namen und tatsäch
 | Kunden | `customer.list/get/search/create/update/summary/getTags` und explizite Dossier-/Tag-/Falloperationen; bestehende Adressvalidierung und Synchronisierung berechtigter unversandter Aufträge bleiben aktiv |
 | Bestellungen | `order.list/get/stats/addNote/update`; neue Bestellungen ausschließlich über `screenshotOrder.catalog/customers/quote/execute/status/result`, ohne generisches `order.create` mit frontendbestimmten Preisen |
 | Kampagnen | Explizite QR-Kampagnen, Promo-Codes sowie bestimmte `shopSettings`-Dauerrabatt-/Preset-/2für3-Operationen; kein allgemeines `shopSettings.set/getAll` |
+| Produkt-QR | `productQr.importTokens` importiert bereits gedruckte `/i/<token>`-URLs atomar pro Aufruf; auf den Operator-Schlüssel vom 04.12.2026 begrenzt, mit `catalog.write`. Marketing-QR-Kampagnen bleiben getrennt |
 | Kommunikation | Vorlagen lesen/rendern/ändern, CRM-Verläufe und Vorschauen, Kontaktphone-Overrides, Nachrichten archivieren; `crmCommunication.sendEmail` ausschließlich mit bewusst gewähltem `communications.send` |
 
 `article.update` verlangt konservativ `catalog.write`, `catalog.publish`, `inventory.write`, weil sein vorhandener breiter Variantenvertrag Sichtbarkeit und Inventarzuordnung enthalten kann. `article.create` und produktive Familienanlage verlangen `inventory.write` für den Anfangsbestand. `bundle.update` verlangt zusätzlich `catalog.publish` wegen `isActive`.

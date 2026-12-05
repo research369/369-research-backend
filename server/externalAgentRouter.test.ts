@@ -278,6 +278,10 @@ test("real allowlist verifies every native metadata type and exports actual Zod 
   for(const excluded of ["order.create","order.cancel","order.delete","order.deleteNoRestock","order.updateStatus","customer.delete","shopSettings.set","shopSettings.getAll","productAdmin.rollback","partnerBanking.transfer","screenshotOrder.extract"])
     assert.equal(actual.has(excluded),false,excluded);
   assert.deepEqual(actual.get("crmCommunication.sendEmail")?.scopes,["communications.send"]);
+  const productQrImport=actual.get("productQr.importTokens")!;
+  assert.equal(productQrImport.type,"mutation");assert.deepEqual(productQrImport.scopes,["catalog.write"]);
+  assert.deepEqual(productQrImport.allowedAgentIds,["c3de5af0-8240-48d7-8377-67b8b0625cc8"]);
+  assert.ok((productQrImport.inputSchema.properties as any).entries.maxItems===14650);
   const quote=actual.get("screenshotOrder.quote")!;assert.equal(quote.type,"mutation");assert.ok((quote.inputSchema.properties as any).customer);assert.ok((quote.inputSchema.properties as any).items.items.properties.form.enum.includes("plug_play"));
   const fake={_def:{procedures:{...procedures,"article.get":{_def:{type:"mutation",inputs:[]}}}}};
   assert.throws(()=>buildExternalAgentRegistry(fake as any),/metadata mismatch/);
