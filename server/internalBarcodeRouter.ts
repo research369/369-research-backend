@@ -329,12 +329,15 @@ function buildBulkPlan(snapshot: BulkSnapshot, mapping: BulkMapping[], rollback 
         continue;
       }
       if (!m) {
-        const expectedSelfSku = rollback ? sku?.nextSku : sku?.expectedSku;
+        // Article 187 has one self-variant with no inventoryArticleId. Accept
+        // only an exact old/target parent+variant pair for Apply; Rollback must
+        // see the target pair. Never infer an ID for this SKU-only row.
         const self = a.id === 187 && index === 0 && v.inventoryArticleId === undefined && sku?.articleId === 187
-          && a.sku === expectedSelfSku && v.sku === expectedSelfSku && v.dosage === "50 ml" && v.label === "50 ml"
+          && (rollback ? a.sku === sku.nextSku : (a.sku === sku.expectedSku || a.sku === sku.nextSku))
+          && v.sku === a.sku && v.dosage === "50 ml" && v.label === "50 ml"
           && snapshot.articles.filter(r => r.shop_product_id && r.shop_product_id === a.shop_product_id).length === 1;
         if (!self) bulkFail(`SKU_ONLY_OR_FOREIGN_VARIANT:${index}`, [a.id]);
-        assertBulkSelf187(a, expectedSelfSku!);
+        assertBulkSelf187(a, a.sku);
         references.variants.push({ ownerId: String(a.id), slot: String(index), articleId: "187",
           beforeSku: v.sku, afterSku: sku!.nextSku, self: true });
         c.self187++; v.sku = sku!.nextSku; // Preserve absence of inventoryArticleId; no new ID is inferred.
@@ -398,10 +401,17 @@ function buildBulkPlan(snapshot: BulkSnapshot, mapping: BulkMapping[], rollback 
   // Legacy open order lines with no article_id have no SKU field to migrate.
   // Keep them byte-for-byte unchanged and bind their digest into preview/apply/rollback.
   const nullOrderItemsHash = bulkHash(snapshot.nullOrderItems);
-  if (!rollback && (c.oldArticles !== 98 || c.targetArticles !== 1 || c.boundVariants !== 71 || c.oldBoundVariants !== 70
-    || c.targetBoundVariants !== 1 || c.self187 !== 1 || c.compositionKeys !== 14 || c.oldBundles !== 90 || c.targetBundles !== 13)) bulkFail("PREFLIGHT_COUNTS_DRIFT");
+  // The SKU column can already be at its exact target before registry/reference
+  // migration. Gate total identities and enumerated references, not one assumed
+  // split between old and target values.
+  if (!rollback && (c.oldArticles + c.targetArticles !== 99 || c.boundVariants !== 71
+    || c.oldBoundVariants + c.targetBoundVariants !== 71 || c.self187 !== 1 || references.variants.length !== 72
+    || references.compositions.length !== 14 || c.oldBundles + c.targetBundles !== 103 || references.bundles.length !== 103))
+    bulkFail("PREFLIGHT_COUNTS_DRIFT");
   if (rollback && (c.oldArticles !== 0 || c.targetArticles !== 99 || c.boundVariants !== 71 || c.oldBoundVariants !== 0
-    || c.targetBoundVariants !== 71 || c.self187 !== 1 || c.compositionKeys !== 0 || c.oldBundles !== 0 || c.targetBundles !== 103)) bulkFail("ROLLBACK_POSTSTATE_COUNTS_DRIFT");
+    || c.targetBoundVariants !== 71 || c.self187 !== 1 || references.variants.length !== 72
+    || c.compositionKeys !== 0 || references.compositions.length !== 14 || c.oldBundles !== 0 || c.targetBundles !== 103
+    || references.bundles.length !== 103)) bulkFail("ROLLBACK_POSTSTATE_COUNTS_DRIFT");
   const regDelta: BulkDelta[] = []; const insertArticleIds: number[] = [];
   for (const m of mapping.filter(m => m.articleId !== 109)) {
     const b = registry.get(m.articleId);
@@ -564,8 +574,9 @@ async function bulkVerify(client: PoolClient, plan: BulkPlan, inserted: BulkRow[
     return rows.map(r => changes.get(String(r.id)) ?? r);
   };
   const self = plan.mapping.find(m => m.articleId === 187)!;
-  assertBulkSelf187(plan.articleSnapshot.find(a => a.id === 187), self.expectedSku);
-  assertBulkSelf187(actual.articles.find(a => a.id === 187), self.nextSku, plan.articleSnapshot.find(a => a.id === 187));
+  const beforeSelf = plan.articleSnapshot.find(a => a.id === 187)!;
+  assertBulkSelf187(beforeSelf, beforeSelf.sku);
+  assertBulkSelf187(actual.articles.find(a => a.id === 187), self.nextSku, beforeSelf);
   bulkRowsEqual(replace(plan.articleSnapshot, plan.articles), actual.articles, "ARTICLE_RAW_READBACK");
   bulkRowsEqual(replace(plan.bundleSnapshot, plan.bundles), actual.bundles, "BUNDLE_RAW_READBACK");
   bulkRowsEqual([...replace(plan.registrySnapshot, plan.registry), ...inserted], actual.registry, "REGISTRY_RAW_READBACK");
@@ -618,10 +629,12 @@ async function bulkRollback(client: PoolClient, data: BulkRaw): Promise<void> {
   if (bulkHash(now.nullOrderItems) !== plan.nullOrderItemsHash) bulkFail("ROLLBACK_OPEN_ORDER_WITHOUT_ARTICLE_ID_DRIFT");
   const mapping187 = plan.mapping.find(m => m.articleId === 187);
   const delta187 = plan.articles.find(d => d.id === "187");
-  if (!mapping187 || !delta187) bulkFail("187_ROLLBACK_SNAPSHOT_MISSING", [187]);
-  assertBulkSelf187(delta187.before, mapping187.expectedSku);
-  assertBulkSelf187(delta187.after, mapping187.nextSku, delta187.before);
-  assertBulkSelf187(now.articles.find(a => a.id === 187), mapping187.nextSku, delta187.after);
+  const before187 = delta187?.before ?? plan.articleSnapshot.find(a => a.id === 187);
+  const after187 = delta187?.after ?? before187;
+  if (!mapping187 || !before187 || !after187) bulkFail("187_ROLLBACK_SNAPSHOT_MISSING", [187]);
+  assertBulkSelf187(before187, before187.sku);
+  assertBulkSelf187(after187, mapping187.nextSku, before187);
+  assertBulkSelf187(now.articles.find(a => a.id === 187), mapping187.nextSku, after187);
   const post = buildBulkPlan(now, plan.mapping, true, bulkOwnerIds(plan));
   if (!bulkSame(post.references, bulkPostReferences(plan, inserted))) bulkFail("ROLLBACK_REFERENCE_IDENTITY_DRIFT");
   // Same scope/order as Apply; exact recorded poststate, including ops_version.
@@ -663,7 +676,7 @@ async function bulkRollback(client: PoolClient, data: BulkRaw): Promise<void> {
   bulkRowsEqual(inserted, del.rows, "ROLLBACK_DELETED_REGISTRY_READBACK");
   await bulkWriteDeltas(client, "bundle_items", inverse(plan.bundles));
   const after = await bulkSnapshot(client);
-  assertBulkSelf187(after.articles.find(a => a.id === 187), delta187.before.sku, delta187.before);
+  assertBulkSelf187(after.articles.find(a => a.id === 187), before187.sku, before187);
   const restoredReferences = buildBulkPlan(after, plan.mapping).references;
   if (!bulkSame(restoredReferences, plan.references)) bulkFail("ROLLBACK_RESTORED_REFERENCE_IDENTITY_DRIFT");
   const replaced = (rows: BulkRow[], deltas: BulkDelta[]) => rows.map(r => deltas.find(d => d.id === String(r.id))?.after ?? r);
@@ -786,7 +799,7 @@ export const internalBarcodeRouter = router({
           return { articleId: m.articleId, beforeSku: a.sku, afterSku: m.nextSku,
             barcodeBefore: snapshot.registry.find(b => b.article_id === m.articleId)?.barcode_value ?? null,
             stock: a.stock, sellingPrice: a.selling_price, salePrice: a.sale_price, isActive: a.is_active, shopVisible: a.shop_visible }; }),
-        alreadyAppliedIds: [109], liveMutations: 0 };
+        alreadyAppliedIds: mapping.filter(m => snapshot.articles.find(a => a.id === m.articleId)?.sku === m.nextSku).map(m => m.articleId), liveMutations: 0 };
     });
   }),
 
@@ -822,11 +835,16 @@ export const internalBarcodeRouter = router({
       const auditHash = await bulkAuditHash(client);
       const inserted = await bulkApplyDeltas(client, plan, ctx.user.id);
       await bulkVerify(client, plan, inserted);
+      const mappedArticleIds = new Set(mapping.map(m => String(m.articleId)));
       const response = { requestKey: input.requestKey, approval: BULK_APPROVAL, success: true, replay: false,
         referenceHash: plan.referenceHash,
-        beforeSnapshotHash: plan.snapshotHash, counts: plan.counts, alreadyAppliedIds: [109],
-        articleSkuChanges: 98, variantSkuChanges: 71, compositionKeyChanges: 14, bundleSkuChanges: 90,
-        preservedBundleTargetReferences: 13,
+        beforeSnapshotHash: plan.snapshotHash, counts: plan.counts,
+        alreadyAppliedIds: mapping.filter(m => snapshot.articles.find(a => a.id === m.articleId)?.sku === m.nextSku).map(m => m.articleId),
+        articleSkuChanges: plan.articles.filter(d => mappedArticleIds.has(d.id) && d.before.sku !== d.after.sku).length,
+        variantSkuChanges: plan.references.variants.filter(r => r.beforeSku !== r.afterSku).length,
+        compositionKeyChanges: plan.references.compositions.filter(r => r.oldKey !== r.nextKey).length,
+        bundleSkuChanges: plan.bundles.length,
+        preservedBundleTargetReferences: plan.references.bundles.length - plan.bundles.length,
         preservedUnlinkedOpenOrderLines: snapshot.nullOrderItems.filter(o => mapping.some(m => snapshot.articles.find(a => a.id === m.articleId)?.name === o.name)).length,
         protectedFieldsVerified: true,
         readback: mapping.map(m => ({ articleId: m.articleId,
@@ -863,8 +881,11 @@ export const internalBarcodeRouter = router({
       if (!data?.plan || !Array.isArray(data.inserted)) bulkFail("ROLLBACK_RECEIPT_INVALID");
       const auditHash = await bulkAuditHash(client);
       await bulkRollback(client, data);
+      const mappedArticleIds = new Set(data.plan.mapping.map((m: BulkMapping) => String(m.articleId)));
       const response = { requestKey: input.requestKey, approval: BULK_APPROVAL, success: true, rolledBack: true,
-        alreadyAppliedIds: [109], protectedFieldsVerified: true, restoredArticleSkus: 98, restoredBundleReferences: 90 };
+        alreadyAppliedIds: [109], protectedFieldsVerified: true,
+        restoredArticleSkus: data.plan.articles.filter((d: BulkDelta) => mappedArticleIds.has(d.id) && d.before.sku !== d.after.sku).length,
+        restoredBundleReferences: data.plan.bundles.length };
       await bulkWriteReceipt(client, "SKU_BULK_V41_ROLLBACK", input.requestKey, ctx.user.id, response, { ...data, auditHash });
       return response;
     })),
