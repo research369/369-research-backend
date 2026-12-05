@@ -1,5 +1,5 @@
-import { createWisePaymentReview, type WiseReviewDecideInput } from './wisePaymentReview.js';
-export type { WiseReviewItem, WiseReviewOrder, WiseReviewPreview, WiseReviewDecision, WiseReviewDecideInput } from './wisePaymentReview.js';
+import { createWisePaymentReview, type WiseReviewDecideInput, type WiseReviewOrdersInput } from './wisePaymentReview.js';
+export type { WiseReviewItem, WiseReviewOrder, WiseReviewOrdersInput, WiseReviewOrdersResult, WiseReviewPreview, WiseReviewDecision, WiseReviewDecideInput } from './wisePaymentReview.js';
 import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import pg, { type Pool, type PoolClient } from 'pg';
@@ -42,6 +42,7 @@ export interface WiseOpenCatchupResult { orderId: string; transferId: number; de
 const warning = 'Only standard EUR transfers to the validated own Wise Balance are supported. created is not credit time; paidAt records confirmed observation. Completed activation history is never applied. Pending history uses the documented status filter with a 10-page total cap; older/unknown/missed history requires manual review. Unknown/running receipt tasks are never auto-retried.';
 export function createWisePaymentService(options: {
   getPool: () => Promise<Pool | null>; source: WisePaymentSource; now?: () => Date;
+  getReadPool?: () => Promise<Pool | null>;
   sendReceipt?: (snapshot: PaymentReceiptSnapshot) => Promise<any>;
 }) {
   const now = options.now ?? (() => new Date());
@@ -77,6 +78,25 @@ export function createWisePaymentService(options: {
       if (locked) await client.query('SELECT pg_advisory_unlock(hashtextextended($1,0))', [LOCK]).catch(() => { destroy = true; });
       client.release(destroy);
     }
+  }
+  /** Order discovery must not compete for the non-waiting Wise writer key.
+   * Both page queries share a bounded, database-enforced read-only snapshot. */
+  async function withReadSession<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+    await install();
+    const pool = await (options.getReadPool ?? options.getPool)();
+    if (!pool) throw Error('wise_database_unavailable');
+    const client = await connectBounded(pool);
+    let destroy = false;
+    try {
+      await client.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+      await client.query("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='2000ms'; SET LOCAL idle_in_transaction_session_timeout='4000ms'");
+      const result = await work(client);
+      await client.query('COMMIT');
+      return result;
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => { destroy = true; });
+      throw error;
+    } finally { client.release(destroy); }
   }
   async function snapshotLists(at: Date) {
     const budget = { pages: 0 };
@@ -308,7 +328,7 @@ export function createWisePaymentService(options: {
       return {...base,installed:true,enabled:c.enabled,activatedAt:iso(c.activated_at),baselineComplete:c.baseline_complete,lastScanAt:iso(c.last_scan_at),lastSuccessAt:iso(c.last_success_at),lastError:c.last_error,reviewCount:counts.reviews,pendingTaskCount:counts.pending,communicationReviewCount:counts.communication_reviews};
     } finally { client.release(); }
   }
-  const reviews = createWisePaymentReview({withSession,source:options.source,now});
+  const reviews = createWisePaymentReview({withSession,withReadSession,source:options.source,now});
   return { install,setEnabled,status,cycle,reconcileOpenWiseOrdersWithoutReceipt,...reviews };
 }
 
@@ -322,12 +342,23 @@ async function getWiseWorkerPool() {
   }
   return workerPool;
 }
-const service = createWisePaymentService({getPool:getWiseWorkerPool,source:createWisePaymentSource(getWiseApiTokenForWorker)});
+// Search traffic cannot occupy either of the two reconciliation worker slots.
+let reviewReadPool: Pool | null = null;
+async function getWiseReviewReadPool() {
+  if (!reviewReadPool) {
+    const businessPool = await getPool(); if (!businessPool) return null;
+    reviewReadPool = new pg.Pool({ ...businessPool.options,max:2,connectionTimeoutMillis:1000,idleTimeoutMillis:30_000,application_name:'369-wise-review-read',statement_timeout:2000 });
+    reviewReadPool.on('error',() => console.warn('[Wise] review read connection unavailable'));
+  }
+  return reviewReadPool;
+}
+const service = createWisePaymentService({getPool:getWiseWorkerPool,getReadPool:getWiseReviewReadPool,source:createWisePaymentSource(getWiseApiTokenForWorker)});
 export const installWisePaymentReconciliation = () => service.install();
 export const setWisePaymentEnabled = (enabled: boolean) => service.setEnabled(enabled);
 export const getWisePaymentStatus = () => service.status();
 export const runWisePaymentCycle = () => service.cycle();
 export const listWisePaymentReviews = (input: {offset?:number;limit?:number;resolved?:boolean}) => service.reviewList(input);
+export const listWisePaymentReviewOrders = (input: WiseReviewOrdersInput) => service.reviewOrders(input);
 export const previewWisePaymentReview = (input: {transferId:number;orderId?:string}) => service.reviewPreview(input);
 export const decideWisePaymentReview = (input: WiseReviewDecideInput, actor: string) => service.reviewDecide(input,actor);
 export const reconcileOpenWiseOrdersWithoutReceipt = (matches: WiseOpenCatchupMatch[]) => service.reconcileOpenWiseOrdersWithoutReceipt(matches);

@@ -9,7 +9,8 @@ import { ensurePriorityOrderIntegritySchema } from './priorityOrderIntegrity.js'
 import { ensurePartnerFinancialSchema } from './partnerFinancialSchema.js';
 import { ensureCrmCommunicationSchema } from './crmCommunicationSchema.js';
 import { createWisePaymentService } from './wisePaymentService.js';
-import { assertWiseSetupPrincipal } from './wisePaymentConfig.js';
+import { assertWiseSetupPrincipal, ensureWiseConfigSchema } from './wisePaymentConfig.js';
+import { wisePaymentAdminRouter } from './wisePaymentAdminRouter.js';
 import { sendPaymentReceiptEmail } from './emailService.js';
 import { createWisePaymentSource, euroCents, normalizeWiseOrderReference, parseWiseCreated, WISE_PAYMENT_SCOPE, WISE_PENDING_STATUSES, type WisePaymentSource, type WiseTransfer } from './wisePaymentSource.js';
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
@@ -525,4 +526,217 @@ test('manual review authorization keeps the existing admin/exact granted-account
  await assertWiseSetupPrincipal({id:1,username:'admin',role:'admin'});
  for(const principal of [{id:3,username:'product_manager',role:'product_manager'},{id:2,username:'product_manager',role:'packing'},{id:2,username:'other',role:'product_manager'}])await assert.rejects(assertWiseSetupPrincipal(principal),e=>(e as any).code==='FORBIDDEN');
  assert.equal(network,0);assert.deepEqual(await tasks(),[]);
+});
+
+const reviewCaller=(user:any={id:1,username:'admin',role:'admin'})=>wisePaymentAdminRouter.createCaller({req:{headers:{}},res:{},user} as any);
+async function reviewReadSnapshot() {
+ const result:any={};
+ for(const table of ['orders','wise_payment_ledger','wise_payment_control','wise_transfer_baseline','wise_payment_review_resolutions','priority_order_tasks','stock_history','articles','partner_transactions','kwk_ledger','customer_communications']) {
+  result[table]=(await pool.query(`SELECT row_to_json(t) AS row FROM ${table} t ORDER BY row_to_json(t)::text`)).rows;
+ }
+ return result;
+}
+test('review orders default includes reference-free and other-amount open orders, ranks cents then exact reference then newest, and never selects/pays',async()=>{
+ const s=await manualFixture();
+ await order('369-11409',{total:'79',orderDate:new Date('2026-12-04T00:00:00Z')});
+ await order('369-11410',{orderDate:new Date('2026-12-03T00:00:00Z')});
+ await order('369-11411',{total:'77',orderDate:new Date('2026-12-03T00:00:00Z')});
+ for(const [i,extra] of [{status:'bezahlt',paidAt:clock},{status:'versendet',shippedAt:clock},{status:'storniert',cancelledAt:clock},{paidAt:clock},{shippedAt:clock},{deliveredAt:clock},{cancelledAt:clock},{bunqPaymentId:'synthetic'},{bunqMatchedAt:clock}].entries())await order(`369-${12000+i}`,extra);
+ const before=await reviewReadSnapshot(),result=await s.reviewOrders({transferId:810});
+ assert.equal(result.total,4);assert.equal(result.offset,0);assert.equal(result.limit,20);
+ assert.deepEqual(result.orders.map(o=>o.orderId),['369-11410','369-11408','369-11409','369-11411']);
+ assert.equal(result.orders[2].totalCents,7900);assert.equal(result.orders[0].externalOrderReference,null);assert.equal(result.orders[0].orderDate,'2026-12-03T00:00:00.000Z');
+ assert.deepEqual(Object.keys(result.orders[0]).sort(),['orderId','firstName','lastName','email','totalCents','status','paidAt','externalOrderReference','orderDate'].sort());
+ assert.deepEqual(await s.reviewOrders({transferId:810,query:'   '}),result);
+ const p=await s.reviewPreview({transferId:810});assert.equal(p.selectedOrder,null);assert.equal(p.canConfirm,false);assert.equal(p.blockingReason,'WISE_REVIEW_ORDER_SELECTION_REQUIRED');
+ assert.deepEqual(await reviewReadSnapshot(),before);
+ const exact=transfer(811,'369-11408 Reference Name');records.push(exact);await seedReview(exact,'ambiguous_order_reference');
+ await order('369-11412',{externalOrderReference:'369-11408',orderDate:new Date('2026-12-01T00:00:00Z')});
+ await order('369-11413',{total:'79',externalOrderReference:'369-11408',orderDate:new Date('2026-12-05T00:00:00Z')});
+ assert.deepEqual((await s.reviewOrders({transferId:811})).orders.map(o=>o.orderId),['369-11408','369-11412','369-11410','369-11413','369-11409','369-11411']);
+ const ambiguous=await s.reviewPreview({transferId:811});assert.equal(ambiguous.selectedOrder,null);assert.equal(ambiguous.canConfirm,false);
+ // The earlier reads changed no rows, and later fixture additions remain unpaid.
+ for(const [table,rows] of Object.entries(before))if(table!=='orders'&&table!=='wise_payment_ledger')assert.deepEqual((await reviewReadSnapshot())[table],rows,table);
+ assert.ok((await pool.query('SELECT status,paid_at FROM orders WHERE order_id LIKE $1',['369-114%'])).rows.every((o:any)=>o.status==='offen'&&o.paid_at===null));
+ assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal(network,0);
+});
+test('review orders parameterized literal search supports full/numeric/partial IDs, external reference, multiple name words and email',async()=>{
+ const s=await manualFixture();
+ await order('369-21408',{firstName:'Anne Marie',lastName:'van der Berg',email:'anne.marie@example.test',externalOrderReference:'EXT%_!\\21408'});
+ await order('369-11409',{firstName:'Oliver',lastName:'Gade',email:'oliver@example.test',externalOrderReference:'PET-ABC-42'});
+ const before=await reviewReadSnapshot();
+ for(const query of ['369-21408','21408','  21408  ','369-214','Anne','Berg','Anne Marie van der Berg','  anne   berg marie  ','anne.marie@example.test','EXT%_!\\21408']) {
+  assert.deepEqual((await s.reviewOrders({transferId:810,query})).orders.map(o=>o.orderId),['369-21408'],query);
+ }
+ for(const query of ['Oliver Gade','gade oliver','PET-ABC','PET-ABC-42','OLIVER@EXAMPLE.TEST'])assert.deepEqual((await s.reviewOrders({transferId:810,query})).orders.map(o=>o.orderId),['369-11409'],query);
+ assert.deepEqual((await s.reviewOrders({transferId:810,query:'1408'})).orders.map(o=>o.orderId),['369-21408','369-11408']);
+ for(const query of ['%','_','!','\\'])assert.deepEqual((await s.reviewOrders({transferId:810,query})).orders.map(o=>o.orderId),['369-21408'],query);
+ for(const query of ["' OR true --",'Anne Gade','not-a-customer','%_%'])assert.equal((await s.reviewOrders({transferId:810,query})).total,0,query);
+ assert.deepEqual(await reviewReadSnapshot(),before);assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal(network,0);
+});
+test('review orders ranks an exact external transfer reference without turning it into an automatic selection',async()=>{
+ const s=await manualFixture('PET-ABC-42');
+ await order('PET-internal-42',{externalOrderReference:'PET-ABC-42',orderDate:new Date('2026-12-01T00:00:00Z')});
+ await order('369-11409',{orderDate:new Date('2026-12-03T00:00:00Z')});
+ const before=await reviewReadSnapshot();assert.equal((await s.reviewOrders({transferId:810})).orders[0].orderId,'PET-internal-42');
+ const preview=await s.reviewPreview({transferId:810});assert.equal(preview.selectedOrder,null);assert.equal(preview.canConfirm,false);
+ assert.deepEqual(await reviewReadSnapshot(),before);assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal(network,0);
+});
+test('review orders search includes mismatched and non-open diagnosis without weakening preview/decide guards',async()=>{
+ const s=await manualFixture();await order('369-11409',{total:'78.01'});
+ const cases=[{status:'bezahlt',paidAt:clock},{status:'versendet',shippedAt:clock},{status:'storniert',cancelledAt:clock},{shippedAt:clock},{bunqPaymentId:'synthetic'}];
+ for(const [i,extra] of cases.entries())await order(`369-${12100+i}`,extra);
+ const before=await reviewReadSnapshot();
+ for(const [id,reason] of [['369-11409','WISE_REVIEW_EXACT_AMOUNT_MISMATCH'],...cases.map((_,i)=>[`369-${12100+i}`,'WISE_REVIEW_ORDER_NOT_OPEN'])]) {
+  const result=await s.reviewOrders({transferId:810,query:id});assert.equal(result.total,1);assert.equal(result.orders[0].orderId,id);
+  const p=await s.reviewPreview({transferId:810,orderId:id});assert.equal(p.selectedOrder!.orderId,id);assert.equal(p.canConfirm,false);assert.equal(p.blockingReason,reason);
+  await assert.rejects(s.reviewDecide({transferId:810,action:'confirm',orderId:id,expectedFingerprint:p.fingerprint,idempotencyKey:randomUUID(),reason:'Synthetic blocked diagnosis'},'admin'),new RegExp(reason));
+ }
+ assert.deepEqual(await reviewReadSnapshot(),before);assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal(network,0);
+});
+test('review orders pagination is bounded and stable including search pages, empty offsets and invalid inputs',async()=>{
+ const s=await manualFixture();
+ for(let i=0;i<26;i++)await order(`369-${13000+i}`,{email:'paging@example.test',orderDate:new Date('2026-12-03T00:00:00Z')});
+ const before=await reviewReadSnapshot(),first=await s.reviewOrders({transferId:810});assert.equal(first.total,27);assert.equal(first.orders.length,20);
+ const second=await s.reviewOrders({transferId:810,offset:20});assert.equal(second.total,27);assert.equal(second.orders.length,7);
+ const all=await s.reviewOrders({transferId:810,limit:50});assert.deepEqual([...first.orders,...second.orders],all.orders);
+ const search=await s.reviewOrders({transferId:810,query:'paging@example.test',offset:3,limit:4});assert.equal(search.total,26);assert.equal(search.offset,3);assert.equal(search.limit,4);assert.deepEqual(search.orders,all.orders.slice(3,7));
+ assert.deepEqual((await s.reviewOrders({transferId:810,offset:100000})).orders,[]);
+ for(const input of [{limit:0},{limit:51},{limit:1.5},{offset:-1},{offset:100001},{offset:0.5},{transferId:0},{transferId:Number.MAX_SAFE_INTEGER+1},{query:'a'.repeat(101)},{query:'a\u0000b'},{query:12},{limit:null}])await assert.rejects(s.reviewOrders({transferId:810,...input} as any),/WISE_REVIEW_INPUT_INVALID/);
+ assert.deepEqual(await reviewReadSnapshot(),before);assert.deepEqual(await tasks(),[]);assert.equal(network,0);
+});
+test('review orders never calls any source/network operation and remains available during Wise outage without any DB effects',async()=>{
+ await manualFixture();let sourceCalls=0;
+ const forbidden=async()=>{sourceCalls++;throw Error('SOURCE_MUST_NOT_BE_USED');};
+ const s=createWisePaymentService({getPool:async()=>pool,source:{validate:forbidden,list:forbidden,transfer:forbidden,account:forbidden},now:()=>new Date(clock)});
+ await s.install();const before=await reviewReadSnapshot();
+ assert.equal((await s.reviewOrders({transferId:810})).orders[0].orderId,'369-11408');
+ assert.equal((await s.reviewOrders({transferId:810,query:'Synthetic Owner'})).total,1);
+ assert.equal(sourceCalls,0);assert.equal(network,0);assert.equal(sends.length,0);assert.deepEqual(await reviewReadSnapshot(),before);
+});
+test('review orders retains exact current scope: completed/unknown baseline unavailable, rejected/resolved diagnostic reads cannot authorize payment',async()=>{
+ await order();records=[transfer(800,'unclear',{created:'2026-12-01 00:00:00'})];const s=await activate();
+ records.push(transfer(801,'unclear',{created:'2026-12-01 00:01:00'}),transfer(810,'unclear'));await s.cycle();
+ for(const transferId of [800,801,999])await assert.rejects(s.reviewOrders({transferId,query:'11408'}),/WISE_REVIEW_NOT_FOUND/);
+ assert.equal((await s.reviewOrders({transferId:810})).total,1);
+ await decide(s,'reject',undefined);const before=await reviewReadSnapshot();
+ assert.equal((await s.reviewOrders({transferId:810,query:'11408'})).total,1);
+ const rejected=await s.reviewPreview({transferId:810,orderId:'369-11408'});assert.equal(rejected.canConfirm,false);assert.equal(rejected.blockingReason,'WISE_REVIEW_ALREADY_RESOLVED');
+ await assert.rejects(decide(s),/WISE_REVIEW_ALREADY_RESOLVED/);assert.deepEqual(await reviewReadSnapshot(),before);
+ await assert.rejects(pool.query('UPDATE wise_payment_control SET baseline_complete=false'),/WISE_ACTIVATION_IMMUTABLE/);
+ assert.equal((await state()).status,'offen');assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal(network,0);
+});
+test('review orders incomplete/unactivated baseline fails closed without source I/O or effects',async()=>{
+ const s=service();await order();await seedReview(transfer(810,'unclear'));
+ const before=await reviewReadSnapshot();await assert.rejects(s.reviewOrders({transferId:810}),/WISE_REVIEW_NOT_FOUND/);
+ assert.deepEqual(await reviewReadSnapshot(),before);assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal(network,0);
+});
+test('review orders allows resolved/applied regression diagnosis only and cannot repay/reject the applied transfer',async()=>{
+ const s=await manualFixture();await decide(s);
+ const before=await reviewReadSnapshot();assert.equal((await s.reviewOrders({transferId:810})).total,0);
+ const paid=await s.reviewOrders({transferId:810,query:'11408'});assert.equal(paid.total,1);assert.equal(paid.orders[0].status,'bezahlt');assert.ok(paid.orders[0].paidAt);
+ assert.equal((await s.reviewPreview({transferId:810,orderId:'369-11408'})).blockingReason,'WISE_REVIEW_ALREADY_RESOLVED');assert.deepEqual(await reviewReadSnapshot(),before);
+ records=[transfer(810,'unclear reference',{status:'bounced_back'})];await s.cycle();
+ assert.equal((await s.reviewOrders({transferId:810,query:'11408'})).orders[0].status,'bezahlt');
+ await assert.rejects(decide(s,'reject',undefined),/WISE_REVIEW_ALREADY_RESOLVED/);assert.equal(sends.length,1);assert.equal(network,0);
+});
+test('review orders applied regression remains diagnostic read-only with no manual resolution or second payment',async()=>{
+ await order();await order('369-11409');const s=await activate();records=[transfer(810)];await s.cycle();
+ records=[transfer(810,'369-11408',{status:'bounced_back'})];await s.cycle();const before=await reviewReadSnapshot();
+ assert.equal((await s.reviewOrders({transferId:810})).orders[0].orderId,'369-11409');
+ assert.equal((await s.reviewOrders({transferId:810,query:'11408'})).orders[0].status,'bezahlt');
+ assert.equal((await s.reviewPreview({transferId:810,orderId:'369-11409'})).blockingReason,'WISE_REVIEW_APPLIED_READ_ONLY');
+ await assert.rejects(decide(s,'reassign','369-11409'),/WISE_REVIEW_APPLIED_READ_ONLY/);
+ assert.deepEqual(await reviewReadSnapshot(),before);assert.equal(sends.length,1);assert.equal(network,0);
+});
+test('manual explicit preview resolves trimmed/numeric canonical IDs and exact unique external reference, never fuzzy or ambiguous aliases',async()=>{
+ const s=await manualFixture();await order('PET-internal-42',{externalOrderReference:'PET-ABC-42'});
+ await order('369-11409',{externalOrderReference:'DUPLICATE'});await order('369-11410',{externalOrderReference:'DUPLICATE'});
+ await order('369-11411',{externalOrderReference:'369-11408'});
+ const before=await reviewReadSnapshot(),canonical=await s.reviewPreview({transferId:810,orderId:'369-11408'});
+ for(const orderId of [' 369-11408 ','11408',' 11408 ']) {
+  const p=await s.reviewPreview({transferId:810,orderId});assert.equal(p.selectedOrder!.orderId,'369-11408');assert.equal(p.canConfirm,true);assert.equal(p.fingerprint,canonical.fingerprint);
+ }
+ const alias=await s.reviewPreview({transferId:810,orderId:' PET-ABC-42 '});assert.equal(alias.selectedOrder!.orderId,'PET-internal-42');assert.equal(alias.canConfirm,true);
+ const duplicate=await s.reviewPreview({transferId:810,orderId:'DUPLICATE'});assert.equal(duplicate.selectedOrder,null);assert.equal(duplicate.canConfirm,false);assert.equal(duplicate.blockingReason,'WISE_REVIEW_ORDER_REFERENCE_AMBIGUOUS');
+ for(const orderId of ['1408','PET-ABC','Synthetic Owner'])assert.equal((await s.reviewPreview({transferId:810,orderId})).blockingReason,'WISE_REVIEW_ORDER_NOT_FOUND');
+ for(const orderId of ['   ','a'.repeat(33)])await assert.rejects(s.reviewPreview({transferId:810,orderId}),/WISE_REVIEW_INPUT_INVALID/);
+ assert.deepEqual(await reviewReadSnapshot(),before);assert.deepEqual(await tasks(),[]);assert.equal(network,0);
+ const result=await s.reviewDecide({transferId:810,action:'reassign',orderId:alias.selectedOrder!.orderId,expectedFingerprint:alias.fingerprint,idempotencyKey:randomUUID(),reason:'Synthetic canonical selection'},'admin');
+ assert.equal(result.orderId,'PET-internal-42');assert.equal((await state('PET-internal-42')).status,'bezahlt');assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});
+test('review orders actual authenticated endpoint applies strict schema, same principal and bounded DB-only summary',async()=>{
+ const s=await manualFixture();await order('369-11409',{total:'79'});
+ const admin=reviewCaller();assert.equal((await admin.reviewOrders({transferId:810})).total,2);
+ const before=await reviewReadSnapshot();assert.deepEqual(await admin.reviewOrders({transferId:810,query:'11409',offset:0,limit:1}),await s.reviewOrders({transferId:810,query:'11409',offset:0,limit:1}));
+ const proc=(wisePaymentAdminRouter as any)._def.procedures.reviewOrders;assert.equal(proc._def.type,'query');
+ for(const input of [{transferId:810,unexpected:true},{transferId:810,query:'a'.repeat(101)},{transferId:810,query:'\u0000'},{transferId:810,offset:100001},{transferId:810,offset:-1},{transferId:810,limit:51},{transferId:810,limit:0},{transferId:810,limit:1.5},{transferId:'810'},{transferId:0},{transferId:Number.MAX_SAFE_INTEGER+1}])await assert.rejects(admin.reviewOrders(input as any),(e:any)=>e.code==='BAD_REQUEST');
+ await assert.rejects(reviewCaller(null).reviewOrders({transferId:810}),(e:any)=>e.code==='UNAUTHORIZED');
+ for(const user of [{id:3,username:'product_manager',role:'product_manager'},{id:2,username:'product_manager',role:'packing'},{id:2,username:'other',role:'product_manager'},{id:4,username:'user',role:'user'}])await assert.rejects(reviewCaller(user).reviewOrders({transferId:810}),(e:any)=>e.code==='FORBIDDEN');
+ await assert.rejects(admin.reviewOrders({transferId:999}),(e:any)=>e.code==='PRECONDITION_FAILED'&&e.message==='WISE_REVIEW_NOT_FOUND');
+ assert.deepEqual(await reviewReadSnapshot(),before);assert.equal(sends.length,0);assert.equal(network,0);
+});
+test('review orders endpoint honors the exact live grant including revocation and DB username/role binding, no role-wide access',async()=>{
+ await manualFixture();await pool.query("ALTER TYPE user_role ADD VALUE IF NOT EXISTS 'product_manager'");
+ await pool.query("INSERT INTO users(id,username,password_hash,role) VALUES(2,'product_manager','synthetic-unused','product_manager') ON CONFLICT(id) DO UPDATE SET username=EXCLUDED.username,role=EXCLUDED.role");
+ await ensureWiseConfigSchema();await pool.query('UPDATE wise_setup_account_grants SET revoked_at=NULL WHERE user_id=2');
+ const user={id:2,username:'product_manager',role:'product_manager'},caller=reviewCaller(user),before=await reviewReadSnapshot();
+ assert.equal((await caller.reviewOrders({transferId:810})).total,1);assert.deepEqual(await reviewReadSnapshot(),before);
+ await pool.query('UPDATE wise_setup_account_grants SET revoked_at=now() WHERE user_id=2');await assert.rejects(caller.reviewOrders({transferId:810}),(e:any)=>e.code==='FORBIDDEN');
+ await pool.query('UPDATE wise_setup_account_grants SET revoked_at=NULL WHERE user_id=2');await pool.query("UPDATE users SET username='renamed-synthetic' WHERE id=2");
+ await assert.rejects(caller.reviewOrders({transferId:810}),(e:any)=>e.code==='FORBIDDEN');
+ await pool.query("UPDATE users SET username='product_manager',role='user' WHERE id=2");await assert.rejects(caller.reviewOrders({transferId:810}),(e:any)=>e.code==='FORBIDDEN');
+ assert.equal((await state()).status,'offen');assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal(network,0);
+});
+
+
+test('review order discovery succeeds while preview holds the real reconciliation writer key during Wise I/O',async()=>{
+ await manualFixture();await order('369-11409',{total:'79'});
+ const {Pool}=await import('pg');
+ const readPool=new Pool({...pool.options,max:1,application_name:'synthetic-wise-review-read'});
+ let entered!:()=>void,releaseSource!:()=>void;
+ const sourceEntered=new Promise<void>(resolve=>{entered=resolve;});
+ const gate=new Promise<void>(resolve=>{releaseSource=resolve;});
+ const slowSource:WisePaymentSource={...source,async transfer(id){entered();await gate;return source.transfer(id);}};
+ const s=createWisePaymentService({getPool:async()=>pool,getReadPool:async()=>readPool,source:slowSource,now:()=>new Date(clock)});
+ await s.install();const before=await reviewReadSnapshot();
+ const pendingPreview=s.reviewPreview({transferId:810,orderId:'369-11408'});
+ let timer:ReturnType<typeof setTimeout>|undefined;
+ try {
+  await sourceEntered;
+  // Source gate remains closed: preview still owns the writer advisory key.
+  const choices=await Promise.race([s.reviewOrders({transferId:810}),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error('ORDER_READ_BLOCKED_BY_WRITER')),1500);})]);
+  assert.deepEqual(choices.orders.map(o=>o.orderId),['369-11408','369-11409']);
+  assert.equal((await s.reviewOrders({transferId:810,query:'11409'})).orders[0].orderId,'369-11409');
+  assert.deepEqual(await reviewReadSnapshot(),before);assert.deepEqual(await tasks(),[]);assert.equal(sends.length,0);assert.equal(network,0);
+ } finally {clearTimeout(timer);releaseSource();await readPool.end();}
+ const preview=await pendingPreview;assert.equal(preview.canConfirm,true);assert.equal(preview.selectedOrder!.orderId,'369-11408');
+ assert.deepEqual(await reviewReadSnapshot(),before);
+});
+
+test('review order reads use a bounded read-only snapshot and reset local settings before releasing the connection',async()=>{
+ await manualFixture();let readPoolUsed=0;const observations:any[]=[];
+ const {Pool}=await import('pg');
+ const nativeReadPool=new Pool({...pool.options,max:1,statement_timeout:3000});
+ const readPool={connect:async()=>{
+  const client=await nativeReadPool.connect();
+  return new Proxy(client,{get(target,key){
+   if(key==='query')return async(...args:any[])=>{
+    if(typeof args[0]==='string'&&args[0].startsWith('SELECT count(*)::int n FROM orders'))observations.push((await target.query("SELECT current_setting('transaction_read_only') AS readonly,current_setting('transaction_isolation') AS isolation,current_setting('statement_timeout') AS timeout,current_setting('idle_in_transaction_session_timeout') AS idle")).rows[0]);
+    return Reflect.apply(target.query,target,args);
+   };
+   if(key==='release')return target.release.bind(target);
+   return Reflect.get(target,key);
+  }});
+ }} as any;
+ const s=createWisePaymentService({getPool:async()=>pool,getReadPool:async()=>{readPoolUsed++;return readPool;},source,now:()=>new Date(clock)});
+ try {
+  await s.install();const before=await reviewReadSnapshot();assert.equal((await s.reviewOrders({transferId:810})).total,1);
+  assert.equal(readPoolUsed,1);assert.deepEqual(observations,[{readonly:'on',isolation:'repeatable read',timeout:'2s',idle:'4s'}]);
+  const settings=(await nativeReadPool.query("SELECT current_setting('transaction_read_only') AS readonly,current_setting('statement_timeout') AS timeout,current_setting('idle_in_transaction_session_timeout') AS idle")).rows[0];
+  assert.deepEqual(settings,{readonly:'off',timeout:'3s',idle:'0'});
+  await assert.rejects(s.reviewOrders({transferId:999}),/WISE_REVIEW_NOT_FOUND/);
+  assert.equal((await s.reviewOrders({transferId:810})).total,1);
+  assert.deepEqual(await reviewReadSnapshot(),before);assert.equal(network,0);
+ } finally {await nativeReadPool.end();}
 });

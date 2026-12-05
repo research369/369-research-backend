@@ -3,7 +3,7 @@ import { TRPCError } from '@trpc/server';
 import { router, protectedProcedure, middleware } from './trpc.js';
 import { recordAdminMutation } from './adminChangeLogService.js';
 import { assertWiseSetupPrincipal, getWiseCredentialStatus, saveWiseApiToken } from './wisePaymentConfig.js';
-import { getWisePaymentStatus, setWisePaymentEnabled, runWisePaymentCycle, reconcileOpenWiseOrdersWithoutReceipt, listWisePaymentReviews, previewWisePaymentReview, decideWisePaymentReview } from './wisePaymentService.js';
+import { getWisePaymentStatus, setWisePaymentEnabled, runWisePaymentCycle, reconcileOpenWiseOrdersWithoutReceipt, listWisePaymentReviews, listWisePaymentReviewOrders, previewWisePaymentReview, decideWisePaymentReview } from './wisePaymentService.js';
 
 const wiseSetupProcedure = protectedProcedure.use(middleware(async ({ ctx, next }) => {
   await assertWiseSetupPrincipal(ctx.user);
@@ -18,6 +18,10 @@ function setupError(error: unknown): TRPCError {
 export const wisePaymentAdminRouter = router({
   reviewList: wiseSetupProcedure.input(z.object({ offset: z.number().int().min(0).max(100000).default(0), limit: z.number().int().min(1).max(100).default(20), resolved: z.boolean().default(false) }).strict().default({})).query(async ({ input }) => {
     try { return await listWisePaymentReviews(input); }
+    catch (error) { throw setupError(error); }
+  }),
+  reviewOrders: wiseSetupProcedure.input(z.object({ transferId: z.number().int().positive().safe(), query: z.string().max(100).refine(value => !value.includes('\u0000')).optional(), offset: z.number().int().min(0).max(100000).default(0), limit: z.number().int().min(1).max(50).default(20) }).strict()).query(async ({ input }) => {
+    try { return await listWisePaymentReviewOrders(input); }
     catch (error) { throw setupError(error); }
   }),
   reviewPreview: wiseSetupProcedure.input(z.object({ transferId: z.number().int().positive().safe(), orderId: z.string().min(1).max(32).optional() }).strict()).query(async ({ input }) => {

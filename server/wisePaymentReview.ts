@@ -13,7 +13,9 @@ export interface WiseReviewItem {
   createdAt: string | null; firstObservedAt: string; reason: string; orderId: string | null; decision: string;
   resolution: null | { action: WiseReviewAction; orderId: string | null; actor: string; decidedAt: string };
 }
-export interface WiseReviewOrder { orderId: string; firstName: string; lastName: string; email: string; totalCents: number | null; status: string; paidAt: string | null }
+export interface WiseReviewOrder { orderId: string; firstName: string; lastName: string; email: string; totalCents: number | null; status: string; paidAt: string | null; externalOrderReference?: string | null; orderDate?: string | null }
+export interface WiseReviewOrdersInput { transferId: number; query?: string; offset?: number; limit?: number }
+export interface WiseReviewOrdersResult { orders: WiseReviewOrder[]; total: number; offset: number; limit: number }
 export interface WiseReviewPreview { review: WiseReviewItem; candidates: WiseReviewOrder[]; selectedOrder: WiseReviewOrder | null; fingerprint: string; canConfirm: boolean; blockingReason: string | null }
 export interface WiseReviewDecideInput { transferId: number; action: WiseReviewAction; orderId?: string; expectedFingerprint: string; idempotencyKey: string; reason: string }
 export interface WiseReviewDecision { transferId: number; action: WiseReviewAction; orderId: string | null; decidedAt: string; replayed: boolean }
@@ -29,7 +31,11 @@ const fail = (code: string): never => { throw Error('WISE_REVIEW_' + code); };
 function item(r: any): WiseReviewItem {
   return { transferId: Number(r.transfer_id), amountCents: r.amount_cents == null ? null : Number(r.amount_cents), currency: r.currency, reference: typeof r.evidence?.details?.reference === 'string' ? r.evidence.details.reference : '', createdAt: iso(r.transfer_created_at), firstObservedAt: iso(r.first_observed_at)!, reason: r.review_reason ?? '', orderId: r.order_id, decision: r.decision, resolution: r.action ? { action: r.action, orderId: r.chosen_order_id, actor: r.actor_username, decidedAt: iso(r.decided_at)! } : null };
 }
-function reviewOrder(o: any): WiseReviewOrder { return { orderId: o.orderId, firstName: o.firstName, lastName: o.lastName, email: o.email, totalCents: euroCents(o.total), status: o.status, paidAt: iso(o.paidAt) }; }
+function reviewOrder(o: any): WiseReviewOrder { return { orderId: o.orderId, firstName: o.firstName, lastName: o.lastName, email: o.email, totalCents: euroCents(o.total), status: o.status, paidAt: iso(o.paidAt), externalOrderReference: o.externalOrderReference ?? null, orderDate: iso(o.orderDate) }; }
+const openOrder = `status='offen' AND paid_at IS NULL AND shipped_at IS NULL AND delivered_at IS NULL AND cancelled_at IS NULL AND bunq_payment_id IS NULL AND bunq_matched_at IS NULL`;
+// Use a fixed SQL ESCAPE character; user wildcards (including the escape itself)
+// are literal data. Backslashes are also literal with ESCAPE '!'.
+const containsPattern = (value: string) => '%' + value.replace(/[!%_]/g, '!$&') + '%';
 // Historical completed activation IDs and unknown preactivation IDs are not a new manual authorization.
 const currentScope = `l.profile_id=82107617 AND l.balance_id=146183881 AND l.decision<>'baseline_ignored' AND c.baseline_complete AND c.activated_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM wise_transfer_baseline b WHERE b.profile_id=l.profile_id AND b.balance_id=l.balance_id AND b.transfer_id=l.transfer_id AND NOT b.pending_at_activation) AND (l.transfer_created_at>=c.activated_at OR EXISTS(SELECT 1 FROM wise_transfer_baseline b WHERE b.profile_id=l.profile_id AND b.balance_id=l.balance_id AND b.transfer_id=l.transfer_id AND b.pending_at_activation))`;
 const joins = `FROM wise_payment_ledger l CROSS JOIN wise_payment_control c LEFT JOIN wise_payment_review_resolutions r USING(profile_id,balance_id,transfer_id)`;
@@ -40,6 +46,7 @@ function immutable(t: WiseTransfer) {
 }
 export function createWisePaymentReview(options: {
   withSession: <T>(work: (client: PoolClient, pool: Pool) => Promise<T>) => Promise<T>;
+  withReadSession: <T>(work: (client: PoolClient) => Promise<T>) => Promise<T>;
   source: WisePaymentSource; now: () => Date;
 }) {
   async function reviewList(input: { offset?: number; limit?: number; resolved?: boolean } = {}): Promise<{items: WiseReviewItem[]; total: number; offset: number; limit: number}> {
@@ -57,13 +64,44 @@ export function createWisePaymentReview(options: {
     if (!r) fail('NOT_FOUND');
     return r;
   }
+  async function reviewOrders(input: WiseReviewOrdersInput): Promise<WiseReviewOrdersResult> {
+    const { transferId, offset=0, limit=20, query='' } = input;
+    if (!Number.isSafeInteger(transferId) || transferId<=0 || typeof query!=='string' || query.length>100 || /\u0000/.test(query) || !Number.isSafeInteger(offset) || offset<0 || offset>100000 || !Number.isSafeInteger(limit) || limit<1 || limit>50) fail('INPUT_INVALID');
+    const text=query.trim();
+    return options.withReadSession(async client => {
+      // Identical current-review scope, without the reconciliation advisory key.
+      // Database-enforced read-only snapshot, no Wise I/O or order locks.
+      const r=await load(client,transferId);
+      const reference=normalizeWiseOrderReference(r.evidence?.details?.reference) ?? (typeof r.evidence?.details?.reference==='string' ? r.evidence.details.reference.trim() : null);
+      const search = `order_id ILIKE $1 ESCAPE '!' OR external_order_reference ILIKE $1 ESCAPE '!' OR email ILIKE $1 ESCAPE '!' OR NOT EXISTS (SELECT 1 FROM unnest($2::text[]) AS token(pattern) WHERE concat_ws(' ',first_name,last_name) NOT ILIKE token.pattern ESCAPE '!')`;
+      const where=text ? `(${search})` : openOrder;
+      const params=text ? [containsPattern(text),text.split(/\s+/u).map(containsPattern)] : [];
+      const total=Number((await client.query(`SELECT count(*)::int n FROM orders WHERE ${where}`,params)).rows[0].n);
+      const p=params.length;
+      const rows=(await client.query(`SELECT order_id AS "orderId",first_name AS "firstName",last_name AS "lastName",email,total,status,paid_at AS "paidAt",external_order_reference AS "externalOrderReference",order_date AS "orderDate" FROM orders WHERE ${where}
+        ORDER BY CASE WHEN total=$${p+1}::numeric/100 THEN 0 ELSE 1 END,
+        CASE WHEN order_id=$${p+2} OR external_order_reference=$${p+2} THEN 0 ELSE 1 END,
+        order_date DESC,order_id DESC LIMIT $${p+3} OFFSET $${p+4}`,[...params,r.amount_cents,reference,limit,offset])).rows;
+      return {orders:rows.map(reviewOrder),total,offset,limit};
+    });
+  }
+  async function explicitSelection(client: PoolClient, value: string) {
+    const id=value.trim(), numericId=/^[1-9]\d{0,12}$/.test(id) ? '369-'+id : id;
+    // An actual internal ID wins, preserving explicit collision resolution.
+    // Otherwise an external alias must resolve uniquely; never fuzzy/first-row.
+    const exact=(await client.query('SELECT order_id FROM orders WHERE order_id=$1 OR order_id=$2 ORDER BY CASE WHEN order_id=$1 THEN 0 ELSE 1 END LIMIT 1',[id,numericId])).rows[0];
+    if (exact) return {id:exact.order_id as string,ambiguous:false};
+    const aliases=(await client.query('SELECT order_id FROM orders WHERE external_order_reference=$1 ORDER BY order_id LIMIT 2',[id])).rows;
+    return {id:aliases.length===1 ? aliases[0].order_id as string : undefined,ambiguous:aliases.length>1};
+  }
   async function build(client: PoolClient, r: any, t: WiseTransfer, account: any, explicitOrderId?: string, lock=false) {
     const db = drizzle(client), reference = normalizeWiseOrderReference(t.details?.reference), amount = euroCents(t.targetValue);
     const candidates = reference && amount !== null ? (await client.query(`SELECT order_id FROM orders WHERE (order_id=$1 OR external_order_reference=$1) AND total=$2::numeric/100 AND status='offen' AND paid_at IS NULL AND shipped_at IS NULL AND delivered_at IS NULL AND cancelled_at IS NULL AND bunq_payment_id IS NULL AND bunq_matched_at IS NULL ORDER BY order_id LIMIT 20`,[reference,amount])).rows : [];
     const ids = candidates.map((c:any)=>c.order_id);
     // Default selection requires unique exact reference, not just a coincident amount.
     const referenceRows = reference ? (await client.query('SELECT order_id FROM orders WHERE order_id=$1 OR external_order_reference=$1 ORDER BY order_id LIMIT 2',[reference])).rows : [];
-    const selectedId = explicitOrderId ?? (referenceRows.length===1 && ids.includes(referenceRows[0].order_id) ? referenceRows[0].order_id : undefined);
+    const explicit=explicitOrderId!==undefined ? await explicitSelection(client,explicitOrderId) : null;
+    const selectedId = explicit ? explicit.id : (referenceRows.length===1 && ids.includes(referenceRows[0].order_id) ? referenceRows[0].order_id : undefined);
     const selectedRows = selectedId ? await (lock ? db.select().from(orders).where(eq(orders.orderId,selectedId)).for('update') : db.select().from(orders).where(eq(orders.orderId,selectedId))) : [];
     const selected = selectedRows[0] ?? null;
     const all = await Promise.all(ids.map(async(id:string)=>(await db.select().from(orders).where(eq(orders.orderId,id)))[0]));
@@ -80,6 +118,7 @@ export function createWisePaymentReview(options: {
     }
     const baseline = (await client.query('SELECT * FROM wise_transfer_baseline WHERE profile_id=$1 AND balance_id=$2 AND transfer_id=$3',[S.profileId,S.balanceId,t.id])).rows[0];
     if (!blocked && baseline && hash(immutable(baseline.evidence))!==hash(immutable(t))) blocked='EVIDENCE_CHANGED';
+    if (!blocked && explicit?.ambiguous) blocked='ORDER_REFERENCE_AMBIGUOUS';
     if (!blocked && !selected) blocked=explicitOrderId ? 'ORDER_NOT_FOUND' : 'ORDER_SELECTION_REQUIRED';
     if (!blocked && selected) {
       const applied = (await client.query("SELECT transfer_id FROM wise_payment_ledger WHERE order_id=$1 AND decision='applied'",[selected.orderId])).rows[0];
@@ -98,6 +137,7 @@ export function createWisePaymentReview(options: {
     catch { return fail('SOURCE_UNAVAILABLE'); }
   }
   async function reviewPreview(input: {transferId: number; orderId?: string}): Promise<WiseReviewPreview> {
+    if (!Number.isSafeInteger(input.transferId) || input.transferId<=0 || (input.orderId!==undefined && (typeof input.orderId!=='string' || !input.orderId.trim() || input.orderId.length>32))) fail('INPUT_INVALID');
     return options.withSession(async client => {
       const r=await load(client,input.transferId), {t,account}=await fresh(input.transferId);
       return (await build(client,r,t,account,input.orderId)).preview;
@@ -146,5 +186,5 @@ export function createWisePaymentReview(options: {
       } catch(error) { await client.query('ROLLBACK').catch(()=>{}); throw error; }
     });
   }
-  return {reviewList,reviewPreview,reviewDecide};
+  return {reviewList,reviewOrders,reviewPreview,reviewDecide};
 }
