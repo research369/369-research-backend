@@ -35,6 +35,9 @@ const op = (procedure: string, type: ExternalAgentProcedureType, scopes: readonl
 // Keep the bulk migration endpoints unavailable to other agents even if they
 // hold the general catalog.write and inventory.write scopes.
 const SKU_MIGRATION_AGENT_IDS = ["c3de5af0-8240-48d7-8377-67b8b0625cc8"] as const;
+// The operator's dedicated Agent API key may import already printed product QR URLs.
+// Keep this independent from marketing QR campaigns and unavailable to other agents.
+const PRODUCT_QR_IMPORT_AGENT_IDS = ["c3de5af0-8240-48d7-8377-67b8b0625cc8"] as const;
 async function previewSkuBarcodeBulk(caller: Caller, input: unknown): Promise<unknown> {
   try {
     return await caller.internalBarcode.previewSkuBarcodeBulk(input as any);
@@ -84,6 +87,7 @@ const DEFINITIONS: readonly Definition[] = [
   op("internalBarcode.assignSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "Approved Mapping V4.1, exactly 99 rows, requestKey UUID, expectedSnapshotHash; atomic SKU/barcode/reference migration. Migration-agent key only.", (c,i)=>c.internalBarcode.assignSkuBarcodeBulk(i), SKU_MIGRATION_AGENT_IDS),
   op("internalBarcode.skuBarcodeBulkStatus", "query", ["catalog.write","inventory.write"], "requestKey UUID; read-only status for the migration receipt. Migration-agent key only.", (c,i)=>c.internalBarcode.skuBarcodeBulkStatus(i), SKU_MIGRATION_AGENT_IDS),
   op("internalBarcode.rollbackSkuBarcodeBulk", "mutation", ["catalog.write","inventory.write"], "requestKey UUID; exact inverse of a recorded Mapping V4.1 migration. Migration-agent key only.", (c,i)=>c.internalBarcode.rollbackSkuBarcodeBulk(i), SKU_MIGRATION_AGENT_IDS),
+  op("productQr.importTokens", "mutation", ["catalog.write"], "Import existing /i/<token> product QR URLs with article IDs and serial codes. Atomic per request; only the operator-provisioned QR import key.", (c,i)=>c.productQr.importTokens(i), PRODUCT_QR_IMPORT_AGENT_IDS),
   op("article.create", "mutation", ["catalog.write","inventory.write"], "sku, name; optional article fields and initial stock. Prefer productAdmin draft/family contracts for products.", (c,i)=>c.article.create(i)),
   op("article.update", "mutation", ["catalog.write","catalog.publish","inventory.write"], "id and optional existing article fields. Additional scopes protect variant visibility/inventory identity edits. Stock is NOT changed here; use adjustStock. Existing finalized-draft guard applies.", (c,i)=>c.article.update(i)),
   op("article.clone", "mutation", ["catalog.write"], "id. Existing clone with zero initial stock.", (c,i)=>c.article.clone(i)),
