@@ -6,6 +6,7 @@ import {sql} from 'drizzle-orm';
 import {ENV} from './env.js';
 import {getDb,getPool,closeDb} from './db.js';
 import {orderRouter} from './orderRouter.js';
+import {ensurePackWorkspace} from './packWorkspace.js';
 import {ensureGoodieSchema} from './goodieSchema.js';
 import {ensureAdminChangeLogSchema} from './adminChangeLogService.js';
 import {ensureCustomerOrderBlockSchema} from './customerOrderBlockService.js';
@@ -38,7 +39,7 @@ before(async()=>{
     INSERT INTO substitution_config VALUES(1,false) ON CONFLICT DO NOTHING;
     CREATE SEQUENCE IF NOT EXISTS priority_test_order_seq;
     CREATE OR REPLACE FUNCTION next_order_id() RETURNS text LANGUAGE sql AS $$ SELECT 'TEST-' || nextval('priority_test_order_seq')::text $$;`);
-  await ensureCustomerOrderBlockSchema();await ensureGoodieSchema();await ensureAdminChangeLogSchema();await ensurePriorityOrderIntegritySchema();
+  await ensurePackWorkspace();await ensureCustomerOrderBlockSchema();await ensureGoodieSchema();await ensureAdminChangeLogSchema();await ensurePriorityOrderIntegritySchema();
   await ensurePermissionsSchema();await ensureAccountSecuritySchema();await ensurePartnerFinancialSchema();
   await ensureCustomerDataChangeSchema();
   await ensurePriorityOrderIntegritySchema(); // idempotent migration repeat
@@ -71,6 +72,12 @@ async function movement(orderId:string,articleId:number,change:number,type='verk
  const before=await stock(articleId);await pool.query('UPDATE articles SET stock=stock+$1 WHERE id=$2',[change,articleId]);
  const row=await pool.query('INSERT INTO stock_history(article_id,change_type,quantity_before,quantity_change,quantity_after,order_id) VALUES($1,$2,$3,$4,$5,$6) RETURNING id',[articleId,type,before,change,before+change,orderId]);return row.rows[0].id;
 }
+test('packing manifest uses the booked physical stock ID and quantity',async()=>{
+ const order=await caller().create(input());
+ const result=await pool.query(`SELECT m.article_id,m.units FROM pack_line_articles m
+   JOIN order_items i ON i.id=m.item_id WHERE i.order_id=$1`,[order.orderId]);
+ assert.deepEqual(result.rows,[{article_id:9001,units:1}]);
+});
 test('actual router: identical-key concurrent requests commit one receipt/order/stock movement',async()=>{
  const [a,b]=await Promise.all([caller().create(input()),caller().create(input())]);
  assert.equal(a.orderId,b.orderId);assert.equal(await count('orders'),1);assert.equal(await count('priority_checkout_receipts'),1);assert.equal(await count('stock_history'),1);assert.equal(await stock(),9);assert.equal(external,0);

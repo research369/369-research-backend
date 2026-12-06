@@ -2,6 +2,7 @@ import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from 
 import { manualPaidReopenPreview } from './manualPaidReopenService.js';
 import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
+import { packSourceFingerprint } from "./packLineIdentity.js";
 import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically } from './orderStockReturnService.js';
 import { orderEditError } from './orderEditValidation.js';
 import { updateOrderAtomically } from './orderEditService.js';
@@ -1633,6 +1634,8 @@ export const orderRouter = router({
             change:-d.quantity, type:'verkauf', reason:`Screenshot-Bestandsabzug für Bestellung ${orderId}`, orderId, actor:'system' });
         }
       }
+      const packedComponents = new Map<typeof input.items[number], Array<{articleId:number; units:number}>>();
+      const packRows: Array<{item_id:number; article_id:number; units:number}> = [];
       // ── Stock deduction: reduce stock for all ordered peptide items ──
       // Bei Substitution: Bestand der Ersatz-Varianten abziehen, nicht der bestellten Variante
       for (let itemIdx = 0; itemIdx < input.items.length; itemIdx++) {
@@ -1641,6 +1644,7 @@ export const orderRouter = router({
 
         const sub = substitutionMap.get(itemIdx);
         if (sub && sub.possible) {
+          packedComponents.set(item, sub.components.map(c=>({articleId:c.articleId,units:c.quantity})));
           // Substitution: Bestand der Ersatz-Varianten abziehen
           for (const comp of sub.components) {
             const article = allArticlesForCheck.find(a => a.id === comp.articleId);
@@ -1653,6 +1657,7 @@ export const orderRouter = router({
         } else {
           // Normal: Bestand der bestellten Variante abziehen
           const matchingArticles = findMatchingArticles(item, allArticlesForCheck);
+          const components: Array<{articleId:number;units:number}> = [];
           let remainingToDeduct = item.quantity;
           for (const article of matchingArticles) {
             if (remainingToDeduct <= 0) break;
@@ -1661,10 +1666,12 @@ export const orderRouter = router({
               const newStock = (article.stock ?? 0) - deduct;
               await applyStockMovement(db,{articleId:article.id,sku:article.sku,expectedStock:article.stock??0,change:-deduct,type:'verkauf',reason:`Bestandsabzug für Bestellung ${orderId}`,orderId,actor:'system',...(ctx.jarvyOrder?{expectedPrice:item.price}:{})});
               article.stock=newStock;
+              components.push({articleId:article.id,units:deduct});
               remainingToDeduct -= deduct;
               if (!ctx.screenshotOrder) console.log(`[Orders] Stock deducted: ${article.name} ${newStock+deduct} → ${newStock} (order ${orderId})`);
             }
           }
+          if (remainingToDeduct === 0) packedComponents.set(item,components);
           if (remainingToDeduct > 0 && !stockOverrideAuthorized) throw Error('ORDER_STOCK_DEMAND_NOT_COVERED');
         }
       }
@@ -1806,7 +1813,7 @@ export const orderRouter = router({
 
       for (const item of input.items) {
         const displayDosage = await resolveDisplayDosage(item);
-        await db.insert(orderItems).values({
+        const [packItem] = await db.insert(orderItems).values({
           orderId: orderId,
           name: item.name,
           dosage: displayDosage,
@@ -1821,7 +1828,25 @@ export const orderRouter = router({
           isPlugPlay: ctx.screenshotOrder ? item.isPlugPlay === true : item.isPlugPlay === true ||
             item.name.toLowerCase().includes('[plug&play') ||
             item.name.toLowerCase().includes('plug&play patrone'),
-        });
+        }).returning({id:orderItems.id});
+        for (const component of packedComponents.get(item) ?? []) {
+          packRows.push({item_id:packItem.id,article_id:component.articleId,units:component.units});
+        }
+      }
+      if (packRows.length) {
+        // The pack manifest is additive. A failed sidecar write must not reject an otherwise valid checkout.
+        try {
+          await tx.transaction(async nested => {
+            await nested.execute(sql`
+              INSERT INTO pack_line_articles(item_id,article_id,units,source_hash)
+              SELECT i.id,c.article_id,sum(c.units),${sql.raw(packSourceFingerprint)}
+              FROM jsonb_to_recordset(${JSON.stringify(packRows)}::jsonb) AS c(item_id int,article_id int,units int)
+              JOIN order_items i ON i.id=c.item_id GROUP BY i.id,c.article_id
+            `);
+          });
+        } catch {
+          console.warn("[Packing] Packpositionen müssen für Auftrag %s intern zugeordnet werden.",orderId);
+        }
       }
 
       if (ctx.screenshotOrder) {
