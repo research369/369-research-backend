@@ -32,6 +32,7 @@ jobs:
           - test-rpp-read.sh
           - test-rpp-referral.sh
           - test-rpp-credit.sh
+          - test-rpp-payout.sh
           - test-screenshot-order.sh
           - extra:permissions
           - extra:ledger

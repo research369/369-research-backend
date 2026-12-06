@@ -75,6 +75,7 @@ import {operationsRouter} from './operationsRouter.js';
 import {rppReadRouter} from './rppReadRouter.js';
 import {rppSyncRouter} from './rppSyncRouter.js';
 import {rppCreditRouter} from './rppCreditRouter.js';
+import {rppPayoutRouter} from './rppPayoutRouter.js';
 import { externalAgentRouter } from './externalAgentRouter.js';
 import {ensureRppReferralSchema,isRppReferralSchemaReady} from './rppReferralSchema.js';
 
@@ -215,6 +216,7 @@ app.use("/api/jarvy-orders", jarvyOrderRouter);
 app.use('/api/rpp-read', rppReadRouter);
 app.use('/api/rpp-sync', rppSyncRouter);
 app.use('/api/rpp-credit', rppCreditRouter);
+app.use('/api/rpp-payout', rppPayoutRouter);
 
 // Manueller Backup-Trigger (gesichert mit WAWI_INTERNAL_KEY)
 app.post("/api/backup/trigger", async (req: any, res: any) => {
