@@ -22,6 +22,7 @@ jobs:
           - test-partner-code-replacement.sh
           - test-partner-invitation.sh
           - test-priority-integrity.sh
+          - test-pack-workspace.sh
           - test-wise-payment.sh
           - test-wise-config.sh
           - test-wise-receiver.sh

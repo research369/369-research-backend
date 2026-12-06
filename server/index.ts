@@ -40,6 +40,7 @@ import { ensureAddressValidationSchema } from "./addressValidationSchema.js";
 import { ensureCustomerDossierSchema } from "./customerDossierSchema.js";
 import { ensureQrCampaignSchema } from "./qrCampaignSchema.js";
 import { ensureProductQrSchema } from "./productQrSchema.js";
+import { ensurePackWorkspace, packWorkspace } from "./packWorkspace.js";
 import { ensureInternalBarcodeSchema } from "./internalBarcodeSchema.js";
 import { ensureDiscountProvenanceSchema } from "./discountProvenanceSchema.js";
 import { ensureShipmentLabelOverrideConfig } from "./shipmentLabelOverrideConfig.js";
@@ -262,6 +263,7 @@ const apiLimiter = rateLimit({
 
 // Apply general rate limit to all API routes
 app.use("/api/", apiLimiter);
+app.use("/api/pack", packWorkspace);
 
 // Auth routes (REST, not tRPC)
 app.post("/api/auth/login", loginLimiter, handleLogin);
@@ -525,6 +527,7 @@ async function start() {
   // Additive, admin-only registry for reusable internal variant barcodes.
   try {
     await ensureInternalBarcodeSchema();
+    await ensurePackWorkspace();
     console.log("[Server] Internal article barcode schema ready");
   } catch (err) {
     console.warn("[Server] Internal article barcode schema migration failed:", err);

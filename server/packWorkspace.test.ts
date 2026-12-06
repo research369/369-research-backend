@@ -1,0 +1,198 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import express from "express";
+import type { AddressInfo } from "node:net";
+
+// Run only against an explicitly supplied disposable local PostgreSQL database.
+test(
+  "assigned packing orders, exact scans, private projection and handoff",
+  { skip: !process.env.PACK_TEST_DATABASE_URL },
+  async () => {
+    const url = new URL(process.env.PACK_TEST_DATABASE_URL!);
+    assert(["localhost", "127.0.0.1"].includes(url.hostname));
+    assert.equal(url.pathname, "/pack_workspace_test");
+    process.env.DATABASE_URL = url.href;
+    process.env.JWT_SECRET = randomUUID();
+    Object.assign(process.env, {
+      DHL_SANDBOX: "true",
+      DHL_API_KEY: "test",
+      DHL_BUSINESS_USERNAME: "test",
+      DHL_BUSINESS_PASSWORD: "test",
+      DHL_BILLING_NUMBER: "12345678901234",
+    });
+    const network = globalThis.fetch;
+    let bookings = 0;
+    const labelPdf = Buffer.from("%PDF-1.4\nTest label").toString("base64");
+    globalThis.fetch = async (url, options) => {
+      if (String(url).startsWith("http://127.0.0.1:"))
+        return network(url, options);
+      assert.equal(options?.method, "POST");
+      assert.match(String(url), /dhl.*orders\?/);
+      bookings++;
+      return Response.json({
+        items: [{ shipmentNo: "TEST-TRACK-1", label: { b64: labelPdf } }],
+      });
+    };
+    const { getPool, closeDb } = await import("./db.js");
+    const { createToken } = await import("./auth.js");
+    const { packWorkspace, ensurePackWorkspace } = await import(
+      "./packWorkspace.js"
+    );
+    const pool = (await getPool())!;
+    const app = express().use(express.json()).use("/pack", packWorkspace);
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>((resolve) => server.once("listening", resolve));
+    const base =
+      "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/pack";
+    async function call(
+      path: string,
+      key: string,
+      body?: unknown,
+      status = 200,
+    ) {
+      const response = await fetch(base + path, {
+        method: body === undefined ? "GET" : "POST",
+        headers: {
+          authorization: "Bearer " + key,
+          "content-type": "application/json",
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const result = await response.json();
+      assert.equal(response.status, status, JSON.stringify(result));
+      assert.match(response.headers.get("cache-control") ?? "", /no-store/);
+      return result;
+    }
+    try {
+      await pool.query(`
+      ALTER TYPE user_role ADD VALUE IF NOT EXISTS 'packing';
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS packing_photo_data text;
+    `);
+      const { ensureDhlRelabelSchema } = await import("./dhlRelabelSchema.js");
+      const { ensurePriorityOrderIntegritySchema } = await import(
+        "./priorityOrderIntegrity.js"
+      );
+      const { ensureGoodieSchema } = await import("./goodieSchema.js");
+      const { ensureInternalBarcodeSchema } = await import(
+        "./internalBarcodeSchema.js"
+      );
+      await ensureDhlRelabelSchema();
+      await ensurePriorityOrderIntegritySchema();
+      await ensureGoodieSchema();
+      await ensureInternalBarcodeSchema();
+      await pool.query(`
+      INSERT INTO users (id,username,role,password_hash) VALUES(10,'test','admin','test'),(11,'internal','packing','test');
+      INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
+        SELECT id,'bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,30,30 FROM unnest(ARRAY['P1','P2']) id;
+      INSERT INTO articles(id,sku,name) VALUES(109,'36AB100CD','Test A'),(110,'23JK10LM','Test B');
+      INSERT INTO internal_article_barcodes(article_id,barcode_value,symbology) VALUES(109,'36AB100CD','CODE128'),(110,'23JK10LM','CODE128');
+      INSERT INTO order_items(id,order_id,name,quantity,article_id,price,type) VALUES(1,'P1','Klarname',3,NULL,10,'test'),(2,'P2','Anderer Klarname',1,110,30,'test');
+      INSERT INTO goodie_assignments(id,order_id,article_id,quantity,article_name_snapshot,sku_snapshot,assigned_by,request_id) VALUES(8,'P1',110,1,'test','23JK10LM','test','gift');
+      INSERT INTO shop_settings(key,value) VALUES('packing_automation_config','{"enabled":true,"requireServerConfirmedPackingPhoto":true,"requireDhlAddressValidation":false,"domesticProfile":"DHL_DE_STANDARD","internationalProfile":"DHL_EU","packstationProfile":"DHL_DE_STANDARD","requestBrowserPrint":true,"sendShippingEmail":false,"openWhatsAppAfterLabel":false,"manualLabelOverride":{"enabled":false,"allowedRoles":["admin"],"allowedWarningCodes":["provider_unavailable"],"requireServerConfirmedPackingPhoto":true,"requireCompletePackingChecklist":true}}');
+    `);
+      await ensurePackWorkspace();
+      await ensurePackWorkspace();
+      const admin = createToken(10, "admin"),
+        staff = createToken(11, "packing");
+      const a = await call("/operators", admin, { label: "A" });
+      const b = await call("/operators", admin, { label: "B" });
+      await call("/operators", a.secret, undefined, 403);
+      await call("/orders/P1/assignment", admin, { operatorId: a.id }, 409);
+      await call("/orders/P1/bind", admin, { itemId: 1, sku: "36AB100CD" });
+      await call("/orders/P1/assignment", admin, { operatorId: a.id });
+      await call("/orders/P2/assignment", admin, { operatorId: b.id });
+      assert.deepEqual(await call("/orders", a.secret), [{ order_id: "P1" }]);
+      await call("/orders/P2", a.secret, undefined, 404);
+      const detail = await call("/orders/P1", a.secret);
+      assert.deepEqual(Object.keys(detail.lines[0]).sort(), [
+        "quantity",
+        "scanned",
+        "sku",
+      ]);
+      assert.deepEqual(
+        Object.keys(detail.recipient).sort(),
+        "order_id first_name last_name company street house_number zip city country delivery_type dhl_post_number"
+          .split(" ")
+          .sort(),
+      );
+      assert(!JSON.stringify(detail).includes("Klarname"));
+      const scan = { sku: "36AB100CD", requestId: randomUUID() };
+      const total = (d: any) =>
+        d.lines.find((l: any) => l.sku === scan.sku).scanned;
+      assert.equal(total(await call("/orders/P1/scan", a.secret, scan)), 1);
+      assert.equal(total(await call("/orders/P1/scan", a.secret, scan)), 1);
+      await call(
+        "/orders/P1/scan",
+        a.secret,
+        { sku: "23AB15CD", requestId: randomUUID() },
+        409,
+      );
+      assert.equal(total(await call("/orders/P1", staff)), 1);
+      await Promise.all(
+        [staff, a.secret].map((key) =>
+          call("/orders/P1/scan", key, { ...scan, requestId: randomUUID() }),
+        ),
+      );
+      assert.equal(total(await call("/orders/P1", a.secret)), 3);
+      await call(
+        "/orders/P1/scan",
+        a.secret,
+        { ...scan, requestId: randomUUID() },
+        409,
+      );
+      await call("/orders/P1/complete", a.secret, {}, 409);
+      await call("/orders/P1/scan", a.secret, {
+        sku: "23JK10LM",
+        requestId: randomUUID(),
+      });
+      await call("/orders/P1/complete", a.secret, {
+        photoData: "data:image/jpeg;base64,/9j/2Q==",
+      });
+      assert.equal((await call("/orders/P1", a.secret)).photoReady, true);
+      await call("/orders/P1/label", b.secret, {}, 404);
+      await call("/orders/P2/label", b.secret, {}, 409);
+      const label = await call("/orders/P1/label", a.secret, {});
+      assert.equal(label.pdf, labelPdf);
+      assert.equal(label.trackingNumber, "TEST-TRACK-1");
+      assert.deepEqual(await call("/orders/P1/label", a.secret, {}), label);
+      assert.equal(bookings, 1);
+      const ship = { generationId: label.generationId };
+      await call("/orders/P1/ship", b.secret, ship, 404);
+      await call(
+        "/orders/P1/ship",
+        a.secret,
+        { generationId: randomUUID() },
+        409,
+      );
+      await pool.query("UPDATE orders SET zip='20095' WHERE order_id='P1'");
+      await call("/orders/P1/ship", a.secret, ship, 409);
+      await pool.query("UPDATE orders SET zip='10115' WHERE order_id='P1'");
+      await call("/orders/P1/ship", a.secret, ship);
+      await call("/orders/P1/ship", a.secret, ship, 404);
+      assert.equal(bookings, 1);
+      assert.deepEqual(await call("/orders", a.secret), []);
+      await call("/orders/P1", a.secret, undefined, 404);
+      assert.equal(
+        (await pool.query("SELECT status FROM orders WHERE order_id='P1'"))
+          .rows[0].status,
+        "versendet",
+      );
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT count(*)::int AS n FROM packing_photo_history",
+          )
+        ).rows[0].n,
+        1,
+      );
+      await call("/operators/" + b.id + "/revoke", admin, {});
+      await call("/orders", b.secret, undefined, 401);
+    } finally {
+      globalThis.fetch = network;
+      server.closeAllConnections();
+      server.close();
+      await closeDb();
+    }
+  },
+);
