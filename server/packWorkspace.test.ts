@@ -14,6 +14,26 @@ test(
     assert.equal(url.pathname, "/pack_workspace_test");
     process.env.DATABASE_URL = url.href;
     process.env.JWT_SECRET = randomUUID();
+    Object.assign(process.env, {
+      DHL_SANDBOX: "true",
+      DHL_API_KEY: "test",
+      DHL_BUSINESS_USERNAME: "test",
+      DHL_BUSINESS_PASSWORD: "test",
+      DHL_BILLING_NUMBER: "12345678901234",
+    });
+    const network = globalThis.fetch;
+    let bookings = 0;
+    const labelPdf = Buffer.from("%PDF-1.4\nTest label").toString("base64");
+    globalThis.fetch = async (url, options) => {
+      if (String(url).startsWith("http://127.0.0.1:"))
+        return network(url, options);
+      assert.equal(options?.method, "POST");
+      assert.match(String(url), /dhl.*orders\?/);
+      bookings++;
+      return Response.json({
+        items: [{ shipmentNo: "TEST-TRACK-1", label: { b64: labelPdf } }],
+      });
+    };
     const { getPool, closeDb } = await import("./db.js");
     const { createToken } = await import("./auth.js");
     const { packWorkspace, ensurePackWorkspace } = await import(
@@ -46,20 +66,30 @@ test(
     }
     try {
       await pool.query(`
-      CREATE TABLE users(id int primary key,username text,password_hash text,name text,email text,role text,created_at timestamp,updated_at timestamp,last_signed_in timestamp,totp_secret text,totp_enabled int);
-      CREATE TABLE articles(id int primary key,sku text unique);
-      CREATE TABLE orders(order_id varchar(32) primary key,first_name text,last_name text,company text,street text,house_number text,zip text,city text,country text,delivery_type text,dhl_post_number text,status text,order_date date,total numeric,
-        packing_photo_at timestamptz, packing_photo_url text, packing_photo_data text, updated_at timestamp);
-      CREATE TABLE order_items(id int primary key,order_id text,name text,variant text,dosage text,type text,quantity int,article_id int,is_plug_play boolean,is_nasal_diy_set boolean,is_nasal_spray boolean);
-      CREATE TABLE goodie_assignments(id int primary key,order_id text,article_id int,quantity int,reversed_at timestamp);
-      CREATE TABLE internal_article_barcodes(article_id int,barcode_value text,symbology text);
-      CREATE TABLE packing_photo_history(order_id text,photo_data text,photo_at timestamptz,source text,created_at timestamptz);
-      INSERT INTO users (id,username,role) VALUES(10,'test','admin'),(11,'internal','packing');
-      INSERT INTO orders(order_id,status,first_name,total) VALUES('P1','bezahlt','Empfänger A',99),('P2','bezahlt','Empfänger B',79);
-      INSERT INTO articles VALUES(109,'36AB100CD'),(110,'23JK10LM');
-      INSERT INTO internal_article_barcodes VALUES(109,'36AB100CD','CODE128'),(110,'23JK10LM','CODE128');
-      INSERT INTO order_items(id,order_id,name,quantity,article_id) VALUES(1,'P1','Klarname',3,NULL),(2,'P2','Anderer Klarname',1,110);
-      INSERT INTO goodie_assignments VALUES(8,'P1',110,1,NULL);
+      ALTER TYPE user_role ADD VALUE IF NOT EXISTS 'packing';
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS packing_photo_data text;
+    `);
+      const { ensureDhlRelabelSchema } = await import("./dhlRelabelSchema.js");
+      const { ensurePriorityOrderIntegritySchema } = await import(
+        "./priorityOrderIntegrity.js"
+      );
+      const { ensureGoodieSchema } = await import("./goodieSchema.js");
+      const { ensureInternalBarcodeSchema } = await import(
+        "./internalBarcodeSchema.js"
+      );
+      await ensureDhlRelabelSchema();
+      await ensurePriorityOrderIntegritySchema();
+      await ensureGoodieSchema();
+      await ensureInternalBarcodeSchema();
+      await pool.query(`
+      INSERT INTO users (id,username,role,password_hash) VALUES(10,'test','admin','test'),(11,'internal','packing','test');
+      INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
+        SELECT id,'bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,30,30 FROM unnest(ARRAY['P1','P2']) id;
+      INSERT INTO articles(id,sku,name) VALUES(109,'36AB100CD','Test A'),(110,'23JK10LM','Test B');
+      INSERT INTO internal_article_barcodes(article_id,barcode_value,symbology) VALUES(109,'36AB100CD','CODE128'),(110,'23JK10LM','CODE128');
+      INSERT INTO order_items(id,order_id,name,quantity,article_id,price,type) VALUES(1,'P1','Klarname',3,NULL,10,'test'),(2,'P2','Anderer Klarname',1,110,30,'test');
+      INSERT INTO goodie_assignments(id,order_id,article_id,quantity,article_name_snapshot,sku_snapshot,assigned_by,request_id) VALUES(8,'P1',110,1,'test','23JK10LM','test','gift');
+      INSERT INTO shop_settings(key,value) VALUES('packing_automation_config','{"enabled":true,"requireServerConfirmedPackingPhoto":true,"requireDhlAddressValidation":false,"domesticProfile":"DHL_DE_STANDARD","internationalProfile":"DHL_EU","packstationProfile":"DHL_DE_STANDARD","requestBrowserPrint":true,"sendShippingEmail":false,"openWhatsAppAfterLabel":false,"manualLabelOverride":{"enabled":false,"allowedRoles":["admin"],"allowedWarningCodes":["provider_unavailable"],"requireServerConfirmedPackingPhoto":true,"requireCompletePackingChecklist":true}}');
     `);
       await ensurePackWorkspace();
       await ensurePackWorkspace();
@@ -119,12 +149,34 @@ test(
       await call("/orders/P1/complete", a.secret, {
         photoData: "data:image/jpeg;base64,/9j/2Q==",
       });
+      assert.equal((await call("/orders/P1", a.secret)).photoReady, true);
+      await call("/orders/P1/label", b.secret, {}, 404);
+      await call("/orders/P2/label", b.secret, {}, 409);
+      const label = await call("/orders/P1/label", a.secret, {});
+      assert.equal(label.pdf, labelPdf);
+      assert.equal(label.trackingNumber, "TEST-TRACK-1");
+      assert.deepEqual(await call("/orders/P1/label", a.secret, {}), label);
+      assert.equal(bookings, 1);
+      const ship = { generationId: label.generationId };
+      await call("/orders/P1/ship", b.secret, ship, 404);
+      await call(
+        "/orders/P1/ship",
+        a.secret,
+        { generationId: randomUUID() },
+        409,
+      );
+      await pool.query("UPDATE orders SET zip='20095' WHERE order_id='P1'");
+      await call("/orders/P1/ship", a.secret, ship, 409);
+      await pool.query("UPDATE orders SET zip='10115' WHERE order_id='P1'");
+      await call("/orders/P1/ship", a.secret, ship);
+      await call("/orders/P1/ship", a.secret, ship, 404);
+      assert.equal(bookings, 1);
       assert.deepEqual(await call("/orders", a.secret), []);
       await call("/orders/P1", a.secret, undefined, 404);
       assert.equal(
         (await pool.query("SELECT status FROM orders WHERE order_id='P1'"))
           .rows[0].status,
-        "bezahlt",
+        "versendet",
       );
       assert.equal(
         (
@@ -137,6 +189,7 @@ test(
       await call("/operators/" + b.id + "/revoke", admin, {});
       await call("/orders", b.secret, undefined, 401);
     } finally {
+      globalThis.fetch = network;
       server.closeAllConnections();
       server.close();
       await closeDb();

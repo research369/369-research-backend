@@ -1,3 +1,10 @@
+import {
+  PackError,
+  bookPackLabel,
+  packShippingConfig,
+  currentPackLabel,
+  markPackShipped,
+} from "./packShipment.js";
 import { packSourceFingerprint } from "./packLineIdentity.js";
 import { createHash, randomBytes } from "node:crypto";
 import { Router, type Request } from "express";
@@ -18,6 +25,7 @@ export async function ensurePackWorkspace() {
       order_id varchar(32) PRIMARY KEY REFERENCES orders(order_id) ON DELETE CASCADE,
       operator_id integer NOT NULL REFERENCES pack_operators(id)
     );
+    ALTER TABLE pack_assignments ADD COLUMN IF NOT EXISTS photo_manifest text, ADD COLUMN IF NOT EXISTS issued_generation uuid;
     CREATE INDEX IF NOT EXISTS pack_assignments_operator ON pack_assignments(operator_id);
     CREATE TABLE IF NOT EXISTS pack_line_articles (
       item_id integer NOT NULL REFERENCES order_items(id) ON DELETE CASCADE,
@@ -35,14 +43,6 @@ export async function ensurePackWorkspace() {
 const hash = (value: string) =>
   createHash("sha256").update(value).digest("hex");
 const barcode = z.string().regex(/^\d{2}[A-Z]{2}\d+(?:\.\d+)?[A-Z]{2}$/);
-export class PackError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
 type Actor = { kind: "external" | "admin" | "packing"; id: number };
 async function authenticate(req: Request, db: PoolClient): Promise<Actor> {
   const header = req.headers.authorization || "";
@@ -142,6 +142,24 @@ export async function recordPackScan(
 
 export const packWorkspace = Router();
 type Handler = (req: Request, db: PoolClient, actor: Actor) => Promise<unknown>;
+async function transaction<T>(
+  work: (db: PoolClient) => Promise<T>,
+): Promise<T> {
+  const pool = await getPool();
+  if (!pool) throw Error("Database unavailable");
+  const db = await pool.connect();
+  try {
+    await db.query("BEGIN");
+    const result = await work(db);
+    await db.query("COMMIT");
+    return result;
+  } catch (e) {
+    await db.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    db.release();
+  }
+}
 function route(
   path: string,
   method: "get" | "post",
@@ -150,20 +168,15 @@ function route(
 ) {
   packWorkspace[method](path, async (req, res) => {
     res.set("Cache-Control", "private, no-store");
-    let db: PoolClient | undefined;
     try {
-      const pool = await getPool();
-      if (!pool) throw Error("Database unavailable");
-      db = await pool.connect();
-      await db.query("BEGIN");
-      const actor = await authenticate(req, db);
-      if (adminOnly && actor.kind !== "admin")
-        throw new PackError(403, "Keine Berechtigung.");
-      const result = await work(req, db, actor);
-      await db.query("COMMIT");
-      res.json(result);
+      const result = await transaction(async (db) => {
+        const actor = await authenticate(req, db);
+        if (adminOnly && actor.kind !== "admin")
+          throw new PackError(403, "Keine Berechtigung.");
+        return work(req, db, actor);
+      });
+      res.json(typeof result === "function" ? await result() : result);
     } catch (error) {
-      if (db) await db.query("ROLLBACK").catch(() => {});
       if (error instanceof PackError)
         res.status(error.status).json({ error: error.message });
       else if (error instanceof z.ZodError)
@@ -175,8 +188,6 @@ function route(
         );
         res.status(503).json({ error: "Packliste derzeit nicht verfügbar." });
       }
-    } finally {
-      db?.release();
     }
   });
 }
@@ -266,7 +277,7 @@ route(
           "Zuerst alle Packpositionen einer Barcode-SKU zuordnen.",
         );
       await db.query(
-        "INSERT INTO pack_assignments VALUES($1,$2) ON CONFLICT(order_id) DO UPDATE SET operator_id=excluded.operator_id",
+        "INSERT INTO pack_assignments(order_id,operator_id) VALUES($1,$2) ON CONFLICT(order_id) DO UPDATE SET operator_id=excluded.operator_id, issued_generation=NULL",
         [id, operatorId],
       );
     }
@@ -316,6 +327,7 @@ async function detail(
       throw new PackError(409, "Packliste wird intern geprüft.");
     return {
       recipient,
+      photoReady: await hasPackPhoto(db, id, actor, lines),
       lines: lines.map(({ sku, quantity, scanned }) => ({
         sku,
         quantity,
@@ -330,6 +342,42 @@ route("/orders/:id/scan", "post", (req, db, actor) =>
   detail(req, db, actor, true),
 );
 
+type PackLines = Awaited<ReturnType<typeof packLines>>;
+function completeManifest(lines: PackLines) {
+  if (
+    !lines.length ||
+    !lines.every((l) => l.sku && l.quantity > 0 && l.quantity === l.scanned)
+  )
+    return null;
+  return hash(JSON.stringify(lines));
+}
+async function hasPackPhoto(
+  db: PoolClient,
+  id: string,
+  actor: Actor,
+  lines: PackLines,
+) {
+  const proof = completeManifest(lines);
+  if (!proof) return false;
+  const result = await db.query(
+    "SELECT 1 FROM pack_assignments a JOIN orders o USING(order_id) WHERE a.order_id=$1 AND operator_id=$2 AND photo_manifest=$3 AND o.packing_photo_at IS NOT NULL",
+    [id, actor.id, proof],
+  );
+  return Boolean(result.rowCount);
+}
+async function requireReady(db: PoolClient, id: string, actor: Actor) {
+  if (actor.kind !== "external")
+    throw new PackError(403, "Versandzugang erforderlich.");
+  const access = await db.query(
+    "SELECT o.tracking_carrier,o.tracking_number,o.shipping_label_url FROM orders o JOIN pack_assignments a USING(order_id) WHERE a.order_id=$1 AND a.operator_id=$2 AND o.status IN ('offen','bezahlt')",
+    [id, actor.id],
+  );
+  if (!access.rowCount)
+    throw new PackError(404, "Packauftrag nicht verfügbar.");
+  if (!(await hasPackPhoto(db, id, actor, await packLines(db, id))))
+    throw new PackError(409, "Packliste und Packfoto zuerst abschließen.");
+  return access.rows[0];
+}
 route("/orders/:id/complete", "post", async (req, db, actor) => {
   if (actor.kind !== "external")
     throw new PackError(403, "Versandzugang erforderlich.");
@@ -350,10 +398,70 @@ route("/orders/:id/complete", "post", async (req, db, actor) => {
     !photo.slice(prefix.length).startsWith("/9j/")
   )
     throw new PackError(400, "Ein Packfoto als JPEG wird benötigt.");
-  await storeFirstPackingPhoto(db, id, photo, new Date().toISOString());
-  await db.query(
-    "DELETE FROM pack_assignments WHERE order_id=$1 AND operator_id=$2",
-    [id, actor.id],
-  );
+  const proof = completeManifest(lines);
+  if (!(await hasPackPhoto(db, id, actor, lines))) {
+    await storeFirstPackingPhoto(db, id, photo, new Date().toISOString());
+    await db.query(
+      "UPDATE pack_assignments SET photo_manifest=$3,issued_generation=NULL WHERE order_id=$1 AND operator_id=$2",
+      [id, actor.id, proof],
+    );
+  }
   return { ok: true };
+});
+route("/orders/:id/label", "post", async (req, db, actor) => {
+  const id = String(req.params.id);
+  const order = await requireReady(db, id, actor);
+  const create =
+    !order.tracking_number &&
+    !order.shipping_label_url &&
+    !order.tracking_carrier;
+  const settings = create ? await packShippingConfig(db) : null;
+  const check = async (client: PoolClient) => {
+    const current = await authenticate(req, client);
+    if (current.kind !== "external" || current.id !== actor.id)
+      throw new PackError(403, "Versandzugang erforderlich.");
+    await requireReady(client, id, current);
+  };
+  return async () => {
+    if (settings)
+      await bookPackLabel(
+        settings,
+        id,
+        actor.id,
+        check,
+        req.body?.economyConfirmed === true,
+      );
+    return transaction(async (client) => {
+      await openOrder(client, actor, id);
+      await check(client);
+      const label = await currentPackLabel(client, id);
+      await client.query(
+        "UPDATE pack_assignments SET issued_generation=$3 WHERE order_id=$1 AND operator_id=$2",
+        [id, actor.id, label.generationId],
+      );
+      return label;
+    });
+  };
+});
+route("/orders/:id/ship", "post", async (req, db, actor) => {
+  const id = String(req.params.id);
+  const { generationId } = z
+    .object({ generationId: z.string().uuid() })
+    .parse(req.body);
+  await openOrder(db, actor, id);
+  await requireReady(db, id, actor);
+  const label = await currentPackLabel(db, id);
+  const claim = await db.query(
+    "DELETE FROM pack_assignments WHERE order_id=$1 AND operator_id=$2 AND issued_generation=$3",
+    [id, actor.id, generationId],
+  );
+  if (!claim.rowCount || label.generationId !== generationId)
+    throw new PackError(409, "Bitte das aktuelle Versandlabel erneut öffnen.");
+  const finish = await markPackShipped(db, id, actor.id, label.trackingNumber);
+  return async () => {
+    await finish().catch(() =>
+      console.warn("[Packing] Versandnachbearbeitung intern prüfen."),
+    );
+    return { ok: true };
+  };
 });

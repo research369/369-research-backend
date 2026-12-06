@@ -83,7 +83,7 @@ function parseWhatsAppChannelConfig(value: string | undefined): WhatsAppChannelC
   }
 }
 
-function parsePackingAutomationConfig(value: string | undefined): PackingAutomationConfig | null {
+export function parsePackingAutomationConfig(value: string | undefined): PackingAutomationConfig | null {
   if (!value) return null;
   try {
     return packingAutomationConfigSchema.parse(JSON.parse(value));

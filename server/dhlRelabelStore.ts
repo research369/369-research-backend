@@ -1,3 +1,4 @@
+import type { PoolClient } from "pg";
 import { randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { eq } from "drizzle-orm";
@@ -6,7 +7,7 @@ import { getPool } from "./db.js";
 import { DhlLabelError, recipientFromOrder, type LabelGeneration, type LabelOperation, type LabelSession, type LabelStore } from "./dhlRelabelService.js";
 
 export class PgDhlLabelStore implements LabelStore {
-  constructor(private poolProvider: typeof getPool = getPool) {}
+  constructor(private poolProvider: typeof getPool = getPool, private authorizeReservation?: (db: PoolClient) => Promise<void>) {}
   async withOrder<T>(orderId: string, work: (session: LabelSession) => Promise<T>): Promise<T> {
     const pool = await this.poolProvider();
     if (!pool) throw new DhlLabelError(503,"DATABASE_UNAVAILABLE","Datenbank nicht verfügbar");
@@ -16,6 +17,9 @@ export class PgDhlLabelStore implements LabelStore {
       // Row locks protect all creation/cancellation paths across server instances.
       const locked = await client.query("SELECT order_id FROM orders WHERE order_id=$1 FOR UPDATE",[orderId]);
       if (!locked.rowCount) throw new DhlLabelError(404,"ORDER_NOT_FOUND","Bestellung nicht gefunden");
+      // A scoped caller must authorize the first reservation under the order lock.
+      // Subsequent transactions must always finalize the already-issued carrier request.
+      if (this.authorizeReservation) { await this.authorizeReservation(client); this.authorizeReservation = undefined; }
       const [order] = await drizzle(client).select().from(orders).where(eq(orders.orderId,orderId)).limit(1);
       const gr = await client.query("SELECT * FROM dhl_label_generations WHERE order_id=$1 ORDER BY generation",[orderId]);
       const or = await client.query("SELECT * FROM dhl_label_operations WHERE order_id=$1 ORDER BY created_at",[orderId]);
