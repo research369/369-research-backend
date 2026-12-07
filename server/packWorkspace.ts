@@ -5,6 +5,7 @@ import {
   currentPackLabel,
   markPackShipped,
 } from "./packShipment.js";
+import { FREE_BAC_WATER_PRODUCT_ID } from "./freeBacWaterService.js";
 import { packSourceFingerprint } from "./packLineIdentity.js";
 import { createHash, randomBytes } from "node:crypto";
 import { Router, type Request } from "express";
@@ -27,6 +28,13 @@ export async function ensurePackWorkspace() {
     );
     ALTER TABLE pack_assignments ADD COLUMN IF NOT EXISTS photo_manifest text, ADD COLUMN IF NOT EXISTS issued_generation uuid;
     CREATE INDEX IF NOT EXISTS pack_assignments_operator ON pack_assignments(operator_id);
+    CREATE TABLE IF NOT EXISTS pack_dispatch_progress (
+      order_id varchar(32) PRIMARY KEY REFERENCES orders(order_id) ON DELETE CASCADE,
+      photo_manifest text NOT NULL, issued_generation uuid
+    );
+    INSERT INTO pack_dispatch_progress(order_id,photo_manifest,issued_generation)
+      SELECT order_id,photo_manifest,issued_generation FROM pack_assignments WHERE photo_manifest IS NOT NULL
+      ON CONFLICT(order_id) DO NOTHING;
     CREATE TABLE IF NOT EXISTS pack_line_articles (
       item_id integer NOT NULL REFERENCES order_items(id) ON DELETE CASCADE,
       article_id integer NOT NULL REFERENCES articles(id), units integer NOT NULL CHECK(units > 0),
@@ -60,20 +68,15 @@ async function authenticate(req: Request, db: PoolClient): Promise<Actor> {
   }
   throw new PackError(401, "Zugang nicht gültig.");
 }
+// Use current order state so previously paid orders and new payments enter the same queue.
+const shippingQueue = `status='bezahlt' AND shipped_at IS NULL AND delivered_at IS NULL AND cancelled_at IS NULL
+  AND concat_ws(' ',internal_note,payment_method::text,shipping_country,country,delivery_type) !~* 'abholung|pickup|selbstabholer'`;
 async function openOrder(db: PoolClient, actor: Actor, id: string) {
   const { rows } = await db.query(
     `SELECT order_id,first_name,last_name,company,street,house_number,zip,city,country,delivery_type,dhl_post_number
-    FROM orders WHERE order_id=$1 AND status IN ('offen','bezahlt') FOR UPDATE`,
+    FROM orders WHERE order_id=$1 AND ${actor.kind === "external" ? shippingQueue : "status IN ('offen','bezahlt')"} FOR UPDATE`,
     [id],
   );
-  if (actor.kind === "external") {
-    const assignment = await db.query(
-      "SELECT 1 FROM pack_assignments WHERE order_id=$1 AND operator_id=$2 FOR SHARE",
-      [id, actor.id],
-    );
-    if (!assignment.rowCount)
-      throw new PackError(404, "Packauftrag nicht verfügbar.");
-  }
   if (!rows.length) throw new PackError(404, "Packauftrag nicht verfügbar.");
   return rows[0];
 }
@@ -82,9 +85,23 @@ async function openOrder(db: PoolClient, actor: Actor, id: string) {
 export async function packLines(db: PoolClient, id: string) {
   const { rows } = await db.query(
     `WITH items AS (
-    SELECT 'i' AS origin,i.id::text AS source_id,coalesce(m.article_id,i.article_id) AS article_id,
+    SELECT 'i' AS origin,i.id::text AS source_id,coalesce(m.article_id,i.article_id,legacy.article_id) AS article_id,
       coalesce(m.units,i.quantity) AS quantity,${packSourceFingerprint} AS version
     FROM order_items i LEFT JOIN pack_line_articles m ON m.item_id=i.id AND m.source_hash=${packSourceFingerprint}
+    LEFT JOIN LATERAL (
+      -- Original checkout gift, identified by its exact stored position and unique catalog link.
+      SELECT min(a.id) AS article_id FROM articles a
+      WHERE i.type='accessory' AND i.name='BAC Wasser 3ml (GRATIS)' AND i.variant='3ml' AND i.price=0
+        AND a.shop_product_id=$2 AND a.is_active=1 HAVING count(*)=1
+      UNION ALL
+      -- Older single-vial checkouts lack an item ID. Accept only the sole matching, actually booked movement.
+      SELECT h.article_id FROM stock_history h JOIN articles a ON a.id=h.article_id
+      WHERE i.type='peptide' AND NOT (i.is_plug_play OR i.is_nasal_diy_set OR i.is_nasal_spray)
+        AND h.order_id=i.order_id AND h.change_type='verkauf' AND h.quantity_change=-i.quantity
+        AND a.name IN (i.name, concat(i.name,' (',i.dosage,')')) AND a.is_active=1
+        AND NOT EXISTS (SELECT 1 FROM stock_history h2 WHERE h2.order_id=h.order_id AND h2.id<>h.id)
+        AND NOT EXISTS (SELECT 1 FROM order_items i2 WHERE i2.order_id=i.order_id AND i2.type='peptide' AND i2.id<>i.id)
+    ) legacy ON m.article_id IS NULL AND i.article_id IS NULL
     WHERE i.order_id=$1
     UNION ALL SELECT 'g',g.id::text,g.article_id,g.quantity,g.quantity::text FROM goodie_assignments g
       WHERE g.order_id=$1 AND g.reversed_at IS NULL
@@ -94,7 +111,7 @@ export async function packLines(db: PoolClient, id: string) {
       LEFT JOIN internal_article_barcodes b ON b.article_id=a.id AND b.barcode_value=a.sku AND b.symbology='CODE128'
   ) SELECT l.*, (SELECT count(*)::int FROM pack_unit_scans s WHERE s.order_id=$1 AND s.line_key=l.key AND s.sku=l.sku) AS scanned
     FROM lines l ORDER BY origin,source_id,key`,
-    [id],
+    [id, FREE_BAC_WATER_PRODUCT_ID],
   );
   return rows.map((row) => ({
     key: String(row.key),
@@ -226,64 +243,15 @@ route(
   },
   true,
 );
-route("/orders", "get", async (_req, db, actor) => {
-  if (actor.kind !== "external")
-    throw new PackError(403, "Versandzugang erforderlich.");
-  return (
-    await db.query(
-      `SELECT a.order_id FROM pack_assignments a JOIN orders o USING(order_id)
-    WHERE a.operator_id=$1 AND o.status IN ('offen','bezahlt') ORDER BY o.order_date,a.order_id`,
-      [actor.id],
-    )
-  ).rows;
-});
 route(
-  "/orders/:id/assignment",
+  "/orders",
   "get",
-  async (req, db) =>
+  async (_req, db) =>
     (
       await db.query(
-        "SELECT operator_id FROM pack_assignments WHERE order_id=$1",
-        [req.params.id],
+        `SELECT order_id FROM orders WHERE ${shippingQueue} ORDER BY order_date,order_id`,
       )
-    ).rows[0] ?? { operator_id: null },
-  true,
-);
-route(
-  "/orders/:id/assignment",
-  "post",
-  async (req, db, actor) => {
-    const id = String(req.params.id);
-    const operatorId = z
-      .number()
-      .int()
-      .positive()
-      .nullable()
-      .parse(req.body.operatorId);
-    await openOrder(db, actor, id);
-    if (operatorId === null)
-      await db.query("DELETE FROM pack_assignments WHERE order_id=$1", [id]);
-    else {
-      const operator = await db.query(
-        "SELECT id FROM pack_operators WHERE id=$1 AND active FOR SHARE",
-        [operatorId],
-      );
-      if (!operator.rowCount)
-        throw new PackError(409, "Versandzugang nicht aktiv.");
-      const lines = await packLines(db, id);
-      if (!lines.length || lines.some((line) => !line.sku || line.quantity < 1))
-        throw new PackError(
-          409,
-          "Zuerst alle Packpositionen einer Barcode-SKU zuordnen.",
-        );
-      await db.query(
-        "INSERT INTO pack_assignments(order_id,operator_id) VALUES($1,$2) ON CONFLICT(order_id) DO UPDATE SET operator_id=excluded.operator_id, issued_generation=NULL",
-        [id, operatorId],
-      );
-    }
-    return { ok: true };
-  },
-  true,
+    ).rows,
 );
 route(
   "/orders/:id/bind",
@@ -327,7 +295,7 @@ async function detail(
       throw new PackError(409, "Packliste wird intern geprüft.");
     return {
       recipient,
-      photoReady: await hasPackPhoto(db, id, actor, lines),
+      photoReady: await hasPackPhoto(db, id, lines),
       lines: lines.map(({ sku, quantity, scanned }) => ({
         sku,
         quantity,
@@ -335,7 +303,7 @@ async function detail(
       })),
     };
   }
-  return { recipient, lines };
+  return { recipient, lines, photoReady: await hasPackPhoto(db, id, lines) };
 }
 route("/orders/:id", "get", (req, db, actor) => detail(req, db, actor, false));
 route("/orders/:id/scan", "post", (req, db, actor) =>
@@ -351,38 +319,35 @@ function completeManifest(lines: PackLines) {
     return null;
   return hash(JSON.stringify(lines));
 }
-async function hasPackPhoto(
-  db: PoolClient,
-  id: string,
-  actor: Actor,
-  lines: PackLines,
-) {
+async function hasPackPhoto(db: PoolClient, id: string, lines: PackLines) {
   const proof = completeManifest(lines);
   if (!proof) return false;
   const result = await db.query(
-    "SELECT 1 FROM pack_assignments a JOIN orders o USING(order_id) WHERE a.order_id=$1 AND operator_id=$2 AND photo_manifest=$3 AND o.packing_photo_at IS NOT NULL",
-    [id, actor.id, proof],
+    "SELECT 1 FROM pack_dispatch_progress a JOIN orders o USING(order_id) WHERE a.order_id=$1 AND photo_manifest=$2 AND o.packing_photo_at IS NOT NULL",
+    [id, proof],
   );
   return Boolean(result.rowCount);
 }
-async function requireReady(db: PoolClient, id: string, actor: Actor) {
-  if (actor.kind !== "external")
-    throw new PackError(403, "Versandzugang erforderlich.");
+async function requireReady(db: PoolClient, id: string) {
   const access = await db.query(
-    "SELECT o.tracking_carrier,o.tracking_number,o.shipping_label_url FROM orders o JOIN pack_assignments a USING(order_id) WHERE a.order_id=$1 AND a.operator_id=$2 AND o.status IN ('offen','bezahlt')",
-    [id, actor.id],
+    `SELECT tracking_carrier,tracking_number,shipping_label_url FROM orders WHERE order_id=$1 AND ${shippingQueue}`,
+    [id],
   );
   if (!access.rowCount)
     throw new PackError(404, "Packauftrag nicht verfügbar.");
-  if (!(await hasPackPhoto(db, id, actor, await packLines(db, id))))
+  if (!(await hasPackPhoto(db, id, await packLines(db, id))))
     throw new PackError(409, "Packliste und Packfoto zuerst abschließen.");
   return access.rows[0];
 }
 route("/orders/:id/complete", "post", async (req, db, actor) => {
-  if (actor.kind !== "external")
-    throw new PackError(403, "Versandzugang erforderlich.");
   const id = String(req.params.id);
   await openOrder(db, actor, id);
+  const eligible = await db.query(
+    `SELECT 1 FROM orders WHERE order_id=$1 AND ${shippingQueue}`,
+    [id],
+  );
+  if (!eligible.rowCount)
+    throw new PackError(404, "Packauftrag nicht verfügbar.");
   const lines = await packLines(db, id);
   if (
     !lines.length ||
@@ -399,18 +364,18 @@ route("/orders/:id/complete", "post", async (req, db, actor) => {
   )
     throw new PackError(400, "Ein Packfoto als JPEG wird benötigt.");
   const proof = completeManifest(lines);
-  if (!(await hasPackPhoto(db, id, actor, lines))) {
+  if (!(await hasPackPhoto(db, id, lines))) {
     await storeFirstPackingPhoto(db, id, photo, new Date().toISOString());
     await db.query(
-      "UPDATE pack_assignments SET photo_manifest=$3,issued_generation=NULL WHERE order_id=$1 AND operator_id=$2",
-      [id, actor.id, proof],
+      "INSERT INTO pack_dispatch_progress(order_id,photo_manifest) VALUES($1,$2) ON CONFLICT(order_id) DO UPDATE SET photo_manifest=excluded.photo_manifest,issued_generation=NULL",
+      [id, proof],
     );
   }
   return { ok: true };
 });
 route("/orders/:id/label", "post", async (req, db, actor) => {
   const id = String(req.params.id);
-  const order = await requireReady(db, id, actor);
+  const order = await requireReady(db, id);
   const create =
     !order.tracking_number &&
     !order.shipping_label_url &&
@@ -418,16 +383,16 @@ route("/orders/:id/label", "post", async (req, db, actor) => {
   const settings = create ? await packShippingConfig(db) : null;
   const check = async (client: PoolClient) => {
     const current = await authenticate(req, client);
-    if (current.kind !== "external" || current.id !== actor.id)
+    if (current.kind !== actor.kind || current.id !== actor.id)
       throw new PackError(403, "Versandzugang erforderlich.");
-    await requireReady(client, id, current);
+    await requireReady(client, id);
   };
   return async () => {
     if (settings)
       await bookPackLabel(
         settings,
         id,
-        actor.id,
+        actor.kind + "/" + actor.id,
         check,
         req.body?.economyConfirmed === true,
       );
@@ -436,8 +401,8 @@ route("/orders/:id/label", "post", async (req, db, actor) => {
       await check(client);
       const label = await currentPackLabel(client, id);
       await client.query(
-        "UPDATE pack_assignments SET issued_generation=$3 WHERE order_id=$1 AND operator_id=$2",
-        [id, actor.id, label.generationId],
+        "UPDATE pack_dispatch_progress SET issued_generation=$2 WHERE order_id=$1",
+        [id, label.generationId],
       );
       return label;
     });
@@ -449,15 +414,20 @@ route("/orders/:id/ship", "post", async (req, db, actor) => {
     .object({ generationId: z.string().uuid() })
     .parse(req.body);
   await openOrder(db, actor, id);
-  await requireReady(db, id, actor);
+  await requireReady(db, id);
   const label = await currentPackLabel(db, id);
   const claim = await db.query(
-    "DELETE FROM pack_assignments WHERE order_id=$1 AND operator_id=$2 AND issued_generation=$3",
-    [id, actor.id, generationId],
+    "UPDATE pack_dispatch_progress SET issued_generation=NULL WHERE order_id=$1 AND issued_generation=$2",
+    [id, generationId],
   );
   if (!claim.rowCount || label.generationId !== generationId)
     throw new PackError(409, "Bitte das aktuelle Versandlabel erneut öffnen.");
-  const finish = await markPackShipped(db, id, actor.id, label.trackingNumber);
+  const finish = await markPackShipped(
+    db,
+    id,
+    actor.kind + "/" + actor.id,
+    label.trackingNumber,
+  );
   return async () => {
     await finish().catch(() =>
       console.warn("[Packing] Versandnachbearbeitung intern prüfen."),

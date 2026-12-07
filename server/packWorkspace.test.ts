@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 
 // Run only against an explicitly supplied disposable local PostgreSQL database.
 test(
-  "assigned packing orders, exact scans, private projection and handoff",
+  "shared paid queue, role-specific projection, cross-role scans and shipment",
   { skip: !process.env.PACK_TEST_DATABASE_URL },
   async () => {
     const url = new URL(process.env.PACK_TEST_DATABASE_URL!);
@@ -98,12 +98,41 @@ test(
       const a = await call("/operators", admin, { label: "A" });
       const b = await call("/operators", admin, { label: "B" });
       await call("/operators", a.secret, undefined, 403);
-      await call("/orders/P1/assignment", admin, { operatorId: a.id }, 409);
-      await call("/orders/P1/bind", admin, { itemId: 1, sku: "36AB100CD" });
-      await call("/orders/P1/assignment", admin, { operatorId: a.id });
-      await call("/orders/P2/assignment", admin, { operatorId: b.id });
-      assert.deepEqual(await call("/orders", a.secret), [{ order_id: "P1" }]);
+      const queue = async (key: string) =>
+        (await call("/orders", key)).map((row: any) => row.order_id);
+      await pool.query("UPDATE orders SET status='offen' WHERE order_id='P2'");
+      assert.deepEqual(await queue(a.secret), ["P1"]);
+      assert.deepEqual(await queue(admin), ["P1"]);
       await call("/orders/P2", a.secret, undefined, 404);
+      await call(
+        "/orders/P2/scan",
+        a.secret,
+        { sku: "23JK10LM", requestId: randomUUID() },
+        404,
+      );
+      await pool.query(
+        "UPDATE orders SET status='bezahlt' WHERE order_id='P2'",
+      );
+      assert.deepEqual(await queue(a.secret), ["P1", "P2"]);
+      await pool.query(
+        "UPDATE orders SET internal_note='Selbstabholer' WHERE order_id='P2'",
+      );
+      assert.deepEqual(await queue(b.secret), ["P1"]);
+      await call("/orders/P2", a.secret, undefined, 404);
+      await call("/orders/P1/bind", admin, { itemId: 1, sku: "36AB100CD" });
+      // A paid historical order and the standard checkout gift are packable without a manual binding.
+      await pool.query(`
+        UPDATE orders SET internal_note=NULL WHERE order_id='P2';
+        UPDATE articles SET name='Historisch (10 mg)' WHERE id=110;
+        UPDATE order_items SET name='Historisch',dosage='10 mg',type='peptide',article_id=NULL WHERE id=2;
+        INSERT INTO stock_history(article_id,order_id,change_type,quantity_before,quantity_after,quantity_change)
+          VALUES(110,'P2','verkauf',3,2,-1);
+        INSERT INTO articles(id,sku,name,shop_product_id) VALUES(171,'20AB3CD','BAC Wasser 3 ml','bac-wasser-3ml');
+        INSERT INTO internal_article_barcodes(article_id,barcode_value,symbology) VALUES(171,'20AB3CD','CODE128');
+        INSERT INTO order_items(id,order_id,name,variant,quantity,price,type) VALUES(3,'P2','BAC Wasser 3ml (GRATIS)','3ml',1,0,'accessory');
+      `);
+      assert.deepEqual((await call("/orders/P2",a.secret)).lines.map((l:any)=>l.sku),["23JK10LM","20AB3CD"]);
+      await pool.query("UPDATE orders SET internal_note='Selbstabholer' WHERE order_id='P2'");
       const detail = await call("/orders/P1", a.secret);
       assert.deepEqual(Object.keys(detail.lines[0]).sort(), [
         "quantity",
@@ -146,19 +175,19 @@ test(
         sku: "23JK10LM",
         requestId: randomUUID(),
       });
-      await call("/orders/P1/complete", a.secret, {
+      await call("/orders/P1/complete", admin, {
         photoData: "data:image/jpeg;base64,/9j/2Q==",
       });
       assert.equal((await call("/orders/P1", a.secret)).photoReady, true);
-      await call("/orders/P1/label", b.secret, {}, 404);
-      await call("/orders/P2/label", b.secret, {}, 409);
+
+      await call("/orders/P2/label", b.secret, {}, 404);
       const label = await call("/orders/P1/label", a.secret, {});
       assert.equal(label.pdf, labelPdf);
       assert.equal(label.trackingNumber, "TEST-TRACK-1");
-      assert.deepEqual(await call("/orders/P1/label", a.secret, {}), label);
+      assert.deepEqual(await call("/orders/P1/label", admin, {}), label);
       assert.equal(bookings, 1);
       const ship = { generationId: label.generationId };
-      await call("/orders/P1/ship", b.secret, ship, 404);
+
       await call(
         "/orders/P1/ship",
         a.secret,
@@ -168,7 +197,7 @@ test(
       await pool.query("UPDATE orders SET zip='20095' WHERE order_id='P1'");
       await call("/orders/P1/ship", a.secret, ship, 409);
       await pool.query("UPDATE orders SET zip='10115' WHERE order_id='P1'");
-      await call("/orders/P1/ship", a.secret, ship);
+      await call("/orders/P1/ship", admin, ship);
       await call("/orders/P1/ship", a.secret, ship, 404);
       assert.equal(bookings, 1);
       assert.deepEqual(await call("/orders", a.secret), []);
