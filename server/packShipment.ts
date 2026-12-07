@@ -76,7 +76,7 @@ function checkDestination(order: LabelOrder) {
 export async function bookPackLabel(
   settings: Awaited<ReturnType<typeof packShippingConfig>>,
   id: string,
-  operator: number,
+  operator: string,
   checkScope: (db: PoolClient) => Promise<void>,
   economyConfirmed: boolean,
 ) {
@@ -211,7 +211,7 @@ export async function currentPackLabel(db: PoolClient, id: string) {
 export async function markPackShipped(
   db: PoolClient,
   id: string,
-  operator: number,
+  operator: string,
   tracking: string,
 ) {
   const settings = await packShippingConfig(db);
