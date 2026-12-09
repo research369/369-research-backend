@@ -30,6 +30,8 @@ export async function ensureProductQrSchema(): Promise<void> {
     ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS strength_label VARCHAR(100);
     ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS video_entries JSONB NOT NULL DEFAULT '[]'::jsonb;
 
+    ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS card_fields JSONB;
+
     CREATE TABLE IF NOT EXISTS product_qr_tokens (
       token VARCHAR(80) PRIMARY KEY,
       article_id INTEGER NOT NULL,
@@ -47,6 +49,20 @@ export async function ensureProductQrSchema(): Promise<void> {
       ON product_qr_tokens (batch_id) WHERE batch_id IS NOT NULL;
     CREATE UNIQUE INDEX IF NOT EXISTS product_qr_tokens_serial_unique_idx
       ON product_qr_tokens (serial_code) WHERE serial_code IS NOT NULL;
+
+    -- Each new physical article receives its first printable label within the article transaction.
+    CREATE OR REPLACE FUNCTION qr_first_article_label() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+      INSERT INTO product_qr_tokens(token,article_id,updated_by)
+      VALUES (replace(gen_random_uuid()::text,'-',''), NEW.id, 'article.create');
+      RETURN NEW;
+    END $$;
+    DO $$ BEGIN
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='articles'::regclass AND tgname='qr_first_article_label') THEN
+        CREATE TRIGGER qr_first_article_label AFTER INSERT ON articles
+          FOR EACH ROW EXECUTE FUNCTION qr_first_article_label();
+      END IF;
+    END $$;
 
     CREATE TABLE IF NOT EXISTS product_qr_documents (
       id VARCHAR(36) PRIMARY KEY,

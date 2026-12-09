@@ -1,4 +1,7 @@
-import { Router } from "express";
+import { Router, static as serveStatic } from "express";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { escapeHtml, fieldsSchema, labCard, selectCard, cardLabels } from "./productQrCard.js";
 import { randomUUID } from "node:crypto";
 import { basename } from "node:path";
 import { Readable } from "node:stream";
@@ -11,21 +14,12 @@ import { deleteProductQrDocument, getProductQrDocument, MAX_DOCUMENT_BYTES, putP
 
 const tokenSchema = z.string().regex(/^[A-Za-z0-9_-]{8,80}$/);
 
-function escapeHtml(value: unknown): string {
-  return String(value ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
-}
-
 function wawiIdentity(name: string, storedName?: string | null, storedStrength?: string | null) {
   const source = String(storedName || name || "").trim();
   if (storedStrength) return { displayName: source, strength: String(storedStrength).trim() };
-  const match = source.match(/^(.*?)(?:\s*\(\s*|\s+)(\d+(?:[.,]\d+)?\s*(?:mg|mcg|µg|g|iu|ml))\s*\)?$/i);
+  const match = source.match(/^(.*?)(?:\s*\(\s*|\s+)(\d+(?:[.,]\d+)?\s*(?:mg|mcg|µg|g|i\.?u\.?|ml))\s*\)?$/i);
   if (!match) return { displayName: source, strength: "" };
-  return { displayName: match[1].trim(), strength: match[2].replace(/\s+/g, " ").trim() };
+  return { displayName: match[1].replace(/\s*[·|]\s*$/, "").trim(), strength: match[2].replace(/\s+/g, " ").trim() };
 }
 
 function optionalSection(title: string, value: unknown): string {
@@ -96,9 +90,13 @@ function validateDocumentBytes(bytes: Buffer, contentType: string): boolean {
   return false;
 }
 
+const cardAssets = fileURLToPath(new URL("./assets/qr-card/", import.meta.url));
+const cardCss = readFileSync(new URL("./assets/qr-card/card.css", import.meta.url), "utf8");
+
 function renderProductCard(input: {
   articleName: string;
   strength?: string | null;
+  fields: z.infer<typeof fieldsSchema>;
   batchNumber?: string | null;
   protocolText?: string | null;
   productNote?: string | null;
@@ -133,32 +131,16 @@ function renderProductCard(input: {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>${name}</title>
-  <style>
-    :root{font-family:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#20242a;background:#eceef1;font-synthesis:none;text-rendering:optimizeLegibility}
-    *{box-sizing:border-box}body{margin:0;min-height:100vh;padding:32px 16px;background:radial-gradient(ellipse at 50% 0%,#fff 0%,#eceef1 60%,#e0e3e7 100%)}
-    main{width:min(100%,520px);margin:0 auto}.card{position:relative;overflow:hidden;isolation:isolate;min-height:260px;padding:34px 30px;border:1px solid #d5d9de;border-radius:26px;background:linear-gradient(135deg,#fafbfc 0%,#dfe3e8 18%,#fff 34%,#c9ced5 51%,#f8f9fa 68%,#d7dbe0 84%,#fff 100%);box-shadow:0 20px 55px #25303d24,inset 0 1px 0 #ffffffd9,inset 0 -1px 0 #aab0b9;}
-    .card:before{content:"";position:absolute;z-index:-1;inset:-55%;background:linear-gradient(110deg,transparent 39%,#ffffff00 44%,#ffffffab 49%,#ffffff18 54%,transparent 60%);transform:translateX(-48%) rotate(9deg);animation:foil 9s ease-in-out infinite}
-    .card:after{content:"";position:absolute;z-index:-1;inset:0;background:radial-gradient(ellipse at 15% 10%,#ffffffa8,transparent 45%),radial-gradient(ellipse at 90% 95%,#aeb6c033,transparent 45%);pointer-events:none}
-    @keyframes foil{0%,24%{transform:translateX(-48%) rotate(9deg)}70%,100%{transform:translateX(48%) rotate(9deg)}}
-    .eyebrow{margin:0 0 32px;color:#66707d;font-size:11px;font-weight:700;letter-spacing:.2em;text-transform:uppercase}.product-name{margin:0;color:#171b20;font-family:Georgia,"Times New Roman",serif;font-size:clamp(28px,7vw,42px);font-weight:600;line-height:1.08;overflow-wrap:anywhere;text-shadow:0 1px #fff}
-    .strength{margin:12px 0 0;color:#4d5661;font-size:17px;font-weight:600;letter-spacing:.035em}.batch{display:inline-flex;gap:8px;align-items:center;margin-top:24px;padding:8px 12px;border:1px solid #9098a344;border-radius:999px;background:#ffffff75;color:#444d58;font-size:12px}
-    .content{margin:26px 4px 0}.content-section{padding:18px 0;border-bottom:1px solid #cbd0d6}.content-section h2{margin:0 0 8px;color:#555f6a;font-size:13px;font-weight:700;letter-spacing:.02em}.content-section p{margin:0;color:#242a30;font-size:15px;line-height:1.65;white-space:pre-wrap;overflow-wrap:anywhere}.content-section ul{display:grid;gap:8px;margin:0;padding:0;list-style:none}.content-section a{color:#303b48;text-decoration:underline;text-underline-offset:3px}.video-section{padding:18px 0;border-bottom:1px solid #cbd0d6}.video-section h2{margin:0 0 10px;color:#303944;font-size:16px;font-weight:650}.video-frame{position:relative;overflow:hidden;aspect-ratio:16/9;border-radius:16px;background:#171a1f;box-shadow:0 8px 24px #25303d20}.video-frame iframe{position:absolute;inset:0;width:100%;height:100%;border:0}
-    @media(prefers-reduced-motion:reduce){.card:before{animation:none;transform:translateX(0) rotate(9deg);opacity:.28}}
-    @media(max-width:420px){body{padding:18px 12px}.card{min-height:230px;padding:28px 22px;border-radius:22px}.eyebrow{margin-bottom:26px}}
-  </style>
+  <style>${cardCss}</style>
 </head>
 <body><main>
-  <article class="card" aria-label="Produktkarte">
-    <p class="eyebrow">369 Research</p>
-    <h1 class="product-name">${name}</h1>
-    ${strength ? `<p class="strength">${escapeHtml(strength)}</p>` : ""}
-    ${batch ? `<p class="batch"><span>Batch</span><strong>${escapeHtml(batch)}</strong></p>` : ""}
-  </article>
+  ${labCard(input.articleName, strength, batch, input.fields, "/i/assets")}
   <div class="content">${detail}${note}${videos}${documents}${recommendationsHtml}</div>
 </main></body></html>`;
 }
 
 export const productQrPublicRouter = Router();
+productQrPublicRouter.use("/i/assets", serveStatic(cardAssets, { index: false, maxAge: "1h", setHeaders: res => res.setHeader("Access-Control-Allow-Origin", "*") }));
 
 productQrPublicRouter.get("/i/:token/documents/:documentId", async (req, res) => {
   const token = tokenSchema.safeParse(req.params.token);
@@ -217,7 +199,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT COALESCE(p.display_name, a.name) AS article_name,
-              t.article_id,
+              t.article_id, a.name AS inventory_name, a.category, p.card_fields,
               p.strength_label,
               p.protocol_text,
               p.product_note,
@@ -262,15 +244,17 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; frame-src https://www.youtube-nocookie.com https://player.vimeo.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-src https://www.youtube-nocookie.com https://player.vimeo.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       "X-Robots-Tag": "noindex, nofollow",
     });
+    const selected = selectCard(row.inventory_name, row.category ?? "", row.card_fields, row.protocol_text || "", row.product_note || "");
     return res.status(200).type("html").send(renderProductCard({
+      fields: selected.fields,
       articleName: wawiIdentity(row.article_name, row.display_name, row.strength_label).displayName,
       strength: wawiIdentity(row.article_name, row.display_name, row.strength_label).strength,
       batchNumber: row.batch_number,
-      protocolText: row.protocol_text,
-      productNote: row.product_note,
+      protocolText: selected.showOriginal ? row.protocol_text : "",
+      productNote: selected.showOriginal ? row.product_note : "",
       videos: normalizeVideoEntries(row.video_entries),
       documents: documentRows.rows.map((document: any) => ({
         id: document.id,
@@ -296,7 +280,7 @@ export const productQrAdminRouter = router({
       if (!pool) throw new Error("Database not available");
       const result = await pool.query(
         `SELECT a.id AS article_id, COALESCE(p.display_name, a.name) AS article_name,
-                p.strength_label, a.is_active,
+                p.strength_label, a.is_active, a.name AS inventory_name, a.category, p.card_fields, p.xmin::text AS page_version,
                 p.protocol_text, p.product_note, p.video_entries, p.recommended_shop_product_ids,
                 p.updated_at, p.updated_by,
                 (SELECT COUNT(*)::int FROM product_qr_tokens t WHERE t.article_id = a.id) AS token_count
@@ -314,10 +298,19 @@ export const productQrAdminRouter = router({
           ORDER BY created_at DESC, id`,
         [input.articleId],
       );
+      const identity = wawiIdentity(row.article_name, row.display_name, row.strength_label);
+      const selected = selectCard(row.inventory_name, row.category ?? "", row.card_fields, row.protocol_text || "", row.product_note || "");
       return {
+        card: {
+          fields: selected.fields,
+          inputs: selected.available.map(key => ({ key, label: cardLabels[key] })),
+          showOriginal: selected.showOriginal,
+          version: row.page_version || "",
+          template: `<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${cardCss.replaceAll("/i/assets/", QR_PUBLIC_BASE_URL + "/i/assets/")}body{padding:0;background:transparent}.card{box-shadow:none}</style></head><body><main>${labCard(identity.displayName, identity.strength, "", selected.fields, QR_PUBLIC_BASE_URL + "/i/assets", true)}</main></body></html>`,
+        },
         articleId: Number(row.article_id),
-        articleName: wawiIdentity(row.article_name, row.display_name, row.strength_label).displayName,
-        strength: wawiIdentity(row.article_name, row.display_name, row.strength_label).strength,
+        articleName: identity.displayName,
+        strength: identity.strength,
         isActive: Number(row.is_active) === 1,
         protocolText: row.protocol_text || "",
         productNote: row.product_note || "",
@@ -426,6 +419,7 @@ export const productQrAdminRouter = router({
   savePage: productManagerProcedure
     .input(z.object({
       articleId: z.number().int().positive(),
+      card: z.object({ fields: fieldsSchema, version: z.string().max(32) }).optional(),
       protocolText: z.string().max(20000),
       productNote: z.string().max(20000),
       videos: z.array(z.object({
@@ -437,7 +431,7 @@ export const productQrAdminRouter = router({
     .mutation(async ({ input, ctx }) => {
       const pool = await getPool();
       if (!pool) throw new Error("Database not available");
-      const article = await pool.query("SELECT id FROM articles WHERE id = $1 LIMIT 1", [input.articleId]);
+      const article = await pool.query("SELECT id,name,category FROM articles WHERE id = $1 LIMIT 1", [input.articleId]);
       if (article.rows.length === 0) throw new Error("Artikel nicht gefunden");
       const uniqueIds = [...new Set(input.recommendedShopProductIds)];
       if (uniqueIds.length !== input.recommendedShopProductIds.length) throw new Error("Shop-Produkte dürfen nicht doppelt ausgewählt werden");
@@ -449,18 +443,25 @@ export const productQrAdminRouter = router({
         );
         if (shopProducts.rows.length !== uniqueIds.length) throw new Error("Mindestens ein ausgewähltes Shop-Produkt ist nicht mehr verfügbar");
       }
-      await pool.query(
-        `INSERT INTO product_qr_pages
-          (article_id, protocol_text, product_note, video_entries, recommended_shop_product_ids, updated_by)
-         VALUES ($1, $2, $3, COALESCE($4::jsonb, '[]'::jsonb), $5::jsonb, $6)
+      const structured = input.card
+        ? selectCard(article.rows[0].name, article.rows[0].category ?? "", input.card.fields, "", "").fields
+        : null;
+      const saved = await pool.query(
+        `INSERT INTO product_qr_pages AS current_page
+          (article_id, protocol_text, product_note, video_entries, recommended_shop_product_ids, updated_by, card_fields)
+         VALUES ($1, $2, $3, COALESCE($4::jsonb, '[]'::jsonb), $5::jsonb, $6, $7::jsonb)
          ON CONFLICT (article_id) DO UPDATE SET
            protocol_text = EXCLUDED.protocol_text,
            product_note = EXCLUDED.product_note,
-           video_entries = CASE WHEN $4::jsonb IS NULL THEN product_qr_pages.video_entries ELSE EXCLUDED.video_entries END,
+           video_entries = CASE WHEN $4::jsonb IS NULL THEN current_page.video_entries ELSE EXCLUDED.video_entries END,
            recommended_shop_product_ids = EXCLUDED.recommended_shop_product_ids,
-           updated_at = NOW(), updated_by = EXCLUDED.updated_by`,
-        [input.articleId, input.protocolText, input.productNote, input.videos === undefined ? null : JSON.stringify(input.videos), JSON.stringify(input.recommendedShopProductIds), ctx.user?.username || "product_manager"],
+           card_fields = COALESCE(EXCLUDED.card_fields, current_page.card_fields),
+           updated_at = NOW(), updated_by = EXCLUDED.updated_by
+         WHERE $8::text IS NULL OR current_page.xmin::text = $8`,
+        [input.articleId, input.protocolText, input.productNote, input.videos === undefined ? null : JSON.stringify(input.videos), JSON.stringify(input.recommendedShopProductIds), ctx.user?.username || "product_manager",
+          structured === null ? null : JSON.stringify(structured), input.card?.version ?? null],
       );
+      if (!saved.rowCount) throw new Error("Die QR-Karte wurde inzwischen geändert. Bitte erneut öffnen und die Änderungen vergleichen.");
       return { success: true };
     }),
 

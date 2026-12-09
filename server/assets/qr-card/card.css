@@ -1,0 +1,42 @@
+@font-face { font-family: Inter; src: url("/i/assets/inter.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
+@font-face { font-family: "Space Grotesk"; src: url("/i/assets/spacegrotesk.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+:root { color-scheme: light; font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #082951; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 18px 12px; background: #edf5fa; }
+main { width: min(100%, 460px); margin: auto; }
+[hidden] { display: none !important; }
+.card { isolation: isolate; overflow: hidden; position: relative; border: 1px solid #aacadc; border-radius: 23px; background: linear-gradient(130deg,#fff 6%,#f6fbff 48%,#deeffb 84%,#fafdff); box-shadow: inset 0 0 0 3px #ffffffce,0 8px 20px #335e8124; padding-bottom: 12px; }
+.hero { position: relative; isolation: isolate; overflow: hidden; padding: 23px 20px 16px; min-height: 155px; }
+.brand { display: block; width: 151px; max-width: 55%; }
+.helix { position: absolute; z-index: -1; right: -15px; top: -9px; width: 50%; height: 110%; object-fit: cover; opacity: .8; }
+.product-name { margin: 20px 0 1px; color: #092e62; font: 700 clamp(30px,8vw,48px)/1.07 "Space Grotesk",Inter,sans-serif; letter-spacing: -.045em; overflow-wrap: anywhere; }
+.strength,.batch { display: inline-block; margin: 7px 5px 0 0; border-radius: 30px; padding: 3px 14px; }
+.strength { color: white; font-weight: 700; font-size: 21px; background: linear-gradient(125deg,#07509c,#039bd3); }
+.batch { color: #224e70; background: #e6f4fb; font-size: 13px; overflow-wrap: anywhere; }
+.panel { margin: 0 12px; border: 1px solid #b5cddf; border-radius: 12px; overflow: hidden; background: #ffffffd9; box-shadow: 0 5px 12px #163b7120; }
+.panel h2 { margin: 0; padding: 9px 13px; color: #fff; background: linear-gradient(109deg,#074ca1,#0779bb 77%,#08abd7); text-transform: uppercase; font-size: 14px; letter-spacing: .1em; }
+.row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.35fr); gap: 8px; padding: 10px 12px; border-top: 1px solid #ccdfeb; font-size: 13px; line-height: 1.45; }
+.row span { padding-left: 9px; border-left: 1px solid #c6d9e6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.more { margin: 12px 14px 0; }
+.card footer { margin: 8px 12px 0; border-radius: 10px; padding: 10px 12px; border: 1px solid #c1d9e7; background: linear-gradient(115deg,#fff,#dfedf7); font-size: 11px; }
+.card footer strong { margin-right: 10px; font-size: 16px; }
+.content-section,.video-section { margin: 14px 0; padding: 16px; border-radius: 12px; background: white; overflow-wrap: anywhere; }
+.content-section h2,.video-section h2 { margin: 0 0 6px; font-size: 16px; }
+.content-section p { margin: 0; white-space: pre-wrap; line-height: 1.55; }
+.content-section a { color: #0645ad; }
+.video-frame { position: relative; aspect-ratio: 16 / 9; }
+.video-frame iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+@media(max-width:355px) { .row { grid-template-columns: 1fr; gap: 3px; } .row span { padding-left: 0; border: 0; } }
+.card { max-width: 420px; margin: auto; }
+.card::before { content: ""; position: absolute; inset: 5px; border: 1px solid #c1dbe970; border-radius: 18px; pointer-events: none; }
+.hero { min-height: 193px; }
+.eyebrow { margin: 20px 0 2px; font-size: 9px; font-weight: 700; letter-spacing: .13em; color: #365472; }
+.eyebrow:not([hidden]) + h1 { margin-top: 0; }
+.panel h2,.more b { display: flex; align-items: center; gap: 7px; }
+.panel h2 svg,.more b svg { width: 18px; height: 18px; flex: none; }
+.more b svg { color: #0874b5; }
+.card footer { position: relative; overflow: hidden; }
+.card footer span { border-left: 1px solid #9db4c6; padding-left: 10px; }
+.card footer::after { content: ""; position: absolute; right: -3px; inset-block: 0; width: 38px; transform: skewX(-35deg); background: linear-gradient(90deg,transparent 8%,#b5e3f6 8% 18%,transparent 18% 25%,#79c5e7 25% 35%,transparent 35% 45%,#1183bc 45% 88%,#49a5d5 88%); }
+@media(prefers-reduced-motion:no-preference) { .helix { animation: sheen 8s ease-in-out infinite alternate; } }
+@keyframes sheen { from { opacity: .63; } to { opacity: .97; } }
