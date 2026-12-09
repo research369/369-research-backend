@@ -25,6 +25,7 @@ import type { Context } from "./trpc.js";
 import { startBackupScheduler } from "./backupService.js";
 import { reconcilePaidKwkCredits } from "./kwkCreditReconciliation.js";
 import { dhlExpressRouter } from "./dhlExpressRouter.js";
+import { dhlReturnsRouter } from "./dhlReturnsRouter.js";
 import { startWisePaymentWorker } from './wisePaymentService.js';
 import { trackingRouter } from "./trackingRouter.js";
 import { checkoutErrorRouter, ensureCheckoutFailureSchema } from "./checkoutErrorRouter.js";
@@ -288,6 +289,9 @@ app.use(
 
 // ─── DHL Express Router (additiv, Phase 1: DE national, Sandbox) ─────────────
 app.use(dhlExpressRouter);
+
+// Isolated returns: lazy schema, no new business-startup readiness dependency.
+app.use(dhlReturnsRouter);
 
 // ─── DHL Tracking Router (additiv, Sendungsverfolgung für WaWi) ─────────────
 app.use(trackingRouter);
