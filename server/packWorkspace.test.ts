@@ -81,6 +81,8 @@ test(
       await ensurePriorityOrderIntegritySchema();
       await ensureGoodieSchema();
       await ensureInternalBarcodeSchema();
+      const { ensureProductQrSchema } = await import("./productQrSchema.js");
+      await ensureProductQrSchema();
       await pool.query(`
       INSERT INTO users (id,username,role,password_hash) VALUES(10,'test','admin','test'),(11,'internal','packing','test');
       INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
@@ -215,6 +217,31 @@ test(
         ).rows[0].n,
         1,
       );
+      await pool.query(`
+        INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
+          SELECT id,'bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,30,30 FROM unnest(ARRAY['Q1','Q2']) id;
+        INSERT INTO articles(id,sku,name,stock) VALUES(120,'23AB5CD','QR Test',20);
+        INSERT INTO order_items(id,order_id,name,quantity,article_id,price,type) VALUES(4,'Q1','QR Test',3,120,10,'test'),(5,'Q2','QR Test',1,120,10,'test');
+        INSERT INTO batches(id,article_id,article_name,batch_number) VALUES(200,120,'QR Test','TEST-LOT');
+        INSERT INTO product_qr_tokens(token,article_id,serial_code,batch_id,is_lot_label) VALUES
+          ('oneserial',120,'PRINT-0001',200,false),('chargelabel',120,NULL,200,true),('otherserial',110,'OTHER-0001',NULL,false);
+      `);
+      const scanQr = (token: string, requestId = randomUUID()) => ({sku: 'https://q.369research.eu/i/' + token, requestId});
+      const single = scanQr("oneserial");
+      const qrLine = (n: number) => [{sku:"23AB5CD",quantity:3,scanned:n}];
+      assert.deepEqual((await call("/orders/Q1", a.secret)).lines, qrLine(0));
+      await call("/orders/Q1/scan", admin, scanQr("otherserial"),409);
+      await call("/orders/Q1/scan", admin, scanQr("notknown"),409);
+      await call("/orders/Q1/scan", admin, {sku:"23AB5CD",requestId:randomUUID()},409);
+      assert.deepEqual((await call("/orders/Q1/scan", a.secret, single)).lines, qrLine(1));
+      assert.deepEqual((await call("/orders/Q1/scan", a.secret, single)).lines, qrLine(1));
+      await call("/orders/Q1/scan", admin, scanQr("oneserial"),409);
+      await call("/orders/Q2/scan", a.secret, scanQr("oneserial"),409);
+      assert.equal((await call("/orders/Q1/scan", admin, scanQr("chargelabel"))).lines[0].scanned, 2);
+      assert.deepEqual((await call("/orders/Q1/scan", a.secret, scanQr("chargelabel"))).lines, qrLine(3));
+      await call("/orders/Q1/scan", admin, scanQr("chargelabel"),409);
+      assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM pack_unit_scans WHERE batch_id=200 AND order_id='Q1'")).rows[0].n,3);
+      assert.equal((await pool.query("SELECT stock FROM articles WHERE id=120")).rows[0].stock,20);
       await call("/operators/" + b.id + "/revoke", admin, {});
       await call("/orders", b.secret, undefined, 401);
     } finally {

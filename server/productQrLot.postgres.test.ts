@@ -51,6 +51,14 @@ test("supplier lots, printed ranges, single scans and generated labels share the
   const oldUrl = new URL(copies[0].urls[0]);
   const oldToken = oldUrl.pathname.split("/").pop()!;
   assert.equal((await printLot(duplicate.id)).urls[0], oldUrl.href);
+  const inspect = (scan: string) => caller.inspectLabel({scan});
+  assert.deepEqual(await inspect("https://q.369research.eu/i/testcode1"), {
+    articleId, sku: "EXAMPLE", name: "Test", serialCode: "PRINT-0001", batchId: a.id, batchNumber: a.code, isLotLabel: false,
+  });
+  assert.equal((await inspect(oldUrl.href))?.isLotLabel, true);
+  assert.equal((await inspect("https://q.369research.eu/i/testcode8"))?.batchId, null);
+  assert.equal(await inspect("https://elsewhere.invalid/i/testcode1"), null);
+  assert.equal(await inspect("https://q.369research.eu/i/unknownTest"), null);
   const image = await caller.qrAsset({ token: oldToken });
   assert.match(image.pngDataUrl, /^data:image\/png;base64,/);
   assert.equal(image.dynamicUrl, oldUrl.href);

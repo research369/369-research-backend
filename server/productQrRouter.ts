@@ -1,3 +1,4 @@
+import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
 import { Router, static as serveStatic } from "express";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -274,6 +275,13 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
 });
 
 export const productQrAdminRouter = router({
+  inspectLabel: adminProcedure.input(z.object({ scan: z.string().trim().min(1).max(500) })).query(async ({input}) => {
+    const token = scannedProductToken(input.scan);
+    if (!token) return null;
+    const pool = await getPool();
+    if (!pool) throw new Error("Database not available");
+    return resolveProductQr(pool, token);
+  }),
   ...qrLotProcedures,
   page: productManagerProcedure
     .input(z.object({ articleId: z.number().int().positive() }))
