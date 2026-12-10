@@ -5,7 +5,7 @@
 import { z } from "zod";
 import { eq, desc, and, sql } from "drizzle-orm";
 import { router, adminProcedure } from "./trpc.js";
-import { findLot } from "./articleLot.js";
+import { bookReceipt } from "./purchaseReceipt.js";
 import { getDb } from "./db.js";
 import {
   purchaseOrders,
@@ -270,63 +270,12 @@ export const purchaseOrderRouter = router({
       return { success: true };
     }),
 
-  // ── RECEIVE goods: update received qty + create batch ─────────────────
-  // Called when goods arrive and batch number is assigned
-  receiveItem: adminProcedure
-    .input(z.object({
-      itemId: z.number().int(),
-      receivedQty: z.number().int().min(1),
-      batchNumber: z.string().min(1),
-      receivedAt: z.string().optional(),
-    }))
-    .mutation(async ({ input }) => {
-      const db = await getDb();
-      if (!db) throw new Error("DB not available");
+  bookReceipt,
 
-      await db.transaction(async tx => {
-        // Get the item
-        const [item] = await tx.select().from(purchaseOrderItems).where(eq(purchaseOrderItems.id, input.itemId)).for("update");
-        if (!item) throw new Error("Item not found");
-
-        // Update item
-        await tx.update(purchaseOrderItems).set({
-          receivedQty: input.receivedQty,
-          batchNumber: input.batchNumber,
-          receivedAt: input.receivedAt ? new Date(input.receivedAt) : new Date(),
-          updatedAt: new Date(),
-        }).where(eq(purchaseOrderItems.id, input.itemId));
-
-        // Create or update batch record
-        if (item.articleId) {
-          const [order] = await tx.select({ supplier: purchaseOrders.supplierName }).from(purchaseOrders)
-            .where(eq(purchaseOrders.id, item.purchaseOrderId));
-          const supplier = order?.supplier?.trim() || "";
-          const existingBatch = await findLot(tx, item.articleId, input.batchNumber, supplier);
-          if (existingBatch) {
-            // Update existing batch
-            await tx.update(batches).set({
-              quantity: sql`${batches.quantity} + ${input.receivedQty}`,
-              remainingQty: sql`${batches.remainingQty} + ${input.receivedQty}`,
-              updatedAt: new Date(),
-            }).where(eq(batches.id, existingBatch.id));
-          } else {
-            // Create new batch
-            await tx.insert(batches).values({
-              batchNumber: input.batchNumber,
-              articleId: item.articleId,
-              articleName: item.name,
-              purchaseOrderId: item.purchaseOrderId,
-              purchaseOrderItemId: item.id,
-              supplierName: supplier,
-              quantity: input.receivedQty,
-              remainingQty: input.receivedQty,
-              receivedDate: input.receivedAt ? new Date(input.receivedAt) : new Date(),
-            });
-          }
-        }
-      });
-      return { success: true };
-    }),
+  // Older pages would post the entire received amount as a second stock movement.
+  receiveItem: adminProcedure.mutation(() => {
+    throw new Error("Bitte die WaWi neu laden und den Wareneingang erneut öffnen.");
+  }),
 
   // ── GET batches for an article ────────────────────────────────────────
   getBatchesForArticle: adminProcedure

@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { and, eq } from "drizzle-orm";
-import { articles, batches } from "../drizzle/schema.js";
+import { articles } from "../drizzle/schema.js";
 import { getDb, getPool } from "./db.js";
-import { findLot } from "./articleLot.js";
+import { registerLot } from "./articleLot.js";
 import { QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
 import { adminProcedure } from "./trpc.js";
 
@@ -63,7 +63,7 @@ async function processLabels(input: z.infer<typeof assignment>, actor?: string) 
 }
 
 export const qrLotProcedures = {
-  createLot: adminProcedure.input(z.object({ articleId: id, lot: z.string().trim().min(1).max(100),
+  createLot: adminProcedure.input(z.object({ articleId: id, lot: z.string().trim().max(100).default(""), registrationId: z.string().uuid().optional(),
     supplier: z.string().trim().min(1).max(200) })).mutation(async ({ input }) => {
     const db = await getDb();
     if (!db) throw new Error("Database not available");
@@ -71,11 +71,10 @@ export const qrLotProcedures = {
       const [article] = await tx.select({ name: articles.name }).from(articles)
         .where(and(eq(articles.id, input.articleId), eq(articles.isActive, 1))).for("share");
       if (!article) throw new Error("Artikel inaktiv oder nicht gefunden.");
-      const existing = await findLot(tx, input.articleId, input.lot, input.supplier);
-      if (existing) return { id: existing.id, created: false };
-      const [lot] = await tx.insert(batches).values({ articleId: input.articleId, articleName: article.name,
-        batchNumber: input.lot, supplierName: input.supplier, quantity: 0, remainingQty: 0 }).returning({ id: batches.id });
-      return { id: lot.id, created: true };
+      if (!input.lot && !input.registrationId) throw new Error("Bitte die Chargenerfassung erneut öffnen.");
+      const { batch, created } = await registerLot(tx, { articleId: input.articleId, articleName: article.name,
+        supplier: input.supplier, reference: input.lot, registrationId: input.registrationId });
+      return { id: batch.id, created, code: batch.batchNumber };
     });
   }),
   printSeries: adminProcedure.input(z.object({ articleId: id })).query(async ({ input }) => {
