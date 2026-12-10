@@ -149,7 +149,7 @@ export class DhlReturnsService {
 
 /** Never echo upstream text, exceptions, authorization or credential-bearing response data. */
 export class DhlReturnsApi implements ReturnApi {
-  constructor(private config = { apiKey: ENV.dhlApiKey, username: ENV.dhlBusinessUsername, password: ENV.dhlBusinessPassword, sandbox: ENV.dhlSandbox }, private fetcher: typeof fetch = fetch) {}
+  constructor(private config = { apiKey: ENV.dhlReturnsApiKey || ENV.dhlApiKey, username: ENV.dhlBusinessUsername, password: ENV.dhlBusinessPassword, sandbox: ENV.dhlSandbox }, private fetcher: typeof fetch = fetch) {}
   private headers() {
     if (!this.config.apiKey || !this.config.username || !this.config.password) throw new DhlReturnsError(503, "DHL_NOT_CONFIGURED", "DHL-Retourenzugang ist nicht konfiguriert.");
     return { "dhl-api-key": this.config.apiKey, Authorization: `Basic ${Buffer.from(`${this.config.username}:${this.config.password}`).toString("base64")}`, Accept: "application/json", "Content-Type": "application/json" };

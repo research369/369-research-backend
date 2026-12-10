@@ -32,6 +32,8 @@ export const ENV = {
 
   // DHL Geschäftskunden API
   dhlApiKey:           process.env.DHL_API_KEY || "",
+  // Optionaler Key einer für DHL Retoure freigeschalteten App
+  dhlReturnsApiKey:    process.env.DHL_RETURNS_API_KEY || "",
   // DHL Shipment Tracking API (separater Key für Sendungsverfolgung)
   // Key aus DHL Developer Portal – App: STATUS TRACKING
   dhlTrackingApiKey:   process.env.DHL_TRACKING_API_KEY || "p9PmYhTufwlGbgW9EYueyFQSEuQu2EUc",

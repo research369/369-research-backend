@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
 import { DhlReturnsService, DhlReturnsApi, DhlReturnsError, parseReturnOutcome, parseReturnLocations, buildReturnRequest, type ReturnsStore, type ReturnRecord, type ReturnOperation, type ReturnSession, type ReturnDraft, type ReturnOutcome } from "./dhlReturnsService.js";
+import { ENV } from "./env.js";
+import { createDhlShipmentDE } from "./dhlService.js";
 
 import { testPdf, testPng } from "./dhlReturnsTestFixtures.js";
 const sender = { name1: "Test Kunde", addressStreet: "Hausstraße", addressHouse: "4", postalCode: "10115", city: "Berlin", country: "DEU", email: "", phone: "" };
@@ -100,6 +102,42 @@ test("BasicAuth + existing API key, fixed returns base and country-specific labe
   const api=new DhlReturnsApi({apiKey:"secret-key",username:"secret-user",password:"secret-password",sandbox:false},fetcher as typeof fetch);
   await api.create({},"DEU");await api.create({},"FRA");assert.match(calls[0].url,/api-eu.*returns\/v1\/orders\?labelType=BOTH$/);assert.match(calls[1].url,/labelType=SHIPMENT_LABEL$/);
   assert.equal(calls[0].init.headers.Authorization,`Basic ${Buffer.from("secret-user:secret-password").toString("base64")}`);assert.equal(calls[0].init.headers["dhl-api-key"],"secret-key");assert.equal(calls[0].init.redirect,"error");
+});
+for (const scenario of [
+  { name: "prefers dedicated returns API key", returnsKey: "returns-test-key", expectedKey: "returns-test-key", sandbox: false },
+  { name: "falls back to shipping API key when returns key is empty", returnsKey: "", expectedKey: "shipping-test-key", sandbox: true },
+]) {
+  test(`default returns config ${scenario.name} for locations and orders`, async t => {
+    const previous = { dhlApiKey: ENV.dhlApiKey, dhlReturnsApiKey: ENV.dhlReturnsApiKey, dhlBusinessUsername: ENV.dhlBusinessUsername, dhlBusinessPassword: ENV.dhlBusinessPassword, dhlSandbox: ENV.dhlSandbox };
+    t.after(() => { Object.assign(ENV, previous); });
+    Object.assign(ENV, { dhlApiKey: "shipping-test-key", dhlReturnsApiKey: scenario.returnsKey, dhlBusinessUsername: "business-test-user", dhlBusinessPassword: "business-test-password", dhlSandbox: scenario.sandbox });
+    const calls: { url: string; headers: Headers; method: string | undefined }[] = [];
+    const api = new DhlReturnsApi(undefined, (async (url, init) => {
+      calls.push({ url: String(url), headers: new Headers(init?.headers), method: init?.method });
+      return new Response(JSON.stringify(init?.method === "POST" ? { status: 400, title: "Bad Request" } : []), { status: init?.method === "POST" ? 400 : 200 });
+    }) as typeof fetch);
+    await api.locations(); await api.create({}, "DEU");
+    const base = `https://${scenario.sandbox ? "api-sandbox" : "api-eu"}.dhl.com/parcel/de/shipping/returns/v1`;
+    assert.deepEqual(calls.map(call => [call.url, call.method]), [[`${base}/locations`, undefined], [`${base}/orders?labelType=BOTH`, "POST"]]);
+    for (const call of calls) {
+      assert.equal(call.headers.get("dhl-api-key"), scenario.expectedKey);
+      assert.equal(call.headers.get("Authorization"), `Basic ${Buffer.from("business-test-user:business-test-password").toString("base64")}`);
+    }
+  });
+}
+test("dedicated returns API key leaves normal shipping headers unchanged", async t => {
+  const previous = { dhlApiKey: ENV.dhlApiKey, dhlReturnsApiKey: ENV.dhlReturnsApiKey, dhlBusinessUsername: ENV.dhlBusinessUsername, dhlBusinessPassword: ENV.dhlBusinessPassword, dhlSandbox: ENV.dhlSandbox };
+  t.after(() => { Object.assign(ENV, previous); });
+  Object.assign(ENV, { dhlApiKey: "shipping-test-key", dhlReturnsApiKey: "returns-test-key", dhlBusinessUsername: "business-test-user", dhlBusinessPassword: "business-test-password", dhlSandbox: true });
+  const calls: { url: string; headers: Headers }[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(url), headers: new Headers(init?.headers) });
+    return new Response(JSON.stringify({ items: [{ shipmentNo: "999990000001", label: { b64: testPdf.toString("base64") } }] }), { status: 201 });
+  });
+  const result = await createDhlShipmentDE({ orderId: "TEST-ORDER", consignee: { name1: sender.name1, addressStreet: sender.addressStreet, addressHouse: sender.addressHouse, postalCode: sender.postalCode, city: sender.city, country: sender.country }, billingNumber: "33333333330101" });
+  assert.equal(result.success, true); assert.equal(calls.length, 1);
+  assert.match(calls[0].url, /^https:\/\/api-sandbox\.dhl\.com\/parcel\/de\/shipping\/v2\/orders\?/);
+  assert.deepEqual(Object.fromEntries(calls[0].headers), { "dhl-api-key": "shipping-test-key", authorization: `Basic ${Buffer.from("business-test-user:business-test-password").toString("base64")}`, "content-type": "application/json" });
 });
 test("credential-bearing upstream errors never exposed",async()=>{
   const api=new DhlReturnsApi({apiKey:"secret-key",username:"secret-user",password:"secret-password",sandbox:true},(async()=>{throw Error("secret-key secret-user secret-password");}) as typeof fetch);

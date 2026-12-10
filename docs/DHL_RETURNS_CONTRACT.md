@@ -46,7 +46,7 @@ type ReturnRecord = {
 
 ## DHL-Anbindung und Länder
 
-Produktion verwendet `https://api-eu.dhl.com/parcel/de/shipping/returns/v1`, Sandbox `https://api-sandbox.dhl.com/parcel/de/shipping/returns/v1`. Verwendet werden die vorhandenen `DHL_API_KEY`, `DHL_BUSINESS_USERNAME`, `DHL_BUSINESS_PASSWORD` und `DHL_SANDBOX`. BasicAuth plus `dhl-api-key` ist in Original-OAS 1.1.0 unterstützt; ein Clientsecret ist nicht erforderlich.[1]
+Produktion verwendet `https://api-eu.dhl.com/parcel/de/shipping/returns/v1`, Sandbox `https://api-sandbox.dhl.com/parcel/de/shipping/returns/v1`. Retouren verwenden bevorzugt den optionalen `DHL_RETURNS_API_KEY`; fehlt dieser oder ist er leer, bleibt `DHL_API_KEY` der Fallback. Der verwendete Key muss zu einer für die Retouren-API freigeschalteten DHL-App gehören. Reguläres Shipping verwendet weiterhin ausschließlich `DHL_API_KEY`. `DHL_BUSINESS_USERNAME`, `DHL_BUSINESS_PASSWORD` und `DHL_SANDBOX` bleiben für beide unverändert. BasicAuth plus `dhl-api-key` ist in Original-OAS 1.1.0 unterstützt; ein Clientsecret ist nicht erforderlich.[1]
 
 Deutschland bestellt `POST /orders?labelType=BOTH`. Unterstützte EU-Absender bestellen `labelType=SHIPMENT_LABEL` und erhalten nur PDF. Voraussetzung ist immer ein tatsächlich im DHL-Vertrag vorhandener Empfänger für das Absenderland. Schweiz, Norwegen und Großbritannien werden vor jedem POST mit `CUSTOMS_REQUIRED` gesperrt: Der einfache freigegebene Vertrag enthält keine Zolldaten. Andere Länder werden abgelehnt. Es werden keine Gewichte, Warenwerte oder Zolldeklarationen erfunden.[1]
 
