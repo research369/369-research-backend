@@ -470,38 +470,35 @@ export const productQrAdminRouter = router({
   generateTokens: adminProcedure
     .input(z.object({
       articleId: z.number().int().positive(),
-      count: z.number().int().min(1).max(1000),
+      // Older WaWi clients send a print quantity. It never determines the token count.
+      count: z.number().int().min(1).max(1000).optional(),
       batchId: z.number().int().positive().nullable().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
+      if (!input.batchId) throw new Error("Bitte zuerst eine Charge für den Eigendruck auswählen.");
       const pool = await getPool();
       if (!pool) throw new Error("Database not available");
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
-        const article = await client.query("SELECT id, is_active FROM articles WHERE id = $1 LIMIT 1 FOR SHARE", [input.articleId]);
-        if (article.rows.length === 0) throw new Error("Artikel nicht gefunden");
-        if (Number(article.rows[0].is_active) !== 1) throw new Error("Für einen inaktiven Artikel werden keine neuen QR-Codes erzeugt");
-        if (input.batchId != null) {
-          const batch = await client.query("SELECT id FROM batches WHERE id = $1 AND article_id = $2 AND is_active = 1 LIMIT 1 FOR SHARE", [input.batchId, input.articleId]);
-          if (batch.rows.length === 0) throw new Error("Charge gehört nicht zu diesem Artikel oder ist nicht aktiv");
-        }
-
-        const created = new Set<string>();
-        while (created.size < input.count) {
-          const tokens = Array.from({ length: input.count - created.size }, () => createOpaqueToken());
-          const inserted = await client.query(
-            `INSERT INTO product_qr_tokens (token, article_id, batch_id, updated_by)
-             SELECT u.token, $1, $3, $4 FROM UNNEST($2::text[]) AS u(token)
-             ON CONFLICT (token) DO NOTHING
-             RETURNING token`,
-            [input.articleId, tokens, input.batchId ?? null, ctx.user?.username || "admin"],
-          );
-          for (const row of inserted.rows) created.add(row.token);
+        const identity = [input.articleId, input.batchId];
+        const batch = await client.query(
+          `SELECT b.id FROM batches b JOIN articles a ON a.id = b.article_id
+            WHERE a.id = $1 AND b.id = $2 AND a.is_active = 1 AND b.is_active = 1
+            FOR UPDATE OF b FOR SHARE OF a`, identity);
+        if (!batch.rowCount) throw new Error("Charge und aktive Artikelvariante passen nicht zusammen.");
+        const existing = await client.query(
+          "SELECT token, is_active FROM product_qr_tokens WHERE article_id = $1 AND batch_id = $2 AND is_lot_label", identity);
+        let token = existing.rows[0]?.token;
+        if (token && !existing.rows[0].is_active) throw new Error("Der Chargen-QR ist deaktiviert.");
+        if (!token) {
+          token = createOpaqueToken();
+          await client.query(
+            `INSERT INTO product_qr_tokens (article_id, batch_id, token, updated_by, is_lot_label)
+             VALUES ($1, $2, $3, $4, TRUE)`, [...identity, token, ctx.user.username || "admin"]);
         }
         await client.query("COMMIT");
-        const tokens = [...created];
-        return { count: tokens.length, urls: tokens.map((token) => `${QR_PUBLIC_BASE_URL}/i/${token}`) };
+        return { count: existing.rowCount ? 0 : 1, urls: [`${QR_PUBLIC_BASE_URL}/i/${token}`] };
       } catch (error) {
         await client.query("ROLLBACK");
         throw error;
@@ -520,7 +517,7 @@ export const productQrAdminRouter = router({
       const pool = await getPool();
       if (!pool) throw new Error("Database not available");
       const result = await pool.query(
-        `SELECT t.token, t.serial_code, t.batch_id, b.batch_number, t.is_active, t.created_at
+        `SELECT t.token, t.serial_code, t.batch_id, b.batch_number, t.is_active, t.is_lot_label, t.created_at
            FROM product_qr_tokens t
            LEFT JOIN batches b ON b.id = t.batch_id AND b.article_id = t.article_id
           WHERE t.article_id = $1
@@ -532,6 +529,7 @@ export const productQrAdminRouter = router({
         token: row.token,
         url: `${QR_PUBLIC_BASE_URL}/i/${row.token}`,
         serialCode: row.serial_code || null,
+        isLotLabel: row.is_lot_label === true,
         batchId: row.batch_id == null ? null : Number(row.batch_id),
         batchNumber: row.batch_number || null,
         isActive: row.is_active === true,
@@ -545,12 +543,13 @@ export const productQrAdminRouter = router({
       const pool = await getPool();
       if (!pool) throw new Error("Database not available");
       const result = await pool.query(
-        `SELECT id, batch_number, supplier_name FROM batches
+        `SELECT b.id, b.batch_number, b.supplier_name, o.supplier_lot FROM batches b
+          LEFT JOIN product_lot_origins o ON o.batch_id=b.id
           WHERE article_id = $1 AND is_active = 1
           ORDER BY created_at DESC, id DESC`,
         [input.articleId],
       );
-      return result.rows.map((row) => ({ id: Number(row.id), batchNumber: String(row.batch_number), supplierName: row.supplier_name || "" }));
+      return result.rows.map((row) => ({ id: Number(row.id), batchNumber: String(row.batch_number), supplierName: row.supplier_name || "", supplierLot: row.supplier_lot || "" }));
     }),
 
   importTokens: adminProcedure
@@ -686,8 +685,11 @@ export const productQrAdminRouter = router({
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
-        const tokenResult = await client.query("SELECT article_id, batch_id FROM product_qr_tokens WHERE token = $1 FOR UPDATE", [input.token]);
+        const tokenResult = await client.query("SELECT article_id, batch_id, is_lot_label FROM product_qr_tokens WHERE token = $1 FOR UPDATE", [input.token]);
         if (tokenResult.rows.length === 0) throw new Error("QR-Token nicht gefunden");
+        if (tokenResult.rows[0].is_lot_label && tokenResult.rows[0].batch_id !== input.batchId) {
+          throw new Error("Ein Chargen-QR ist dauerhaft an seine Charge gebunden.");
+        }
         if (input.expectedBatchId !== undefined && tokenResult.rows[0].batch_id !== input.expectedBatchId) {
           throw new Error("Die Charge wurde inzwischen geändert. Bitte den Artikel erneut öffnen.");
         }

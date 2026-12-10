@@ -32,6 +32,17 @@ export async function ensureProductQrSchema(): Promise<void> {
 
     ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS card_fields JSONB;
 
+    CREATE TABLE IF NOT EXISTS product_lot_origins (
+      batch_id INTEGER PRIMARY KEY,
+      supplier_lot VARCHAR(100),
+      internal_code VARCHAR(24) UNIQUE NOT NULL,
+      registration_id UUID UNIQUE
+    );
+    CREATE TABLE IF NOT EXISTS purchase_receipt_bookings (
+      request_id UUID PRIMARY KEY, fingerprint TEXT NOT NULL, result JSONB,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+
     CREATE TABLE IF NOT EXISTS product_qr_tokens (
       token VARCHAR(80) PRIMARY KEY,
       article_id INTEGER NOT NULL,
@@ -43,6 +54,10 @@ export async function ensureProductQrSchema(): Promise<void> {
       updated_by VARCHAR(100),
       CONSTRAINT product_qr_token_format_check CHECK (token ~ '^[A-Za-z0-9_-]{8,80}$')
     );
+    ALTER TABLE product_qr_tokens ADD COLUMN IF NOT EXISTS is_lot_label BOOLEAN NOT NULL DEFAULT FALSE
+      CHECK (NOT is_lot_label OR (batch_id IS NOT NULL AND serial_code IS NULL));
+    CREATE UNIQUE INDEX IF NOT EXISTS product_qr_tokens_one_lot_label_idx
+      ON product_qr_tokens (article_id, batch_id) WHERE is_lot_label;
     CREATE INDEX IF NOT EXISTS product_qr_tokens_article_idx
       ON product_qr_tokens (article_id, created_at);
     CREATE INDEX IF NOT EXISTS product_qr_tokens_batch_idx
