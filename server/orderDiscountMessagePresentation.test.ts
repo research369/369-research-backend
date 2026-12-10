@@ -16,7 +16,8 @@ for (const entry of fixture.cases) test(`synthetic golden: ${entry.id}`, () => {
     }
     assert.equal(result.fingerprint, buildOrderDiscountMessagePresentation(entry.snapshot, language === 'de' ? 'en' : 'de').fingerprint);
     assert.doesNotMatch(result.whatsapp, /\*\*|<table|NaN|Infinity/);
-    assert.match(result.html, /style=/);
+    if (result.aggregateDeductionCents === 0) assert.deepEqual([result.html, result.text, result.whatsapp], ['', '', '']);
+    else assert.match(result.html, /style=/);
     if (result.productDiscountCents !== null && result.productDiscountCents > 0) {
       assert.match(result.html, /font-size:30px;font-weight:800/);
       assert.ok(result.text.includes(language === 'de' ? '🎉 DEIN RABATT' : '🎉 YOUR DISCOUNT'));
@@ -100,7 +101,43 @@ test('future basket disclaimer never invents euros or percentages', () => {
 test('partial with no classified product discount does not assert a complete zero discount', () => {
   const result = buildOrderDiscountMessagePresentation({ subtotal: 100, discount: 20, shipping: 5, total: 85, discountBreakdown: [{ source: 'unattributed', amount: 20 }] });
   assert.equal(result.state, 'partial');
-  assert.match(result.text, /Kein Warenrabattanteil belegt/);
+  assert.match(result.text, /Gespeicherte Abzüge/);
   assert.match(result.text, /vollständige Warenrabattquote ist unbekannt/);
-  assert.doesNotMatch(result.text, /🎉/);
+  assert.doesNotMatch(result.text, /🎉|Kein Warenrabatt|0,00 %/);
 });
+
+for (const language of ['de', 'en'] as const) {
+  test(`zero deductions omit every customer-facing block without changing evidence: ${language}`, () => {
+    for (const discount of [0, '0', '0.00']) for (const subtotal of [0, 100]) {
+      const snapshot = { orderId: 'ZERO', subtotal, discount, shipping: 5, total: subtotal + 5, discountCode: 'UNUSED', discountBreakdown: [{ source: 'promotion_code', amount: 0, percentage: 0 }], creditUsed: 0, kwkCreditUsed: 0 };
+      const before = structuredClone(snapshot);
+      const p = buildOrderDiscountMessagePresentation(snapshot, language);
+      assert.equal(p.state, 'complete'); assert.equal(p.aggregateDeductionCents, 0);
+      assert.deepEqual([p.html, p.text, p.whatsapp], ['', '', '']);
+      assert.deepEqual(snapshot, before); assert.ok(p.fingerprint);
+      assert.equal(appendOrderDiscountHtml('<html><body><p>Base order totals</p></body></html>', p), '<html><body><p>Base order totals</p></body></html>');
+      for (const channel of ['text', 'whatsapp'] as const) assert.equal(appendOrderDiscountText('Base order totals', p, channel), 'Base order totals');
+    }
+  });
+  test(`zero deductions remove previously managed blocks with no empty markers: ${language}`, () => {
+    const p = buildOrderDiscountMessagePresentation({ subtotal: 100, discount: 0, shipping: 5, total: 105 }, language);
+    const old = buildOrderDiscountMessagePresentation(fixture.cases[0].snapshot, language);
+    const html = '<html><body><p>Own offer 99% stays untouched</p></body></html>';
+    assert.equal(appendOrderDiscountHtml(appendOrderDiscountHtml(html, old), p), html);
+    for (const channel of ['text', 'whatsapp'] as const) {
+      const prose = 'Own offer 99% stays untouched';
+      const cached = `${appendOrderDiscountText(prose, old, channel)}\n[order-discount-message/v1:start]\nKein Warenrabatt 0,00 %\n[order-discount-message/v1:end]`;
+      const result = appendOrderDiscountText(cached, p, channel);
+      assert.equal(result, prose); assert.equal(appendOrderDiscountText(result, p, channel), result);
+      assert.doesNotMatch(result, /\u2063|Kein Warenrabatt|order-discount-message/);
+    }
+  });
+  test(`credit-only deductions stay visible without a zero product-discount headline: ${language}`, () => {
+    for (const source of ['partner_credit', 'kwk_credit', 'credit_note']) {
+      const p = buildOrderDiscountMessagePresentation({ subtotal: 100, discount: 10, shipping: 5, total: 95, discountBreakdown: [{ source, amount: 10 }] }, language);
+      assert.equal(p.state, 'complete'); assert.equal(p.productDiscountCents, 0);
+      assert.ok(p.text.includes(language === 'de' ? '10,00 €' : '€10.00'));
+      for (const body of [p.html, p.text, p.whatsapp]) assert.doesNotMatch(body, /🎉|Kein Warenrabatt|No product discount|0,00 %|0\.00%|Warenrabatt:|Product discount:/);
+    }
+  });
+}

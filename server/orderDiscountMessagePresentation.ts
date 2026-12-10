@@ -75,10 +75,9 @@ export function buildOrderDiscountMessagePresentation(snapshot: OrderDiscountMes
     hero = `${rounded && bp !== 0 ? (de ? 'ca. ' : 'approx. ') : ''}${rate} · ${money(p)}`;
     explanation = `${state === 'partial' ? (de ? 'Belegter Warenrabattanteil. ' : 'Documented product-discount portion. ') : ''}${de ? `Effektiv auf den gespeicherten Warenwert ${money(s!)}, ohne Versand und Guthaben.` : `Effective on the recorded product subtotal ${money(s!)}, excluding shipping and credit.`}`;
   } else if (p === 0) {
-    title = state === 'partial' ? (de ? 'Kein Warenrabattanteil belegt' : 'No product-discount portion documented') : (de ? 'Kein Warenrabatt' : 'No product discount');
-    hero = `${bp === 0 ? (de ? '0,00 % · ' : '0.00% · ') : ''}${money(0)}`;
-    explanation = s === 0 ? (de ? 'Prozentsatz nicht anwendbar: Warenwert 0,00 €.' : 'Percentage not applicable: product subtotal €0.00.') : (de ? 'Guthaben wird getrennt ausgewiesen.' : 'Redeemed credit is shown separately.');
-    if (state === 'partial') explanation += de ? ' Weitere Abzüge sind nicht zugeordnet; die vollständige Warenrabattquote ist unbekannt.' : 'Other deductions are unallocated; the complete product-discount rate is unknown.';
+    title = state === 'partial' ? (de ? 'Gespeicherte Abzüge' : 'Recorded deductions') : (de ? 'Guthaben und Gutschriften' : 'Credits and adjustments');
+    hero = money(d!);
+    explanation = state === 'partial' ? (de ? 'Weitere Abzüge sind nicht zugeordnet; die vollständige Warenrabattquote ist unbekannt.' : 'Other deductions are unallocated; the complete product-discount rate is unknown.') : (de ? 'Eingelöstes Guthaben und Gutschriften werden getrennt ausgewiesen.' : 'Redeemed credit and adjustments are shown separately.');
   } else {
     title = de ? 'Gespeicherte Abzüge' : 'Recorded deductions';
     hero = d === null ? (de ? 'Betrag nicht belegt' : 'Amount not documented') : money(d);
@@ -96,7 +95,9 @@ export function buildOrderDiscountMessagePresentation(snapshot: OrderDiscountMes
   const whatsapp = [`*${title}*`, `*${hero}*`, explanation, ...lines.map(([label, value], i) => i === lines.length - 1 && t !== null ? `*${label}: ${value}*` : `${label}: ${value}`), historical].filter(Boolean).join('\n');
   const esc = escapeOrderMessageHtml;
   const html = `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:20px 0;background:#f0fdf4;border:2px solid #15803d;border-radius:10px"><tr><td style="padding:20px;color:#14532d;font-family:Arial,sans-serif"><div style="font-size:18px;font-weight:700">${esc(title)}</div><div style="font-size:${p !== null && p > 0 ? 30 : 20}px;font-weight:800;line-height:1.3;margin:8px 0">${esc(hero)}</div><div style="font-size:13px;line-height:1.5">${esc(explanation)}</div>${lines.map(([label, value]) => `<div style="font-size:14px;line-height:1.7">${esc(label)}: <strong>${esc(value)}</strong></div>`).join('')}${historical ? `<p style="font-size:13px">${esc(historical)}</p>` : ''}</td></tr></table>`;
-  return { version: 1, state, fingerprint: fingerprint(snapshot), subtotalCents: s, aggregateDeductionCents: d, productDiscountCents: p, productEffectiveRateBasisPoints: bp, partnerCreditCents: partner, kwkCreditCents: kwk, creditNoteCents: note, unallocatedCents: unknown, shippingCents: h, totalCents: t, reasons: [...new Set(reasons)], html, text, whatsapp };
+  // Zero deductions have no customer-facing block; evidence and validation remain intact.
+  const visible = d !== 0;
+  return { version: 1, state, fingerprint: fingerprint(snapshot), subtotalCents: s, aggregateDeductionCents: d, productDiscountCents: p, productEffectiveRateBasisPoints: bp, partnerCreditCents: partner, kwkCreditCents: kwk, creditNoteCents: note, unallocatedCents: unknown, shippingCents: h, totalCents: t, reasons: [...new Set(reasons)], html: visible ? html : '', text: visible ? text : '', whatsapp: visible ? whatsapp : '' };
 }
 
 /** Only our own explicit markers are removed; arbitrary user prose is never guessed/deleted. */
@@ -106,12 +107,15 @@ export function stripManagedOrderDiscountBlock(body: string): string {
     .replace(/\[order-discount-message\/v1:start\][\s\S]*?\[order-discount-message\/v1:end\]/g, '').trim();
 }
 export function appendOrderDiscountHtml(body: string, presentation: OrderDiscountMessagePresentation): string {
-  const block = `${START}${presentation.html}${END}`;
   const base = stripManagedOrderDiscountBlock(body);
+  if (!presentation.html) return base;
+  const block = `${START}${presentation.html}${END}`;
   return /<\/body>/i.test(base) ? base.replace(/<\/body>/i, `${block}</body>`) : `${base}${block}`;
 }
 export function appendOrderDiscountText(body: string, presentation: OrderDiscountMessagePresentation, channel: 'text' | 'whatsapp' = 'text'): string {
-  return `${stripManagedOrderDiscountBlock(body)}\n\n${TEXT_START}\n${presentation[channel]}\n${TEXT_END}`.trim();
+  const base = stripManagedOrderDiscountBlock(body);
+  if (!presentation[channel]) return base;
+  return `${base}\n\n${TEXT_START}\n${presentation[channel]}\n${TEXT_END}`.trim();
 }
 export function futureCartDiscountNotice(language: OrderDiscountMessageLanguage = 'de'): string {
   return language === 'de' ? 'Die Euroersparnis hängt vom rabattfähigen Warenkorb deiner nächsten Bestellung und den Codebedingungen ab; sie ist noch nicht bestimmbar.' : 'The euro saving depends on the eligible basket of your next order and the code terms; it cannot yet be determined.';

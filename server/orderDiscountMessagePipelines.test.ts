@@ -239,3 +239,42 @@ test('CRM preview preserves admin-only permission and failed/draft archive repla
   }
   assert.equal(payloads.length, count);
 });
+
+test('zero deductions disappear from every saved template, native send, CRM and packing WhatsApp; positive future offers remain', async t => {
+  const original = structuredClone(order);
+  t.after(() => { for (const key of Object.keys(order)) delete order[key]; Object.assign(order, original); });
+  Object.assign(order, { subtotal: '100.00', discount: '0.00', shipping: '5.00', total: '105.00', discountCode: null, discountBreakdown: [], creditUsed: '0.00', kwkCreditUsed: '0.00' });
+  const assertNoBlock = (body: string) => { assert.equal(marker(body), 0); assert.doesNotMatch(body, /Kein Warenrabatt|No product discount|0,00 %|0\.00%|Historische Abzüge|🎉 DEIN RABATT|🎉 YOUR DISCOUNT/); };
+  for (const template of templates.filter(t => t.templateKey !== 'support_general')) {
+    const result = await communicationTemplateRouter.createCaller(admin).render({ templateId: template.id, orderId: order.orderId, customerId: 1 });
+    for (const body of [result.body, result.plainText, result.whatsappBody, result.htmlBody].filter(Boolean)) assertNoBlock(body!);
+    assert.match(result.body, /Custom preserved Ada/);
+  }
+  const data = await readPersistedOrderMessageData(db, order.orderId);
+  for (const language of ['de', 'en'] as const) {
+    const confirmation = await email.getOrderConfirmationPresentation({ ...data.emailData, communicationLanguage: language });
+    assert.ok(confirmation); assertNoBlock(confirmation.html); assertNoBlock(confirmation.plainText);
+    for (const send of [email.sendPackingNotificationEmail, email.sendShippingNotificationEmail]) {
+      const result = await send({ orderId: order.orderId, communicationLanguage: language, customerEmail: order.email, customerName: 'Ada', orderDiscountSnapshot: order, trackingNumber: 'SYNTHETIC-TRACK', trackingCarrier: 'DHL' });
+      assert.equal(result.sent, true); assertNoBlock(payloads.at(-1).html); assertNoBlock(payloads.at(-1).text);
+    }
+    const { buildPackingWhatsAppMessage } = await import('./packingWhatsAppMessage.js');
+    const wa = buildPackingWhatsAppMessage({ customerName: 'Ada', orderId: order.orderId, communicationLanguage: language, orderDiscountSnapshot: order });
+    assertNoBlock(wa); assert.match(wa, /Ada/);
+  }
+  const caller = crmCommunicationRouter.createCaller(admin);
+  const preview = await caller.previewMessage({ customerId: 1, orderId: order.orderId, channel: 'email', body: '<p>Preserved zero message</p>', plainText: 'Preserved zero message' });
+  assertNoBlock(preview.htmlBody); assert.equal(preview.plainText, 'Preserved zero message');
+  await caller.sendEmail({ customerId: 1, orderId: order.orderId, subject: 'Zero', htmlBody: preview.htmlBody, plainText: preview.plainText, financialFingerprint: preview.financialFingerprint, idempotencyKey: 'synthetic-zero-message' });
+  assertNoBlock(payloads.at(-1).html); assertNoBlock(payloads.at(-1).text);
+  const { generateEmailContent, generateWhatsAppMessage, presentFollowUpContent } = await import('./followUpRouter.js');
+  const products = [{ name: 'Preserved product', generatedCopy: 'Preserved product copy', shopProductId: 'unchanged', sellingPrice: '79.00' }];
+  const terms = { discountPercent: 10, codeValidityHours: 48 };
+  const offer = generateEmailContent(order, products, 'ISSUED', null, terms);
+  const waOffer = generateWhatsAppMessage(order, products, 'ISSUED', null, terms);
+  assertNoBlock(offer.body); assertNoBlock(offer.emailText); assertNoBlock(waOffer);
+  assert.match(offer.body, /10% Rabatt/); assert.match(waOffer, /10%/);
+  const old = '[order-discount-message/v1:start]\nOld financial block\n[order-discount-message/v1:end]';
+  assertNoBlock(presentFollowUpContent(order, `Preserved product copy\n${old}`, 'whatsapp'));
+  assert.equal(order.discount, '0.00'); assert.equal(order.total, '105.00');
+});

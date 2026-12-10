@@ -236,6 +236,7 @@ export function presentFollowUpContent(order: any, content: string, channel: 'em
   base = html && /<\/body>/i.test(base) ? base.replace(/<\/body>/i, `${future}</body>`) : `${base}\n\n${future}`;
   if (order && ['subtotal', 'discount', 'shipping', 'total'].every(key => order[key] !== undefined)) {
     const presentation = buildOrderDiscountMessagePresentation(order, 'de');
+    if (!presentation.html) return base;
     const historical = { ...presentation, html: `<p style="font-size:13px;font-weight:700">Historische Abzüge deiner damaligen Bestellung</p>${presentation.html}`, text: `Historische Abzüge deiner damaligen Bestellung\n${presentation.text}`, whatsapp: `Historische Abzüge deiner damaligen Bestellung\n${presentation.whatsapp}` };
     return html ? appendOrderDiscountHtml(base, historical) : appendOrderDiscountText(base, historical, 'whatsapp');
   }
