@@ -6,6 +6,7 @@ import {
   markPackShipped,
 } from "./packShipment.js";
 import { FREE_BAC_WATER_PRODUCT_ID } from "./freeBacWaterService.js";
+import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
 import { packSourceFingerprint } from "./packLineIdentity.js";
 import { createHash, randomBytes } from "node:crypto";
 import { Router, type Request } from "express";
@@ -45,6 +46,9 @@ export async function ensurePackWorkspace() {
       line_key text NOT NULL, sku text NOT NULL, actor text NOT NULL, scanned_at timestamptz NOT NULL DEFAULT now(),
       PRIMARY KEY(order_id,request_id)
     );
+    ALTER TABLE pack_unit_scans ADD COLUMN IF NOT EXISTS qr_token varchar(80),
+      ADD COLUMN IF NOT EXISTS batch_id integer;
+    CREATE INDEX IF NOT EXISTS pack_unit_scans_qr_token_idx ON pack_unit_scans(qr_token) WHERE qr_token IS NOT NULL;
   `);
 }
 
@@ -80,9 +84,13 @@ async function openOrder(db: PoolClient, actor: Actor, id: string) {
   if (!rows.length) throw new PackError(404, "Packauftrag nicht verfügbar.");
   return rows[0];
 }
+const hasPackLabel = `(b.barcode_value=a.sku AND b.symbology='CODE128' OR
+   b.article_id IS NULL AND a.is_active=1 AND EXISTS
+     (SELECT 1 FROM product_qr_tokens t WHERE t.article_id=a.id AND t.is_active))`;
+
 // Restrict the manifest to the exact physical article identity. A changed order line invalidates manual bindings and scans.
 
-export async function packLines(db: PoolClient, id: string) {
+export async function packLines(db: PoolClient, id: string, articleId: number | null = null) {
   const { rows } = await db.query(
     `WITH items AS (
     SELECT 'i' AS origin,i.id::text AS source_id,coalesce(m.article_id,i.article_id,legacy.article_id) AS article_id,
@@ -107,11 +115,13 @@ export async function packLines(db: PoolClient, id: string) {
       WHERE g.order_id=$1 AND g.reversed_at IS NULL
   ), lines AS (
     SELECT origin,source_id,quantity,concat_ws('/',origin,source_id,i.article_id,version,quantity) AS key,
-      b.barcode_value AS sku FROM items i LEFT JOIN articles a ON a.id=i.article_id
-      LEFT JOIN internal_article_barcodes b ON b.article_id=a.id AND b.barcode_value=a.sku AND b.symbology='CODE128'
+      CASE WHEN ${hasPackLabel} THEN a.sku END AS sku
+      FROM items i LEFT JOIN articles a ON a.id=i.article_id
+      LEFT JOIN internal_article_barcodes b ON b.article_id=a.id
+      WHERE ($3::integer IS NULL OR i.article_id=$3)
   ) SELECT l.*, (SELECT count(*)::int FROM pack_unit_scans s WHERE s.order_id=$1 AND s.line_key=l.key AND s.sku=l.sku) AS scanned
     FROM lines l ORDER BY origin,source_id,key`,
-    [id, FREE_BAC_WATER_PRODUCT_ID],
+    [id, FREE_BAC_WATER_PRODUCT_ID, articleId],
   );
   return rows.map((row) => ({
     key: String(row.key),
@@ -128,22 +138,39 @@ export async function recordPackScan(
   actor: Actor,
   body: unknown,
 ) {
-  const { sku, requestId } = z
-    .object({ sku: barcode, requestId: z.string().uuid() })
+  const { sku: scan, requestId } = z
+    .object({ sku: z.string().trim().min(1).max(500), requestId: z.string().uuid() })
     .parse(body);
+  const token = scannedProductToken(scan);
+  if (!token && !barcode.safeParse(scan).success)
+    throw new PackError(400, "Bitte den Produkt-QR oder Artikelbarcode scannen.");
   const existing = await db.query(
-    "SELECT sku FROM pack_unit_scans WHERE order_id=$1 AND request_id=$2",
+    "SELECT sku, qr_token FROM pack_unit_scans WHERE order_id=$1 AND request_id=$2",
     [id, requestId],
   );
   if (existing.rowCount) {
-    if (existing.rows[0].sku !== sku)
+    const previous = existing.rows[0];
+    if (previous.qr_token !== token || (!token && previous.sku !== scan))
       throw new PackError(409, "Scan-Anfrage widersprüchlich.");
     return;
   }
-  const lines = await packLines(db, id);
-  const line = lines.find(
-    (row) => row.sku === sku && row.scanned < row.quantity,
-  );
+  const qr = token ? await resolveProductQr(db, token, true) : null;
+  if (token && !qr) throw new PackError(409, "Produkt-QR für diesen Auftrag nicht verwendbar.");
+  const sku = qr?.sku ?? scan;
+  const lines = await packLines(db, id, qr?.articleId);
+  if (!qr) {
+    const registry = await db.query(
+      "SELECT 1 FROM internal_article_barcodes b JOIN articles a ON a.id=b.article_id WHERE b.barcode_value=$1 AND a.sku=$1 AND b.symbology='CODE128'", [sku]);
+    if (!registry.rowCount) throw new PackError(409, "Artikelbarcode nicht zugeordnet.");
+  } else if (!qr.isLotLabel) {
+    // The token row lock serializes two packers scanning the same physical label.
+    const used = await db.query(
+      `SELECT s.order_id,s.line_key,s.sku FROM pack_unit_scans s JOIN orders o ON o.order_id=s.order_id
+        WHERE s.qr_token=$1 AND o.cancelled_at IS NULL AND o.status<>'storniert'`, [token]);
+    if (used.rows.some(s => s.order_id !== id || lines.some(l => l.key === s.line_key && l.sku === s.sku)))
+      throw new PackError(409, "Dieses Einzeletikett wurde bereits gepackt.");
+  }
+  const line = lines.find(row => row.sku === sku && row.scanned < row.quantity);
   if (!line)
     throw new PackError(
       409,
@@ -152,8 +179,8 @@ export async function recordPackScan(
         : "SKU gehört nicht zu diesem Packauftrag.",
     );
   await db.query(
-    "INSERT INTO pack_unit_scans(order_id,request_id,line_key,sku,actor) VALUES($1,$2,$3,$4,$5)",
-    [id, requestId, line.key, sku, actor.kind + "/" + actor.id],
+    "INSERT INTO pack_unit_scans(order_id,request_id,line_key,sku,actor,qr_token,batch_id) VALUES($1,$2,$3,$4,$5,$6,$7)",
+    [id, requestId, line.key, sku, actor.kind + "/" + actor.id, token, qr?.batchId ?? null],
   );
 }
 
@@ -265,8 +292,8 @@ route(
     const bound = await db.query(
       `INSERT INTO pack_line_articles(item_id,article_id,units,source_hash)
     SELECT i.id,a.id,i.quantity,${packSourceFingerprint} FROM order_items i JOIN articles a ON a.sku=$3
-    JOIN internal_article_barcodes b ON b.article_id=a.id AND b.barcode_value=a.sku AND b.symbology='CODE128'
-    WHERE i.id=$1 AND i.order_id=$2 AND i.article_id IS NULL AND i.quantity>0
+    LEFT JOIN internal_article_barcodes b ON b.article_id=a.id
+    WHERE ${hasPackLabel} AND i.id=$1 AND i.order_id=$2 AND i.article_id IS NULL AND i.quantity>0
       AND NOT EXISTS(SELECT 1 FROM pack_line_articles m WHERE m.item_id=i.id AND m.source_hash=${packSourceFingerprint})
     ON CONFLICT(item_id,article_id) DO UPDATE SET units=excluded.units,source_hash=excluded.source_hash`,
       [itemId, id, sku],
