@@ -15,4 +15,4 @@ env -i PATH="$PATH" HOME="$HOME" DOTENV_CONFIG_PATH=/dev/null ./node_modules/.bi
 "$pgbin/psql" -h "$qr_tmp" -p 51492 -U qrtest -d qr_card_test -v ON_ERROR_STOP=1 -f "$qr_tmp/schema.sql" >/dev/null
 env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test DOTENV_CONFIG_PATH=/dev/null \
   QR_TEST_DATABASE_URL="postgresql://qrtest@localhost:51492/qr_card_test?host=$qr_tmp" \
-  ./node_modules/.bin/tsx --test server/productQrCard.postgres.test.ts
+  ./node_modules/.bin/tsx --test --test-concurrency=1 server/productQrCard.postgres.test.ts server/productQrLot.postgres.test.ts
