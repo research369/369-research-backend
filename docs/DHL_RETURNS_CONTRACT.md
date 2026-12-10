@@ -89,3 +89,11 @@ Echte PG-Tests decken gleichzeitige Draftanlage, Payloadkonflikt, tatsächliche 
 `tsx --test server/dhl*.test.ts` besteht mit 85 Tests einschließlich sieben isolierter PG-Fälle. Die neuen Fälle prüfen UUID-Lookup nach Service-Neustart, fehlenden Treffer, Adminschutz und ungültige UUIDs. Der Delete-Test ruft den bestehenden `deleteOrderAtomically` mit bestätigtem Replay auf und führt die beiden bestehenden Kundenlösch-Statements aus. Kundenkennung, Name, Sender und PDF/QR bleiben erhalten; die optionale Bestellkennung wird null. Alle Test-Schemata werden entfernt.
 
 Der abschließende Backend-Typecheck enthält ausschließlich die bekannten Baselinefehler: fehlendes `@aws-sdk/client-s3` in `productQrDocumentStore.ts` sowie den impliziten `any` in `productQrRouter.ts:197`. Diese vorhandenen Dateien bleiben unverändert. Prüflogs: `/home/ubuntu/369-dhl-returns-20261209/backend-fix-tests.log` und `backend-fix-tsc.log`.
+
+## Retouren-Zugangsdiagnose vom 10. Dezember 2026
+
+Die Empfängerabfrage unterscheidet DHL-401, 403, 404, 429, 5xx und andere HTTP-Fehler mit festen Codes und Meldungen. Sie übernimmt ausschließlich den numerischen HTTP-Status, niemals DHL-Antworttext, Headers oder Exceptions. Lokale Antworten bleiben 503; der vorhandene WaWi-Adminschutz mit 401/403 bleibt unverändert. Basic plus API-Key wird weiterhin verwendet und ist in OAS 1.1.0 unterstützt.
+
+`GET /api/agents/v1/diagnostics/dhl-returns` ist ein rein lesender Betriebscheck für den bereits vom Operator freigegebenen Agentenschlüssel `c3de5af0-8240-48d7-8377-67b8b0625cc8`. Er benötigt dessen vorhandenen Scope `orders.read` und eine frische serverseitige Berechtigungsprüfung vor dem DHL-Aufruf. Andere Agenten, JWTs, Cookies und Queryparameter erhalten keinen Zugang. Bestehende Key- und Benutzerrechte werden nicht geändert.
+
+Der Check fragt ausschließlich DHL `GET /locations` ab. Er gibt Umgebung, numerischen DHL-Status, feste Fehlercodes sowie bei Erfolg die Zahl der abrechenbaren Empfänger und Absenderländer zurück. Er liefert keine Credentials, Empfängeradressen, Receiver-IDs oder Abrechnungsnummern. Kein Label-POST, Retouren-DDL, Auftrags-, Zahlungs-, Lager- oder Versandprozess wird ausgelöst. Die Antwort verwendet die bestehenden privaten `no-store`-Header und wird über das bestehende Agentenaudit protokolliert.

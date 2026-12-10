@@ -53,6 +53,7 @@ async function harness(overrides: Partial<ExternalAgentRouterDependencies> = {})
     failExternalAgentOperation: async (supplied,id) => { calls.fail++; const key = supplied.id+id; receipts.set(key, { ...receipts.get(key), state: "unknown" }); },
     getExternalAgentOperation: async (supplied,id) => { const value=receipts.get(supplied.id+id); if (!value) throw new TRPCError({ code:"NOT_FOUND" }); return { state: value.state, ...(value.state === "succeeded" ? { result: value.result } : {}) }; },
     auditExternalAgentRequest: async () => { calls.audit++; },
+    diagnoseDhlReturns: async () => ({ success:false,upstreamStatus:403,code:"DHL_RETURNS_ACCESS_DENIED",sandbox:false }),
     ...overrides,
   };
   const app=express(); app.use("/api/agents/v1",createExternalAgentRouter(deps));
@@ -293,4 +294,29 @@ test("real allowlist verifies every native metadata type and exports actual Zod 
   assert.throws(()=>buildExternalAgentRegistry(fake as any),/metadata mismatch/);
   const missing={_def:{procedures:{...procedures}}};delete missing._def.procedures["article.get"];
   assert.throws(()=>buildExternalAgentRegistry(missing as any),/procedure missing/);
+});
+
+test("DHL access diagnosis is operator-key bound, scoped, read-only and rejects JWT/cookie/query access",async()=>{
+  const operator={...principal,id:"c3de5af0-8240-48d7-8377-67b8b0625cc8",scopes:["orders.read"] as ExternalAgentPrincipal["scopes"]};
+  let current=operator,checks=0,diagnoses=0;
+  const h=await harness({authenticateExternalAgent:async()=>current,
+    authorizeExternalAgentOperation:async(supplied,required)=>{checks++;assert.deepEqual(required,["orders.read"]);return supplied;},
+    diagnoseDhlReturns:async()=>{diagnoses++;return {success:false,upstreamStatus:403,code:"DHL_RETURNS_ACCESS_DENIED",sandbox:false};}});
+  try{
+    const result=await h.request("/diagnostics/dhl-returns");assert.equal(result.status,200);assert.equal(result.json.data.upstreamStatus,403);assert.match(result.headers.get("Cache-Control")??"",/no-store/);
+    current={...operator,id:ID};assert.equal((await h.request("/diagnostics/dhl-returns")).status,403);
+    current={...operator,scopes:[]};assert.equal((await h.request("/diagnostics/dhl-returns")).status,403);
+    const rejected: Array<{noAuth?:boolean;headers?:Record<string,string>}>=[{noAuth:true},{headers:{Authorization:"Bearer human-jwt"}},{headers:{Cookie:"369_session=human"}}];
+    for(const options of rejected)
+      assert.equal((await h.request("/diagnostics/dhl-returns",options)).status,401);
+    assert.equal((await h.request("/diagnostics/dhl-returns?country=DE")).status,401);
+    assert.equal(checks,1);assert.equal(diagnoses,1);assert.equal(h.calls.begin,0);assert.equal(h.calls.dispatch,0);
+  }finally{await h.close();}
+});
+
+test("DHL access diagnosis rechecks revoked scope before any DHL request",async()=>{
+  let diagnoses=0;
+  const h=await harness({authenticateExternalAgent:async()=>({...principal,id:"c3de5af0-8240-48d7-8377-67b8b0625cc8",scopes:["orders.read"]}),
+    authorizeExternalAgentOperation:async()=>{throw new TRPCError({code:"FORBIDDEN"});},diagnoseDhlReturns:async()=>{diagnoses++;return {};}});
+  try{assert.equal((await h.request("/diagnostics/dhl-returns")).status,403);assert.equal(diagnoses,0);}finally{await h.close();}
 });

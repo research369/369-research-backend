@@ -25,6 +25,7 @@ export interface ExternalAgentRouterDependencies {
   getUserFromRequest(req: Request): Promise<Manager>;
   getRegistry(): Promise<ExternalAgentRegistry>;
   dispatch(operation: ExternalAgentOperation, principal: Principal, input: unknown, req: Request, res: Response): Promise<unknown>;
+  diagnoseDhlReturns(): Promise<unknown>;
 }
 // Lazy imports keep this independent of global startup/readiness and enable DB-free
 // HTTP tests. The core lazily ensures its additive schema when actually needed.
@@ -50,6 +51,7 @@ const defaults: ExternalAgentRouterDependencies = {
     const caller = appRouter.createCaller({ req, res, user: principal.user });
     return operation.invoke(caller, input);
   },
+  diagnoseDhlReturns: async () => new (await import("./dhlReturnsService.js")).DhlReturnsApi().checkAccess(),
 };
 const uuid = z.string().uuid().transform(value => value.toLowerCase());
 const callSchema = z.object({
@@ -203,6 +205,17 @@ export function createExternalAgentRouter(overrides: Partial<ExternalAgentRouter
   router.get("/operations/:requestId", asyncRoute(async (req,res) => {
     const principal = await agent(req); const requestId = uuid.parse(req.params.requestId);
     ok(res, { requestId, ...await deps.getExternalAgentOperation(principal, requestId) });
+  }));
+  // Operator-authorized read diagnosis only. No shipping mutations, credential
+  // access, human-session bypass, recipient data or new key grants.
+  router.get("/diagnostics/dhl-returns", asyncRoute(async (req,res) => {
+    const principal = await agent(req);
+    if (principal.id !== "c3de5af0-8240-48d7-8377-67b8b0625cc8" || !principal.scopes.includes("orders.read"))
+      throw new TRPCError({ code: "FORBIDDEN" });
+    await deps.authorizeExternalAgentOperation(principal, ["orders.read"]);
+    const result = await deps.diagnoseDhlReturns();
+    try { await deps.auditExternalAgentRequest(principal, "dhlReturns.accessCheck", "succeeded"); } catch { /* Read-only result remains usable. */ }
+    ok(res, result);
   }));
   router.post("/call", asyncRoute(async (req,res) => {
     const principal = await agent(req); const call = callSchema.parse(req.body); const registry = await deps.getRegistry();

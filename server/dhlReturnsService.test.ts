@@ -121,3 +121,36 @@ test("customer email persists in snapshot but is never transmitted for automatic
   const request=buildReturnRequest(f.store.record);assert.equal(f.store.record.sender.email,'customer@example.invalid');
   assert.equal((request.shipper as any).email,undefined);assert.equal((request.shipper as any).phone,'+49123456789');
 });
+
+test("locations distinguish upstream statuses without consuming credential-bearing response bodies",async()=>{
+  for(const [status,expected] of [[401,"DHL_RETURNS_AUTH_FAILED"],[403,"DHL_RETURNS_ACCESS_DENIED"],[404,"DHL_RETURNS_ENDPOINT_NOT_FOUND"],[429,"DHL_RETURNS_RATE_LIMITED"],[500,"DHL_RETURNS_UPSTREAM_UNAVAILABLE"],[502,"DHL_RETURNS_UPSTREAM_UNAVAILABLE"],[400,"DHL_LOCATIONS_UNAVAILABLE"],[422,"DHL_LOCATIONS_UNAVAILABLE"]] as const){
+    let count=0;
+    const api=new DhlReturnsApi({apiKey:"secret-key",username:"secret-user",password:"secret-password",sandbox:false},(async(_url,init)=>{
+      count++;assert.equal(init?.method,undefined);return new Response("secret-key secret-user secret-password",{status});
+    }) as typeof fetch);
+    await assert.rejects(api.locations(),e=>e instanceof DhlReturnsError&&e.code===expected&&e.upstreamStatus===status&&e.status===503&&!/secret/.test(e.message));
+    const diagnostic=await api.checkAccess();assert.equal(diagnostic.success,false);assert.equal(diagnostic.upstreamStatus,status);assert.equal(diagnostic.code,expected);
+    assert.doesNotMatch(JSON.stringify(diagnostic),/secret|Authorization|billingNumber/);assert.equal(count,2);
+  }
+});
+
+test("read-only access check reports billable receiver counts without addresses or billing numbers",async()=>{
+  let count=0;
+  const api=new DhlReturnsApi({apiKey:"secret-key",username:"secret-user",password:"secret-password",sandbox:false},(async(url,init)=>{
+    count++;assert.equal(String(url),"https://api-eu.dhl.com/parcel/de/shipping/returns/v1/locations");assert.equal(init?.method,undefined);
+    return new Response(JSON.stringify([{receiverId:"PRIVATE-RECEIVER",shipperCountry:"DEU",billingNumber:"33333333330701",receiverAddress:{name1:"PRIVATE-NAME"}}]),{status:200});
+  }) as typeof fetch);
+  assert.deepEqual(await api.checkAccess(),{success:true,upstreamStatus:200,code:"DHL_RETURNS_ACCESS_OK",sandbox:false,receiverCount:1,senderCountries:["DEU"]});assert.equal(count,1);
+});
+
+test("access check handles missing config, network failures, malformed JSON and empty receiver list without labels",async()=>{
+  const config={apiKey:"secret-key",username:"secret-user",password:"secret-password",sandbox:true};
+  const missing=new DhlReturnsApi({...config,apiKey:""},(async()=>{throw Error("must not fetch");}) as typeof fetch);
+  assert.equal((await missing.checkAccess()).code,"DHL_NOT_CONFIGURED");
+  const network=new DhlReturnsApi(config,(async()=>{throw Error("secret-password");}) as typeof fetch);
+  const failed=await network.checkAccess();assert.equal(failed.upstreamStatus,null);assert.doesNotMatch(JSON.stringify(failed),/secret/);
+  const malformed=new DhlReturnsApi(config,(async()=>new Response("bad JSON",{status:200})) as typeof fetch);
+  assert.equal((await malformed.checkAccess()).success,false);
+  const empty=new DhlReturnsApi(config,(async()=>new Response("[]",{status:200})) as typeof fetch);
+  assert.equal((await empty.checkAccess()).receiverCount,0);
+});

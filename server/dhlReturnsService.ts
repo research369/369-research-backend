@@ -3,7 +3,7 @@ import { z } from "zod";
 import { ENV } from "./env.js";
 
 export class DhlReturnsError extends Error {
-  constructor(public status: number, public code: string, message: string) { super(message); }
+  constructor(public status: number, public code: string, message: string, public upstreamStatus: number | null = null) { super(message); }
 }
 const countries: Record<string, string> = {
   DE: "DEU", AT: "AUT", BE: "BEL", BG: "BGR", HR: "HRV", CY: "CYP", CZ: "CZE",
@@ -159,11 +159,30 @@ export class DhlReturnsApi implements ReturnApi {
     const headers = this.headers();
     try {
       const response = await this.fetcher(`${this.base()}/locations`, { headers, signal: AbortSignal.timeout(15000), redirect: "error" });
-      if (!response.ok) throw new DhlReturnsError(503, "DHL_LOCATIONS_UNAVAILABLE", "DHL-Retourenempfänger konnten nicht geladen werden. Vertragszugang prüfen.");
+      if (!response.ok) {
+        if (response.status === 401) throw new DhlReturnsError(503, "DHL_RETURNS_AUTH_FAILED", "DHL lehnt die Retourenanmeldung ab (HTTP 401). API-Key und Geschäftskunden-Zugang für die Retouren-API prüfen.", 401);
+        if (response.status === 403) throw new DhlReturnsError(503, "DHL_RETURNS_ACCESS_DENIED", "DHL verweigert den Retourenzugriff (HTTP 403). Retouren-API-Freigabe der App, GKP-Berechtigung „Retoure“ und Retourenvertrag prüfen.", 403);
+        if (response.status === 404) throw new DhlReturnsError(503, "DHL_RETURNS_ENDPOINT_NOT_FOUND", "DHL-Retourenendpunkt meldet HTTP 404. Endpunkt und Umgebung prüfen.", 404);
+        if (response.status === 429) throw new DhlReturnsError(503, "DHL_RETURNS_RATE_LIMITED", "DHL begrenzt die Empfängerabfrage (HTTP 429). Bitte später erneut laden.", 429);
+        if (response.status >= 500) throw new DhlReturnsError(503, "DHL_RETURNS_UPSTREAM_UNAVAILABLE", `DHL-Empfängerabfrage meldet einen Dienstfehler (HTTP ${response.status}). Bitte später erneut laden.`, response.status);
+        throw new DhlReturnsError(503, "DHL_LOCATIONS_UNAVAILABLE", `DHL-Retourenempfänger konnten nicht geladen werden (HTTP ${response.status}). Retourenzugang prüfen.`, response.status);
+      }
       return parseReturnLocations(await response.json());
     } catch (error) {
       if (error instanceof DhlReturnsError) throw error;
       throw new DhlReturnsError(503, "DHL_LOCATIONS_UNAVAILABLE", "DHL-Retourenempfänger vorübergehend nicht verfügbar.");
+    }
+  }
+  /** Read-only operator diagnosis: no labels, DB/DDL, credentials or receiver addresses. */
+  async checkAccess() {
+    try {
+      const locations = await this.locations();
+      return { success: true, upstreamStatus: 200, code: "DHL_RETURNS_ACCESS_OK", sandbox: this.config.sandbox,
+        receiverCount: locations.length, senderCountries: [...new Set(locations.map(location => location.senderCountry))].sort() };
+    } catch (error) {
+      return { success: false, upstreamStatus: error instanceof DhlReturnsError ? error.upstreamStatus : null,
+        code: error instanceof DhlReturnsError ? error.code : "DHL_LOCATIONS_UNAVAILABLE", sandbox: this.config.sandbox,
+        error: error instanceof DhlReturnsError ? error.message : "DHL-Retourenempfänger vorübergehend nicht verfügbar." };
     }
   }
   async create(payload: Record<string, unknown>, country: string): Promise<ReturnOutcome> {
