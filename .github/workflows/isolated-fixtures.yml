@@ -13,6 +13,8 @@ jobs:
       max-parallel: 4
       matrix:
         suite:
+          - test-qr-cards.sh
+          - extra:dhl-returns
           - test-account-security.sh
           - test-contact-email.sh
           - test-campaign-account-permissions.sh
