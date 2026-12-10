@@ -5,6 +5,7 @@
 import { z } from "zod";
 import { eq, desc, and, sql } from "drizzle-orm";
 import { router, adminProcedure } from "./trpc.js";
+import { findLot } from "./articleLot.js";
 import { getDb } from "./db.js";
 import {
   purchaseOrders,
@@ -282,46 +283,48 @@ export const purchaseOrderRouter = router({
       const db = await getDb();
       if (!db) throw new Error("DB not available");
 
-      // Get the item
-      const [item] = await db.select().from(purchaseOrderItems).where(eq(purchaseOrderItems.id, input.itemId));
-      if (!item) throw new Error("Item not found");
+      await db.transaction(async tx => {
+        // Get the item
+        const [item] = await tx.select().from(purchaseOrderItems).where(eq(purchaseOrderItems.id, input.itemId)).for("update");
+        if (!item) throw new Error("Item not found");
 
-      // Update item
-      await db.update(purchaseOrderItems).set({
-        receivedQty: input.receivedQty,
-        batchNumber: input.batchNumber,
-        receivedAt: input.receivedAt ? new Date(input.receivedAt) : new Date(),
-        updatedAt: new Date(),
-      }).where(eq(purchaseOrderItems.id, input.itemId));
+        // Update item
+        await tx.update(purchaseOrderItems).set({
+          receivedQty: input.receivedQty,
+          batchNumber: input.batchNumber,
+          receivedAt: input.receivedAt ? new Date(input.receivedAt) : new Date(),
+          updatedAt: new Date(),
+        }).where(eq(purchaseOrderItems.id, input.itemId));
 
-      // Create or update batch record
-      if (item.articleId) {
-        const existingBatch = await db.select().from(batches)
-          .where(and(eq(batches.batchNumber, input.batchNumber), eq(batches.articleId, item.articleId)));
-
-        if (existingBatch.length > 0) {
-          // Update existing batch
-          await db.update(batches).set({
-            quantity: existingBatch[0].quantity + input.receivedQty,
-            remainingQty: existingBatch[0].remainingQty + input.receivedQty,
-            updatedAt: new Date(),
-          }).where(eq(batches.id, existingBatch[0].id));
-        } else {
-          // Create new batch
-          await db.insert(batches).values({
-            batchNumber: input.batchNumber,
-            articleId: item.articleId,
-            articleName: item.name,
-            purchaseOrderId: item.purchaseOrderId,
-            purchaseOrderItemId: item.id,
-            supplierName: (await db.select({ s: purchaseOrders.supplierName }).from(purchaseOrders).where(eq(purchaseOrders.id, item.purchaseOrderId)))[0]?.s ?? "",
-            quantity: input.receivedQty,
-            remainingQty: input.receivedQty,
-            receivedDate: input.receivedAt ? new Date(input.receivedAt) : new Date(),
-          });
+        // Create or update batch record
+        if (item.articleId) {
+          const [order] = await tx.select({ supplier: purchaseOrders.supplierName }).from(purchaseOrders)
+            .where(eq(purchaseOrders.id, item.purchaseOrderId));
+          const supplier = order?.supplier?.trim() || "";
+          const existingBatch = await findLot(tx, item.articleId, input.batchNumber, supplier);
+          if (existingBatch) {
+            // Update existing batch
+            await tx.update(batches).set({
+              quantity: sql`${batches.quantity} + ${input.receivedQty}`,
+              remainingQty: sql`${batches.remainingQty} + ${input.receivedQty}`,
+              updatedAt: new Date(),
+            }).where(eq(batches.id, existingBatch.id));
+          } else {
+            // Create new batch
+            await tx.insert(batches).values({
+              batchNumber: input.batchNumber,
+              articleId: item.articleId,
+              articleName: item.name,
+              purchaseOrderId: item.purchaseOrderId,
+              purchaseOrderItemId: item.id,
+              supplierName: supplier,
+              quantity: input.receivedQty,
+              remainingQty: input.receivedQty,
+              receivedDate: input.receivedAt ? new Date(input.receivedAt) : new Date(),
+            });
+          }
         }
-      }
-
+      });
       return { success: true };
     }),
 

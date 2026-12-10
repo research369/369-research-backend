@@ -8,6 +8,7 @@ import { Readable } from "node:stream";
 import QRCode from "qrcode";
 import { z } from "zod";
 import { adminProcedure, productManagerProcedure, router } from "./trpc.js";
+import { qrLotProcedures } from "./productQrLotRouter.js";
 import { getPool } from "./db.js";
 import { createOpaqueToken, QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
 import { deleteProductQrDocument, getProductQrDocument, MAX_DOCUMENT_BYTES, putProductQrDocument } from "./productQrDocumentStore.js";
@@ -273,6 +274,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
 });
 
 export const productQrAdminRouter = router({
+  ...qrLotProcedures,
   page: productManagerProcedure
     .input(z.object({ articleId: z.number().int().positive() }))
     .query(async ({ input }) => {
@@ -543,12 +545,12 @@ export const productQrAdminRouter = router({
       const pool = await getPool();
       if (!pool) throw new Error("Database not available");
       const result = await pool.query(
-        `SELECT id, batch_number FROM batches
+        `SELECT id, batch_number, supplier_name FROM batches
           WHERE article_id = $1 AND is_active = 1
           ORDER BY created_at DESC, id DESC`,
         [input.articleId],
       );
-      return result.rows.map((row) => ({ id: Number(row.id), batchNumber: String(row.batch_number) }));
+      return result.rows.map((row) => ({ id: Number(row.id), batchNumber: String(row.batch_number), supplierName: row.supplier_name || "" }));
     }),
 
   importTokens: adminProcedure
@@ -677,15 +679,18 @@ export const productQrAdminRouter = router({
     }),
 
   assignBatch: adminProcedure
-    .input(z.object({ token: tokenSchema, batchId: z.number().int().positive().nullable() }))
+    .input(z.object({ token: tokenSchema, batchId: z.number().int().positive().nullable(), expectedBatchId: z.number().int().positive().nullable().optional() }))
     .mutation(async ({ input, ctx }) => {
       const pool = await getPool();
       if (!pool) throw new Error("Database not available");
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
-        const tokenResult = await client.query("SELECT article_id FROM product_qr_tokens WHERE token = $1 FOR UPDATE", [input.token]);
+        const tokenResult = await client.query("SELECT article_id, batch_id FROM product_qr_tokens WHERE token = $1 FOR UPDATE", [input.token]);
         if (tokenResult.rows.length === 0) throw new Error("QR-Token nicht gefunden");
+        if (input.expectedBatchId !== undefined && tokenResult.rows[0].batch_id !== input.expectedBatchId) {
+          throw new Error("Die Charge wurde inzwischen geändert. Bitte den Artikel erneut öffnen.");
+        }
         const articleId = Number(tokenResult.rows[0].article_id);
         if (input.batchId != null) {
           const batch = await client.query("SELECT id FROM batches WHERE id = $1 AND article_id = $2 AND is_active = 1 LIMIT 1 FOR SHARE", [input.batchId, articleId]);
