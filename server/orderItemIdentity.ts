@@ -13,17 +13,55 @@ export function articleVariantDosage(article: { name: string; sku: string }): st
     ?? article.sku.match(/(?:^|[-_])(\d+(?:\.\d+)?\s*(?:mg|mcg|ml|iu))$/i);
   return normalizeVariantDosage(suffix?.[1] ?? '');
 }
-export function findOrderVariantArticles<T extends OrderItemArticleIdentity & { name: string }>(
+type StockArticle = OrderItemArticleIdentity & {
+  name: string;
+  id?: number;
+  isActive?: number;
+  variants?: unknown;
+};
+
+function configuredStock<T extends StockArticle>(family: T[], dosage: string): T[] | undefined {
+  const definitions = family.flatMap(article => Array.isArray(article.variants) ? article.variants : [])
+    .filter((variant): variant is Record<string, unknown> => {
+      if (!variant || typeof variant !== 'object') return false;
+      const label = variant.dosage ?? variant.label ?? variant.name;
+      return typeof label === 'string' && normalizeVariantDosage(label) === dosage;
+    });
+  // Only legacy rows without a configured identity use the name/SKU suffix.
+  if (!definitions.length) return undefined;
+  if (definitions.length !== 1) return [];
+  const [variant] = definitions;
+  if (variant.hidden === true || variant.isActive === false || variant.isActive === 0) return [];
+  const sku = typeof variant.sku === 'string' ? variant.sku.trim() : '';
+  const id = variant.inventoryArticleId;
+  if (id == null && !sku) return undefined;
+  if (id != null && !((typeof id === 'number' && Number.isSafeInteger(id) && id > 0) ||
+    (typeof id === 'string' && /^[1-9]\d*$/.test(id)))) return [];
+  const targets = family.filter(row =>
+    (id == null || row.id === Number(id)) && (!sku || row.sku === sku));
+  if (targets.length !== 1) return [];
+  const inferred = articleVariantDosage(targets[0]);
+  return inferred && inferred !== dosage ? [] : targets;
+}
+
+export function findOrderVariantArticles<T extends StockArticle>(
   item: { name: string; dosage?: string; shopProductId?: string }, catalog: T[],
 ): T[] {
   const dosage = normalizeVariantDosage(item.dosage ?? '');
   const dosageMatches = (a: T) => !dosage || articleVariantDosage(a) === dosage;
   const ref = item.shopProductId?.trim().toLowerCase();
   if (ref) {
-    const exact = catalog.filter(a => a.sku.trim().toLowerCase() === ref);
-    // A supplied variant SKU with a contradictory dosage fails closed.
-    if (exact.length) return exact.filter(dosageMatches);
-    return catalog.filter(a => a.shopProductId?.trim().toLowerCase() === ref && dosageMatches(a));
+    const active = catalog.filter(a => a.isActive !== 0);
+    const exact = active.filter(a => a.sku.trim().toLowerCase() === ref);
+    if (exact.length > 1) return [];
+    const familyId = exact.length ? exact[0].shopProductId?.trim().toLowerCase() : ref;
+    const family = familyId ? active.filter(a => a.shopProductId?.trim().toLowerCase() === familyId) : [];
+    const configured = dosage ? configuredStock(family, dosage) : undefined;
+    if (configured !== undefined) {
+      // Bundle SKUs must agree with the inventory row selected by the family.
+      return exact.length && configured[0] !== exact[0] ? [] : configured;
+    }
+    return (exact.length ? exact : family).filter(dosageMatches);
   }
   const name = item.name.replace(/\s*\[.*?\]\s*/g, '').replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase();
   return catalog.filter(a => a.name.replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase() === name && dosageMatches(a));

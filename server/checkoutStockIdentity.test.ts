@@ -60,3 +60,35 @@ test('canonical checkout reserves shared stock and validates locked aggregate BE
   assert.match(source, /a\.stock < quantity\) throw Error\('ORDER_STOCK_DEMAND_NOT_COVERED'\)/);
   assert.match(source, /checkoutIdempotencyKey: checkoutIdempotencyKey \|\| null/);
 });
+
+const selected = {name:'Example', shopProductId:'family', dosage:'10 mg'};
+const mapped = {inventoryArticleId:35, sku:'23AB10CD', dosage:'10mg'};
+const master = {id:35, sku:mapped.sku, name:'Example', shopProductId:'family', variants:[mapped]};
+const child = {id:149, sku:'23AB5CD', name:'Example (5 mg)', shopProductId:'family'};
+
+test('neutral codes use the configured family inventory row for shop and bundle references', () => {
+  for (const shopProductId of ['family', '23ab10cd']) {
+    assert.deepEqual(findOrderVariantArticles({...selected, shopProductId}, [child, master]), [master]);
+  }
+  const owner = {...master, variants:[{inventoryArticleId:149, sku:child.sku, dosage:'5 mg'}, mapped]};
+  const sibling = {...child, name:'Example'};
+  assert.deepEqual(findOrderVariantArticles({...selected,dosage:'5mg'}, [owner, sibling]), [sibling]);
+  assert.deepEqual(findOrderVariantArticles({...selected,shopProductId:child.sku}, [owner, sibling]), []);
+  assert.deepEqual(findOrderVariantArticles({...selected,dosage:'10 mcg'}, [owner, sibling]), []);
+  const serum = {...master, variants:[{label:'50 ml',sku:master.sku}]};
+  assert.deepEqual(findOrderVariantArticles({...selected, dosage:'50ml'}, [serum]), [serum]);
+});
+
+test('stale, hidden, mismatched and ambiguous links cannot fall back to a matching name', () => {
+  for (const variants of [
+    [mapped, mapped], [{...mapped, inventoryArticleId:999}], [{...mapped, sku:child.sku}],
+    [{...mapped, hidden:true}], [{...mapped, isActive:false}], [{...mapped, inventoryArticleId:0}],
+    [{...mapped, inventoryArticleId:child.id, sku:child.sku}],
+  ]) {
+    const row = {...master, name:'Example (10 mg)', variants};
+    assert.deepEqual(findOrderVariantArticles(selected, [row, child]), []);
+  }
+  const owner = {...master, variants:[{...mapped, inventoryArticleId:child.id, sku:child.sku}]};
+  assert.deepEqual(findOrderVariantArticles(selected, [owner, {...child, name:'Example', shopProductId:'other'}]), []);
+  assert.deepEqual(findOrderVariantArticles(selected, [owner, {...child, name:'Example', isActive:0}]), []);
+});
