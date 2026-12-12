@@ -43,5 +43,25 @@ test('actual canonical checkout: alias, 2x20 stock, original identity/price, rep
     for (const dosage of ['400 mg','40 mcg']) await assert.rejects(caller.create({...input,checkoutIdempotencyKey:(dosage === '400 mg' ? '2' : '3').repeat(64),items:[{...input.items[0],dosage}]}));
     await assert.rejects(caller.create({...input,checkoutIdempotencyKey:'4'.repeat(64),items:[{...input.items[0],quantity:10}]}));
     assert.deepEqual(await snapshot(),written);
+
+    // A visible master can itself hold stock, with neither a strength suffix nor a descriptive SKU.
+    const variants = [
+      {inventoryArticleId:149, sku:'23AB5CD', dosage:'5 mg', price:50, isActive:true},
+      {inventoryArticleId:35, sku:'23AB10CD', dosage:'10 mg', price:70, isActive:true},
+    ];
+    await pool.query(`INSERT INTO articles(id,sku,name,stock,shop_product_id,selling_price,category,is_active,shop_visible,variants)
+      VALUES (35,'23AB10CD','3G-TRIPLE G / R3ta',159,'3g-triple-g',70,'Vials',1,1,$1),
+             (149,'23AB5CD','3G-TRIPLE G / R3ta (5 mg)',18,'3g-triple-g',50,'Vials',1,0,NULL)`, [JSON.stringify(variants)]);
+    const neutral = {
+      ...input, checkoutIdempotencyKey:'5'.repeat(64), subtotal:70, total:78,
+      items:[{shopProductId:'3g-triple-g', name:'3G-TRIPLE G / R3ta (10 mg)', dosage:'10 mg', variant:'10 mg', quantity:1, price:70, type:'peptide'}],
+    };
+    const accepted = await caller.create(neutral);
+    assert.equal((await caller.create(neutral)).orderId, accepted.orderId);
+    assert.deepEqual((await pool.query('SELECT id,stock FROM articles WHERE id IN (35,149) ORDER BY id')).rows,
+      [{id:35, stock:158}, {id:149, stock:18}]);
+    assert.deepEqual((await pool.query('SELECT article_id,quantity_change FROM stock_history WHERE article_id IN (35,149)')).rows,
+      [{article_id:35, quantity_change:-1}]);
+    assert.equal(Number((await snapshot()).orders),2);
   } finally { globalThis.fetch=originalFetch; await closeDb(); }
 });
