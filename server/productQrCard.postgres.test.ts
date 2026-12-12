@@ -64,6 +64,27 @@ test("existing labels and source text, first label on create, form-specific edit
   assert.equal((await caller.page({ articleId: 10 })).protocolText, old.protocolText);
   await caller.savePage({ ...old, articleId: 12, protocolText: "Freie Bestandsnotiz", productNote: "" });
   assert.equal((await caller.page({ articleId: 12 })).card.showOriginal,true);
+  const youtube = 'href="https://www.youtube.com/@369Research"';
+  const whatsapp = 'href="https://whatsapp.com/channel/0029VbCjCg73rZZbFb5d8A11"';
+  assert.ok(original.includes(youtube) && original.includes(whatsapp));
+  assert.deepEqual(blank.hiddenChannels, []);
+  assert.ok(after.includes(youtube) && after.includes(whatsapp));
+  const readSettings = () => caller.page({ articleId: 11 });
+  const visibility = async (hiddenChannels: ("youtube" | "whatsapp")[]) => {
+    const page = await readSettings();
+    await caller.savePage({ ...edits, card: { fields: page.card.fields, version: page.card.version }, hiddenChannels });
+    return getCard();
+  };
+  const withoutYoutube = await visibility(["youtube"]);
+  assert.ok(!withoutYoutube.includes(youtube) && withoutYoutube.includes(whatsapp));
+  const pageBeforeLegacySave = await readSettings();
+  await caller.savePage({ ...edits, card: { fields: pageBeforeLegacySave.card.fields, version: pageBeforeLegacySave.card.version } });
+  assert.deepEqual((await readSettings()).hiddenChannels, ["youtube"]);
+  assert.ok(!(await visibility(["youtube","whatsapp"])).includes("data-channel-links"));
+  const restored = await visibility([]);
+  assert.ok(restored.includes(youtube) && restored.includes(whatsapp));
+  assert.match(restored, /Test &lt;A&gt;/);
+  assert.deepEqual((await caller.page({articleId:10})).hiddenChannels, []);
   await pool.query("BEGIN; INSERT INTO articles(id,sku,name) VALUES(13,'undo','Test'); ROLLBACK;");
   assert.equal((await pool.query("SELECT token FROM product_qr_tokens WHERE article_id=13")).rowCount,0);
 });

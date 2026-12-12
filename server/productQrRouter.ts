@@ -1,3 +1,4 @@
+import { channelId, channelLinks } from "./productQrChannels.js";
 import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
 import { Router, static as serveStatic } from "express";
 import { readFileSync } from "node:fs";
@@ -97,6 +98,7 @@ const cardAssets = fileURLToPath(new URL("./assets/qr-card/", import.meta.url));
 const cardCss = readFileSync(new URL("./assets/qr-card/card.css", import.meta.url), "utf8");
 
 function renderProductCard(input: {
+  hiddenChannels: z.infer<typeof channelId>[];
   articleName: string;
   strength?: string | null;
   fields: z.infer<typeof fieldsSchema>;
@@ -138,6 +140,7 @@ function renderProductCard(input: {
 </head>
 <body><main>
   ${labCard(input.articleName, strength, batch, input.fields, "/i/assets")}
+  ${channelLinks(input.hiddenChannels)}
   <div class="content">${detail}${note}${videos}${documents}${recommendationsHtml}</div>
 </main></body></html>`;
 }
@@ -203,7 +206,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
     const result = await pool.query(
       `SELECT COALESCE(p.display_name, a.name) AS article_name,
               t.article_id, a.name AS inventory_name, a.category, p.card_fields,
-              p.strength_label,
+              p.strength_label, p.hidden_channels,
               p.protocol_text,
               p.product_note,
               p.video_entries,
@@ -256,6 +259,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
       articleName: wawiIdentity(row.article_name, row.display_name, row.strength_label).displayName,
       strength: wawiIdentity(row.article_name, row.display_name, row.strength_label).strength,
       batchNumber: row.batch_number,
+      hiddenChannels: row.hidden_channels ?? [],
       protocolText: selected.showOriginal ? row.protocol_text : "",
       productNote: selected.showOriginal ? row.product_note : "",
       videos: normalizeVideoEntries(row.video_entries),
@@ -292,7 +296,7 @@ export const productQrAdminRouter = router({
       if (!pool) throw new Error("Database not available");
       const result = await pool.query(
         `SELECT a.id AS article_id, COALESCE(p.display_name, a.name) AS article_name,
-                p.strength_label, a.is_active, a.name AS inventory_name, a.category, p.card_fields, p.xmin::text AS page_version,
+                p.strength_label, a.is_active, a.name AS inventory_name, a.category, p.card_fields, p.hidden_channels, p.xmin::text AS page_version,
                 p.protocol_text, p.product_note, p.video_entries, p.recommended_shop_product_ids,
                 p.updated_at, p.updated_by,
                 (SELECT COUNT(*)::int FROM product_qr_tokens t WHERE t.article_id = a.id) AS token_count
@@ -318,9 +322,10 @@ export const productQrAdminRouter = router({
           inputs: selected.available.map(key => ({ key, label: cardLabels[key] })),
           showOriginal: selected.showOriginal,
           version: row.page_version || "",
-          template: `<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${cardCss.replaceAll("/i/assets/", QR_PUBLIC_BASE_URL + "/i/assets/")}body{padding:0;background:transparent}.card{box-shadow:none}</style></head><body><main>${labCard(identity.displayName, identity.strength, "", selected.fields, QR_PUBLIC_BASE_URL + "/i/assets", true)}</main></body></html>`,
+          template: `<!doctype html><html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>${cardCss.replaceAll("/i/assets/", QR_PUBLIC_BASE_URL + "/i/assets/")}body{padding:0;background:transparent}.card{box-shadow:none}</style></head><body><main>${labCard(identity.displayName, identity.strength, "", selected.fields, QR_PUBLIC_BASE_URL + "/i/assets", true)}${channelLinks(row.hidden_channels ?? [], true)}</main></body></html>`,
         },
         articleId: Number(row.article_id),
+        hiddenChannels: row.hidden_channels ?? [],
         articleName: identity.displayName,
         strength: identity.strength,
         isActive: Number(row.is_active) === 1,
@@ -431,6 +436,7 @@ export const productQrAdminRouter = router({
   savePage: productManagerProcedure
     .input(z.object({
       articleId: z.number().int().positive(),
+      hiddenChannels: z.array(channelId).max(2).optional(),
       card: z.object({ fields: fieldsSchema, version: z.string().max(32) }).optional(),
       protocolText: z.string().max(20000),
       productNote: z.string().max(20000),
@@ -460,18 +466,19 @@ export const productQrAdminRouter = router({
         : null;
       const saved = await pool.query(
         `INSERT INTO product_qr_pages AS current_page
-          (article_id, protocol_text, product_note, video_entries, recommended_shop_product_ids, updated_by, card_fields)
-         VALUES ($1, $2, $3, COALESCE($4::jsonb, '[]'::jsonb), $5::jsonb, $6, $7::jsonb)
+          (article_id, protocol_text, product_note, video_entries, recommended_shop_product_ids, updated_by, card_fields, hidden_channels)
+         VALUES ($1, $2, $3, COALESCE($4::jsonb, '[]'::jsonb), $5::jsonb, $6, $7::jsonb, COALESCE($9::text[], '{}'::text[]))
          ON CONFLICT (article_id) DO UPDATE SET
            protocol_text = EXCLUDED.protocol_text,
            product_note = EXCLUDED.product_note,
            video_entries = CASE WHEN $4::jsonb IS NULL THEN current_page.video_entries ELSE EXCLUDED.video_entries END,
            recommended_shop_product_ids = EXCLUDED.recommended_shop_product_ids,
+           hidden_channels = COALESCE($9::text[], current_page.hidden_channels),
            card_fields = COALESCE(EXCLUDED.card_fields, current_page.card_fields),
            updated_at = NOW(), updated_by = EXCLUDED.updated_by
          WHERE $8::text IS NULL OR current_page.xmin::text = $8`,
         [input.articleId, input.protocolText, input.productNote, input.videos === undefined ? null : JSON.stringify(input.videos), JSON.stringify(input.recommendedShopProductIds), ctx.user?.username || "product_manager",
-          structured === null ? null : JSON.stringify(structured), input.card?.version ?? null],
+          structured === null ? null : JSON.stringify(structured), input.card?.version ?? null, input.hiddenChannels ? [...new Set(input.hiddenChannels)] : null],
       );
       if (!saved.rowCount) throw new Error("Die QR-Karte wurde inzwischen geändert. Bitte erneut öffnen und die Änderungen vergleichen.");
       return { success: true };
