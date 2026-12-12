@@ -8,6 +8,14 @@ import { router, publicProcedure, adminProcedure } from "./trpc.js";
 import { getDb, getPool } from "./db.js";
 import { bundles, bundleItems, articles } from "../drizzle/schema.js";
 import { notifyBundleFailure } from "./bundleAlertService.js";
+import { withBundleStock } from "./bundleVariantStock.js";
+
+async function loadBundleInventory(db: NonNullable<Awaited<ReturnType<typeof getDb>>>) {
+  return db.select({
+    id: articles.id, sku: articles.sku, name: articles.name, stock: articles.stock,
+    shopProductId: articles.shopProductId, variants: articles.variants, isActive: articles.isActive,
+  }).from(articles).where(eq(articles.isActive, 1));
+}
 
 // ============================================================
 // Bundle Router
@@ -81,58 +89,16 @@ export const bundleRouter = router({
 
       const articleMap = new Map(articleDetails.map(a => [a.sku, a]));
 
-      // Build stock map for ALL articles (for per-variant stock check)
-      // SKU pattern: SUBSTANZ-XMGX → we load all articles to check variant stock
-      // Variant "5 mg" of BPC-157-10MG corresponds to BPC-157-5MG
-      const allArticlesForStock = await db
-        .select({ sku: articles.sku, stock: articles.stock })
-        .from(articles);
-      const globalStockMap = new Map(allArticlesForStock.map(a => [a.sku, a.stock ?? 0]));
-
-      // Helper: derive variant SKU from base SKU + dosage label
-      // e.g. BPC-157-10MG + "5 mg" → BPC-157-5MG
-      function getVariantSku(baseSku: string, dosageLabel: string): string {
-        // Remove trailing dosage from base SKU (e.g. "-10MG", "-1MG", "-100MG")
-        const basePrefix = baseSku.replace(/-\d+(\.\d+)?MG$/i, '');
-        // Convert dosage label to SKU suffix (e.g. "5 mg" → "5MG", "1500 mg" → "1500MG")
-        const suffix = dosageLabel.replace(/\s+/g, '').toUpperCase();
-        return `${basePrefix}-${suffix}`;
-      }
+      const inventory = await loadBundleInventory(db);
 
       // Assemble result
       return filteredBundles.map(bundle => {
         const items = allItems
           .filter(i => i.bundleId === bundle.id)
-          .map(item => {
-            const art = articleMap.get(item.articleSku) ?? null;
-            // Enrich variants with inStock flag
-            const enrichedVariants = art?.variants
-              ? (art.variants as Array<{ label?: string; name?: string; price: number; dosage?: string; sku?: string }>).map(v => {
-                  // Existing product data contains both label- and name-based variants.
-                  // A malformed variant must never make the complete bundle catalog unavailable.
-                  const variantLabel = v.label || v.dosage || v.name || "";
-                  const variantSku = variantLabel ? getVariantSku(item.articleSku, variantLabel) : null;
-                  const variantStock = variantSku ? globalStockMap.get(variantSku) : undefined;
-                  // If no variant SKU is available, safely fall back to main article stock.
-                  const inStock = variantStock !== undefined ? variantStock > 0 : (art.stock ?? 0) > 0;
-                  // Alle Shop- und WaWi-Konsumenten erhalten denselben Variantenvertrag.
-                  // Dadurch bleiben die gewählte Dosierung und die operative Lager-SKU
-                  // beim Übergang Bundle → Warenkorb → Bestellung eindeutig erhalten.
-                  return {
-                    ...v,
-                    label: variantLabel,
-                    dosage: v.dosage || variantLabel,
-                    sku: v.sku || variantSku,
-                    variantSku,
-                    inStock,
-                  };
-                })
-              : art?.variants;
-            return {
-              ...item,
-              article: art ? { ...art, variants: enrichedVariants } : null,
-            };
-          });
+          .map(item => ({
+            ...item,
+            article: withBundleStock(articleMap.get(item.articleSku), inventory, item.quantity),
+          }));
 
         // Calculate base price (sum of non-free items at full price)
         const basePrice = items
@@ -192,9 +158,10 @@ export const bundleRouter = router({
 
       const articleMap = new Map(articleDetails.map(a => [a.sku, a]));
 
+      const inventory = await loadBundleInventory(db);
       const enrichedItems = items.map(item => ({
         ...item,
-        article: articleMap.get(item.articleSku) ?? null,
+        article: withBundleStock(articleMap.get(item.articleSku), inventory, item.quantity),
       }));
 
       const basePrice = enrichedItems
