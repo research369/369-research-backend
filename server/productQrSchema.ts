@@ -31,6 +31,7 @@ export async function ensureProductQrSchema(): Promise<void> {
     ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS video_entries JSONB NOT NULL DEFAULT '[]'::jsonb;
 
     ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS card_fields JSONB;
+    ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS hidden_channels TEXT[] NOT NULL DEFAULT '{}';
 
     CREATE TABLE IF NOT EXISTS wawi_supplier_profiles (
       name_key TEXT PRIMARY KEY,

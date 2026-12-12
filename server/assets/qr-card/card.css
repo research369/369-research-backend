@@ -40,3 +40,14 @@ main { width: min(100%, 460px); margin: auto; }
 .card footer::after { content: ""; position: absolute; right: -3px; inset-block: 0; width: 38px; transform: skewX(-35deg); background: linear-gradient(90deg,transparent 8%,#b5e3f6 8% 18%,transparent 18% 25%,#79c5e7 25% 35%,transparent 35% 45%,#1183bc 45% 88%,#49a5d5 88%); }
 @media(prefers-reduced-motion:no-preference) { .helix { animation: sheen 8s ease-in-out infinite alternate; } }
 @keyframes sheen { from { opacity: .63; } to { opacity: .97; } }
+
+.channel-links { display: grid; gap: 8px; max-width: 420px; margin: 14px auto 0; }
+.channel-link { display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 6px 14px 6px 8px; border: 1px solid #c6d9e7; border-radius: 14px; background: linear-gradient(110deg,#fff,#f1f7fb); color: #16395b; font-size: 14px; font-weight: 650; text-decoration: none; }
+.channel-icon { flex: 0 0 34px; height: 34px; display: grid; place-items: center; border-radius: 10px; }
+.channel-icon svg { width: 23px; height: 23px; }
+.youtube .channel-icon { background: #fff0ef; color: #bf2027; }
+.whatsapp .channel-icon { background: #ddf5eb; color: #10794f; }
+.channel-arrow { margin-left: auto; color: #516e83; }
+a.channel-link:hover { border-color: #829fb7; }
+a.channel-link:focus-visible { outline: 3px solid #076da1; outline-offset: 2px; }
+.channel-links[hidden], .channel-link[hidden] { display: none; }
