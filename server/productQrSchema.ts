@@ -32,6 +32,14 @@ export async function ensureProductQrSchema(): Promise<void> {
 
     ALTER TABLE product_qr_pages ADD COLUMN IF NOT EXISTS card_fields JSONB;
 
+    CREATE TABLE IF NOT EXISTS wawi_supplier_profiles (
+      name_key TEXT PRIMARY KEY,
+      name VARCHAR(200) NOT NULL,
+      contact TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      CHECK (name_key = lower(btrim(name)) AND name_key <> '')
+    );
+
     CREATE TABLE IF NOT EXISTS product_lot_origins (
       batch_id INTEGER PRIMARY KEY,
       supplier_lot VARCHAR(100),

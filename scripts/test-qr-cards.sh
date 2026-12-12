@@ -16,3 +16,6 @@ env -i PATH="$PATH" HOME="$HOME" DOTENV_CONFIG_PATH=/dev/null ./node_modules/.bi
 env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test DOTENV_CONFIG_PATH=/dev/null \
   QR_TEST_DATABASE_URL="postgresql://qrtest@localhost:51492/qr_card_test?host=$qr_tmp" \
   ./node_modules/.bin/tsx --test --test-concurrency=1 server/productQrCard.postgres.test.ts server/productQrLot.postgres.test.ts
+env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test DOTENV_CONFIG_PATH=/dev/null \
+  QR_TEST_DATABASE_URL="postgresql://qrtest@localhost:51492/qr_card_test?host=$qr_tmp" \
+  ./node_modules/.bin/tsx --test server/lotDirectory.postgres.test.ts
