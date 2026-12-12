@@ -10,6 +10,7 @@ import QRCode from "qrcode";
 import { z } from "zod";
 import { adminProcedure, productManagerProcedure, router } from "./trpc.js";
 import { qrLotProcedures } from "./productQrLotRouter.js";
+import { lotDirectoryProcedures } from "./lotDirectory.js";
 import { getPool } from "./db.js";
 import { createOpaqueToken, QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
 import { deleteProductQrDocument, getProductQrDocument, MAX_DOCUMENT_BYTES, putProductQrDocument } from "./productQrDocumentStore.js";
@@ -283,6 +284,7 @@ export const productQrAdminRouter = router({
     return resolveProductQr(pool, token);
   }),
   ...qrLotProcedures,
+  ...lotDirectoryProcedures,
   page: productManagerProcedure
     .input(z.object({ articleId: z.number().int().positive() }))
     .query(async ({ input }) => {
