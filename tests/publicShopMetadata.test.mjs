@@ -24,3 +24,28 @@ test('existing public resolver gates hidden/archive/ready-nasal before reading m
  assert.match(block,/candidates\.filter\(a => a\.shopVisible === 1 && a\.isActive === 1 && !isReadyNasalArticle\(a\)\)/);assert.ok(block.indexOf('if (arts.length === 0)')<block.indexOf('publicMetadataSelection(arts)'));
  assert.match(block,/readFamilyFaqs/);assert.match(block,/filter\(f => f\.isVisible === 1\)/);assert.doesNotMatch(block,/\.mutation\(|db\.update\(|db\.insert\(|productAdmin/);
 });
+
+test('research, package contents and named properties retain public text only',()=>{
+ const input={forschung:'Stored research context',lieferumfang:['One research vial',{operatorNotes:'PRIVATE'}],eigenschaften:{form:'Lyophilized',menge:'5 mg',aktivitaet:'FSH / LH',reinheit:null,loesungsmittel:['DMSO',{token:'PRIVATE'}],cas:{operatorNotes:'PRIVATE'},backend_hinweis:'PRIVATE',operatorNotes:'PRIVATE',draftMeta:'PRIVATE',arbitrary:'PRIVATE'},dosierung:['Legacy modal only']};
+ const result=normalize(exports.publicDescriptionProjection(input));
+ assert.deepEqual(result,{forschung:'Stored research context',lieferumfang:['One research vial'],eigenschaften:{form:'Lyophilized',menge:'5 mg',aktivitaet:'FSH / LH',loesungsmittel:['DMSO']},dosierung:['Legacy modal only']});assert.doesNotMatch(JSON.stringify(result),/PRIVATE/);
+ for(const eigenschaften of ['Stored public properties',['Stored property',{operatorNotes:'PRIVATE'}]]) assert.ok(exports.publicDescriptionProjection({eigenschaften}).eigenschaften);
+ assert.equal(exports.publicDescriptionProjection({eigenschaften:{operatorNotes:'PRIVATE'}}).eigenschaften,undefined);
+});
+
+test('family SEO prefers the visible master independent of row order and allows narrow active-family fallback',()=>{
+ const rows=[{articleId:42,seoTitle:'Historical family SEO'},{articleId:41,seoTitle:'Visible master SEO'}];
+ assert.equal(exports.selectPublicFamilySeo(rows,[41],[42,41]).seoTitle,'Visible master SEO');assert.equal(exports.selectPublicFamilySeo(rows.slice().reverse(),[41],[42,41]).seoTitle,'Visible master SEO');assert.equal(exports.selectPublicFamilySeo(rows,[99],[42]).seoTitle,'Historical family SEO');assert.equal(exports.selectPublicFamilySeo(rows,[99],[]),undefined);
+ const router=fs.readFileSync(new URL('../server/articleRouter.ts',import.meta.url),'utf8');const block=router.slice(router.indexOf('  shopArticleTranslations:'),router.indexOf('  // Check stock availability'));
+ assert.match(block,/const familyIds = candidates\.map\(a => a\.id\)/);assert.match(block,/readFamilyFaqs\(db, faqSchema, familyIds\)\)\.filter\(f => f\.isVisible === 1\)/);assert.match(block,/schema_enabled FROM article_faq WHERE article_id = ANY\(\$1\)`, \[familyIds\]/);assert.match(block,/selectPublicFamilySeo\(seoRows, articleIds, candidates\.filter\(a => a\.isActive === 1 && !isReadyNasalArticle\(a\)\)/);assert.ok(block.indexOf('if (arts.length === 0)')<block.indexOf('const familyIds'));
+});
+
+test('visible Tirzepatide article 51 reads existing same-family SEO article 137 without duplicate inserts',()=>{
+ const selected=exports.selectPublicFamilySeo([{articleId:137,seoTitle:'Tirzepatide Research',seoDescription:'Existing public family metadata',operatorNotes:'PRIVATE'}],[51],[51,137]);
+ assert.equal(selected.articleId,137);const projected=exports.publicSeoProjection(selected);assert.equal(projected.title,'Tirzepatide Research');assert.doesNotMatch(JSON.stringify(projected),/articleId|operatorNotes|PRIVATE/);
+});
+
+test('legacy embedded FAQs retain public text only and respect hidden flags',()=>{
+ const result=normalize(exports.publicDescriptionProjection({faqs:[{question:'What is HMG?',answer:'Existing public answer.',lang:'de',operatorNotes:'PRIVATE'},{question:'Hidden?',answer:'Hidden answer.',isVisible:0},{question:'Private?',answer:{token:'PRIVATE'}}],faq:[{question:'Legacy?',answer:'Public legacy answer.',draftMeta:'PRIVATE'}]}));
+ assert.deepEqual(result,{faqs:[{question:'What is HMG?',answer:'Existing public answer.',lang:'de'}],faq:[{question:'Legacy?',answer:'Public legacy answer.'}]});assert.doesNotMatch(JSON.stringify(result),/PRIVATE/);
+});

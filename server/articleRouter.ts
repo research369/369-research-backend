@@ -14,7 +14,7 @@ import { isProductDraftArticle } from "./productDraft.js";
 import { isReadyNasalArticle, nasalDiySetAvailability } from "./nasalSalesPolicy.js";
 import { inspectProductSchema, readFamilyFaqs } from "./productFamily.js";
 import { articleSeo } from "../drizzle/schema.js";
-import { publicDescriptionProjection, publicSeoProjection } from "./publicShopMetadata.js";
+import { publicDescriptionProjection, publicSeoProjection, selectPublicFamilySeo } from "./publicShopMetadata.js";
 
 type PublicShopVariant = {
   dosage: string;
@@ -38,7 +38,7 @@ export function hasReleasedVariants(variants: unknown): boolean {
 export function publicMetadataSelection(arts: Array<{ id: number; shopVisible: number; isActive: number; variants: unknown }>) {
   const masters = arts.filter(a => a.shopVisible === 1 && a.isActive === 1 && hasReleasedVariants(a.variants));
   if (masters.length > 1) throw new TRPCError({ code: "CONFLICT", message: "Mehrdeutiger öffentlicher Variantenmaster" });
-  return { finalized: masters.length === 1, articleIds: masters.length === 1 ? [masters[0].id] : arts.map(a => a.id) };
+  return { finalized: masters.length === 1, articleIds: masters.length === 1 ? [masters[0].id] : arts.map(a => a.id).sort((a, b) => a - b) };
 }
 
 /** Read-only summary: approved hidden inventory children are not a master stock. */
@@ -197,8 +197,10 @@ export function getPublicShopVariants(
     variants: unknown;
     category?: string | null;
     categories?: unknown;
+    mockupImageUrl?: string | null;
+    labelImageUrl?: string | null;
   },
-  inventoryArticles: Array<{ id: number; sku: string; stock: number; shopProductId: string | null; name?: string; category?: string | null; categories?: unknown; purity?: string | null }> = [],
+  inventoryArticles: Array<{ id: number; sku: string; stock: number; shopProductId: string | null; name?: string; category?: string | null; categories?: unknown; purity?: string | null; mockupImageUrl?: string | null; labelImageUrl?: string | null }> = [],
 ): PublicShopVariant[] {
   if (isReadyNasalArticle({ ...article, shopProductId: article.shopProductId ?? null })) return [];
   // The new blend never falls back to inferred name/SKU amounts or missing
@@ -232,9 +234,9 @@ export function getPublicShopVariants(
     const rawStock = Number(variant.stock);
     const stock = inventoryArticle?.stock ?? (Number.isFinite(rawStock) ? rawStock : article.stock);
     const explicitlyHidden = variant.hidden === true || variant.isActive === false || variant.isActive === 0;
-    const image = [variant.imageUrl, variant.image].find((source): source is string => {
+    const image = [variant.imageUrl, variant.image, inventoryArticle?.mockupImageUrl, inventoryArticle?.labelImageUrl].find((source): source is string => {
       if (typeof source !== "string" || !/^https:\/\/[^\s/\\]+(?:[/?#][^\s\\]*)?$/i.test(source)) return false;
-      try { return new URL(source).protocol === "https:"; } catch { return false; }
+      try { const url = new URL(source); return url.protocol === "https:" && !url.username && !url.password; } catch { return false; }
     });
     return [{
       dosage,
@@ -257,6 +259,10 @@ export function getPublicShopVariants(
   const dosageMatch = article.name.match(/(\d+(?:\.\d+)?\s*(?:mg|IU|ml|mcg|iu))\s*\)?\s*$/i);
   const dosage = dosageMatch ? dosageMatch[1].trim() : "";
   if (!dosage) return [];
+  const image = [article.mockupImageUrl, article.labelImageUrl].find(source => {
+    if (typeof source !== 'string') return false;
+    try { const url = new URL(source); return url.protocol === 'https:' && !url.username && !url.password; } catch { return false; }
+  });
   return [{
     dosage,
     label: dosage,
@@ -265,6 +271,7 @@ export function getPublicShopVariants(
     inStock: article.stock > 0,
     articleId: article.id,
     sku: article.sku,
+    ...(image ? { image } : {}),
   }];
 }
 
@@ -953,6 +960,8 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       category: articles.category,
       categories: articles.categories,
       purity: articles.purity,
+      mockupImageUrl: articles.mockupImageUrl,
+      labelImageUrl: articles.labelImageUrl,
     }).from(articles);
 
     // Group by shopProductId to aggregate variants
@@ -1027,7 +1036,8 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
         .where(eq(articles.shopProductId, input.shopProductId));
       const visible = allArticles.filter(a => a.shopVisible === 1 && a.isActive === 1 && !isReadyNasalArticle(a));
       if (visible.length === 0) return null;
-      const first = visible[0];
+      const selectedIds = publicMetadataSelection(visible).articleIds;
+      const first = visible.find(a => a.id === selectedIds[0])!;
       const byDosage = new Map<string, PublicShopVariant>();
       for (const article of visible) {
         for (const variant of getPublicShopVariants(article, allArticles)) {
@@ -1090,16 +1100,20 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       // Do not merge archived/draft content into a newly finalized family.
       const metadataSelection = publicMetadataSelection(arts);
       const articleIds = metadataSelection.articleIds;
-      const [seo] = await db.select({ seoTitle: articleSeo.seoTitle, seoDescription: articleSeo.seoDescription,
+      // Legacy editors may attach public FAQs to a historical hidden family row.
+      // Public family visibility is still gated above; FAQ visibility is filtered below.
+      const familyIds = candidates.map(a => a.id).sort((a, b) => a - b);
+      const seoRows = await db.select({ articleId: articleSeo.articleId, seoTitle: articleSeo.seoTitle, seoDescription: articleSeo.seoDescription,
         ogImage: articleSeo.ogImage, robots: articleSeo.robots, schemaEnabled: articleSeo.schemaEnabled, faqEnabled: articleSeo.faqEnabled })
-        .from(articleSeo).where(inArray(articleSeo.articleId, articleIds)).orderBy(asc(articleSeo.articleId), asc(articleSeo.id));
+        .from(articleSeo).where(inArray(articleSeo.articleId, familyIds)).orderBy(asc(articleSeo.articleId), asc(articleSeo.id));
+      const seo = selectPublicFamilySeo(seoRows, articleIds, candidates.filter(a => a.isActive === 1 && !isReadyNasalArticle(a)).map(a => a.id));
 
       // Translations für alle Varianten laden
       // Verwende getPool() für Raw-SQL um Drizzle inArray()-Probleme mit mehreren IDs zu umgehen
       const pool = await getPool();
       const translationsResult = pool
         ? await pool.query(
-            `SELECT * FROM article_translations WHERE article_id = ANY($1)`,
+            `SELECT * FROM article_translations WHERE article_id = ANY($1) ORDER BY array_position($1::int[], article_id), id`,
             [articleIds]
           )
         : { rows: [] };
@@ -1142,9 +1156,9 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       const faqSchema = await inspectProductSchema(db);
       const faqFlags = pool && faqSchema.columns.article_faq.has("schema_enabled")
         ? (await pool.query<{ id: number; schema_enabled: number | null }>(
-          `SELECT id, schema_enabled FROM article_faq WHERE article_id = ANY($1)`, [articleIds])).rows : [];
+          `SELECT id, schema_enabled FROM article_faq WHERE article_id = ANY($1)`, [familyIds])).rows : [];
       const flagsById = new Map(faqFlags.map(f => [f.id, f.schema_enabled]));
-      const faqsResult = { rows: (await readFamilyFaqs(db, faqSchema, articleIds)).filter(f => f.isVisible === 1).map(f => ({
+      const faqsResult = { rows: (await readFamilyFaqs(db, faqSchema, familyIds)).filter(f => f.isVisible === 1).map(f => ({
           id: f.id, article_id: f.articleId, lang: f.lang, question: f.question, answer: f.answer,
           sort_order: f.sortOrder, is_visible: f.isVisible, created_at: f.createdAt, updated_at: f.updatedAt,
         })) };

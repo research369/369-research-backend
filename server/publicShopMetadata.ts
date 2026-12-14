@@ -1,5 +1,7 @@
 // Narrow public projection; never spread article/admin rows into SEO output.
-const DESCRIPTION_KEYS = ['summary', 'research', 'disclaimer', 'highlights', 'wirkung', 'risiko', 'dosierung', 'quellen', 'kurzfazit', 'kurztext', 'fazit'] as const;
+const DESCRIPTION_KEYS = ['summary', 'research', 'forschung', 'disclaimer', 'highlights', 'wirkung', 'risiko', 'dosierung', 'quellen', 'kurzfazit', 'kurztext', 'fazit', 'lieferumfang', 'eigenschaften'] as const;
+// Only named public specification text, never arbitrary nested object values.
+const PROPERTY_KEYS = ['form', 'menge', 'lagerung', 'reinheit', 'haltbarkeit', 'molekulargewicht', 'cas', 'sequenz', 'gesamtgehalt', 'referenzhinweis', 'inhalt', 'blend_typ', 'summenformel', 'menge_pro_einheit', 'gehalt_pro_einheit', 'substanz', 'aktivitaet', 'zusammensetzung', 'gesamtmasse', 'blend', 'lyophilisation', 'reinheit_hinweis', 'hinweis', 'massenverhältnis', 'gesamtvolumen', 'konzentration', 'loesungsmittel', 'chargennachweis', 'loesungsmittelanteile', 'ipamorelin_cas_referenz', 'ipamorelin_referenzmasse', 'tesamorelin_cas_referenz', 'tesamorelin_referenzmasse'] as const;
 export function publicDescriptionProjection(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const source = value as Record<string, unknown>;
@@ -8,6 +10,28 @@ export function publicDescriptionProjection(value: unknown): Record<string, unkn
     const v = source[key];
     if (typeof v === 'string') result[key] = v;
     else if (Array.isArray(v)) result[key] = v.filter((item): item is string => typeof item === 'string');
+  }
+  if (source.eigenschaften && typeof source.eigenschaften === 'object' && !Array.isArray(source.eigenschaften)) {
+    const properties = source.eigenschaften as Record<string, unknown>;
+    const projected: Record<string, string | string[]> = {};
+    for (const key of PROPERTY_KEYS) {
+      const v = properties[key];
+      if (typeof v === 'string') projected[key] = v;
+      else if (Array.isArray(v)) projected[key] = v.filter((item): item is string => typeof item === 'string');
+    }
+    if (Object.keys(projected).length) result.eigenschaften = projected;
+  }
+  // Legacy product FAQs are public text, not arbitrary nested admin objects.
+  for (const key of ['faqs', 'faq']) {
+    if (!Array.isArray(source[key])) continue;
+    result[key] = (source[key] as unknown[]).flatMap(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+      const faq = item as Record<string, unknown>;
+      if (typeof faq.question !== 'string' || typeof faq.answer !== 'string'
+        || faq.isVisible === 0 || faq.isVisible === false || faq.active === 0 || faq.active === false) return [];
+      return [{ question: faq.question, answer: faq.answer,
+        ...(typeof faq.lang === 'string' ? { lang: faq.lang } : {}) }];
+    });
   }
   // ProductModal uses this existing marker to suppress legacy dosing fallback.
   // Preserve only its presence/labels, never arbitrary nested draft fields.
@@ -19,6 +43,15 @@ export function publicDescriptionProjection(value: unknown): Record<string, unkn
     result.compositionVariants = [{}];
   }
   return result;
+}
+export function selectPublicFamilySeo<T extends { articleId: number }>(rows: T[], preferredIds: number[], fallbackIds: number[]): T | undefined {
+  // Never depend on database row order; hidden active family rows are a last-resort
+  // source of the same narrow public SEO fields, not product/admin state.
+  for (const id of [...new Set([...preferredIds, ...fallbackIds.slice().sort((a, b) => a - b)])]) {
+    const row = rows.find(row => row.articleId === id);
+    if (row) return row;
+  }
+  return undefined;
 }
 export function publicSeoProjection(seo: { seoTitle?: string | null; seoDescription?: string | null; ogImage?: string | null; robots?: string | null; schemaEnabled?: number | null; faqEnabled?: number | null } | undefined) {
   return { title: seo?.seoTitle ?? null, description: seo?.seoDescription ?? null, ogImage: seo?.ogImage ?? null,

@@ -35,3 +35,14 @@ test('legacy variants retain absence of variant-specific purity for backward com
  const master={id:1,name:'Legacy (10 mg)',sku:'LEGACY-10MG',shopProductId:'legacy',stock:4,sellingPrice:'40.00',variants:[{label:'10 mg',price:40,stock:4}]};
  const output=getPublicShopVariants(master,[master]);assert.equal(output.length,1);assert.equal(Object.hasOwn(output[0],'purity'),false);
 });
+
+test('linked inventory image fallback keeps exact strength, price, stock and existing explicit artwork',()=>{
+ const master={id:31,name:'SLU (5 mg)',sku:'SLU5',shopProductId:'slu',stock:9,sellingPrice:'29.00',mockupImageUrl:'https://example.test/master.webp',variants:[{dosage:'5 mg',price:29,stock:99,inventoryArticleId:32},{dosage:'10 mg',price:49,stock:99,inventoryArticleId:33,image:'https://example.test/explicit-10.webp'}]};
+ const inventory=[{id:32,sku:'SLU5',stock:2,shopProductId:'slu',mockupImageUrl:'https://example.test/inventory-5.webp',labelImageUrl:'https://example.test/label-5.webp'},{id:33,sku:'SLU10',stock:4,shopProductId:'slu',mockupImageUrl:'https://example.test/inventory-10.webp'}];
+ const before=JSON.stringify([master,inventory]);const output=getPublicShopVariants(master,inventory);assert.deepEqual(output.map(v=>[v.image,v.price,v.stock,v.sku,v.articleId]),[['https://example.test/inventory-5.webp',29,2,'SLU5',32],['https://example.test/explicit-10.webp',49,4,'SLU10',33]]);assert.equal(JSON.stringify([master,inventory]),before);
+ assert.equal(getPublicShopVariants(master,[{...inventory[0],mockupImageUrl:null}])[0].image,'https://example.test/label-5.webp');assert.equal(getPublicShopVariants(master,[{...inventory[0],shopProductId:'different'}])[0].image,undefined);
+ const legacy={id:32,name:'SLU (5 mg)',sku:'SLU5',shopProductId:'slu',stock:2,sellingPrice:'29.00',variants:null,mockupImageUrl:'https://example.test/inventory-5.webp'};assert.equal(getPublicShopVariants(legacy)[0].image,legacy.mockupImageUrl);
+});
+test('legacy public metadata IDs are deterministic but hidden rows cannot become released masters',()=>{
+ assert.deepEqual(publicMetadataSelection([{id:42,shopVisible:1,isActive:1,variants:null},{id:41,shopVisible:1,isActive:1,variants:null}]),{finalized:false,articleIds:[41,42]});
+});
