@@ -60,6 +60,8 @@ async function previewSkuBarcodeBulk(caller: Caller, input: unknown): Promise<un
 // Every selector is literal, reviewed and independent of user input. Never enumerate
 // a router prefix to grant access: new application procedures stay inaccessible.
 const DEFINITIONS: readonly Definition[] = [
+  op("productAdmin.getFaqSnapshot", "query", ["catalog.read"], "shopProductId, articleId. Read-only native family FAQs/hash; supports existing legacy schema.", (c,i)=>c.productAdmin.getFaqSnapshot(i)),
+  op("productAdmin.appendFaqs", "mutation", ["catalog.write"], "shopProductId, articleId, requestKey UUID, expectedFaqHash, 1..6 DE FAQs. Append-only, exact existing family, question-deduplicated and transactionally audited; no publication, price, stock or existing FAQ edits.", (c,i)=>c.productAdmin.appendFaqs(i)),
   op("productAdmin.getVariantReleaseSnapshot", "query", ["catalog.read"], "shopProductId; optional masterArticleId. Returns exact release snapshot/hash.", (c,i)=>c.productAdmin.getVariantReleaseSnapshot(i)),
   op("productAdmin.releaseVariant", "mutation", ["catalog.write","catalog.publish","inventory.write"], "shopProductId, masterArticleId, requestKey UUID, expectedSnapshotHash, selected variant (articleId, composition, price, targetStock, images); optional content. Atomic release.", (c,i)=>c.productAdmin.releaseVariant(i)),
   op("productAdmin.createDraft", "mutation", ["catalog.write"], "Existing strict draft contract: requestKey, shopProductId, composition variants, editorial/SEO/Merchant/FAQs. Hidden, zero-stock draft only.", (c,i)=>c.productAdmin.createDraft(i)),

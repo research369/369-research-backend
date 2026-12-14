@@ -29,6 +29,7 @@ import { createFamilyInput, getFamilyInput, publishFamilyInput,
 import { createProductDraftInput, createProductDraft, readProductDraft, isProductDraftArticle } from "./productDraft.js";
 import { finalizeProductDraftInput, finalizeProductDraft } from "./productDraftFinalization.js";
 import { getVariantReleaseInput, releaseProductVariantInput, readVariantReleaseSnapshot, releaseProductVariant } from "./productVariantRelease.js";
+import { productFaqSnapshotInput, appendProductFaqsInput, readProductFaqSnapshot, appendProductFaqs } from "./productEditorialFaq.js";
 
 // ─────────────────────────────────────────────────────────────
 // HELPERS
@@ -69,6 +70,18 @@ async function writeAuditLog(
 // ─────────────────────────────────────────────────────────────
 
 export const productAdminRouter = router({
+
+  getFaqSnapshot: productManagerProcedure.input(productFaqSnapshotInput).query(async ({ input }) => {
+    const db = await getDb();
+    if (!db) throw new Error("DB nicht verfügbar");
+    return readProductFaqSnapshot(db, input);
+  }),
+
+  appendFaqs: productManagerProcedure.input(appendProductFaqsInput).mutation(async ({ input, ctx }) => {
+    const db = await getDb();
+    if (!db) throw new Error("DB nicht verfügbar");
+    return appendProductFaqs(db, input, ctx.user.username || ctx.user.email || "product_manager");
+  }),
 
   getVariantReleaseSnapshot: productManagerProcedure.input(getVariantReleaseInput).query(async ({ input }) => {
     const db = await getDb();
