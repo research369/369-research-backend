@@ -431,6 +431,7 @@ export const productAdminRouter = router({
   updateTranslation: productManagerProcedure
     .input(z.object({
       shopProductId: z.string(),
+      articleId: z.number().int().positive().optional(),
       lang: z.string().min(2).max(5),
       name: z.string().max(200).optional(),
       description: z.string().optional(),
@@ -443,7 +444,8 @@ export const productAdminRouter = router({
       const article = await db
         .select()
         .from(articles)
-        .where(eq(articles.shopProductId, input.shopProductId))
+        .where(input.articleId === undefined ? eq(articles.shopProductId, input.shopProductId)
+          : and(eq(articles.shopProductId, input.shopProductId), eq(articles.id, input.articleId)))
         .limit(1);
 
       if (!article[0]) throw new Error(`Produkt '${input.shopProductId}' nicht gefunden`);
@@ -451,7 +453,7 @@ export const productAdminRouter = router({
       const existing = await db
         .select()
         .from(articleTranslations)
-        .where(eq(articleTranslations.articleId, article[0].id))
+        .where(and(eq(articleTranslations.articleId, article[0].id), eq(articleTranslations.lang, input.lang)))
         .limit(1);
 
       const patch: Record<string, unknown> = { articleId: article[0].id, lang: input.lang };

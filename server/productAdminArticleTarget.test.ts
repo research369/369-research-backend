@@ -25,7 +25,7 @@ const writes: Array<{ table: string; kind: string; value: Row }> = [];
 let dbCalls = 0;
 const family = "tirzepatide";
 const procedures = ["preview", "updateBasicInfo", "updateSeo", "updateMerchant"] as const;
-const fields: Record<string, string> = { id: "id", shop_product_id: "shopProductId", article_id: "articleId" };
+const fields: Record<string, string> = { id: "id", shop_product_id: "shopProductId", article_id: "articleId", lang: "lang" };
 
 function predicate(condition: SQL) {
   const query = dialect.sqlToQuery(condition);
@@ -222,4 +222,78 @@ test("updateBasicInfo: articleId is a selector, not a patch; exact empty update 
   assertSelection(51); assert.deepEqual(writes, []); assert.deepEqual(snapshot(), before);
   await assert.rejects(caller().updateBasicInfo({ shopProductId: family, articleId: 999 }), /nicht gefunden/);
   assert.deepEqual(writes, []); assert.deepEqual(snapshot(), before);
+});
+
+function seedTranslations() {
+  tables.set("article_translations", [137, 51, 999].flatMap(articleId =>
+    ["de", "en", "fr"].map((lang, index) => ({
+      id: articleId * 10 + index, articleId, lang,
+      name: `Original ${articleId} ${lang}`, shortDescription: `Short ${lang}`,
+      description: { summary: `Original ${lang}` }, seoTitle: `Preserved SEO ${lang}`,
+      seoDescription: `Preserved meta ${lang}`, imageAlt: `Preserved alt ${lang}`,
+    }))));
+}
+for (const articleId of [51, 137]) {
+  for (const lang of ["de", "en", "fr"]) {
+    test(`updateTranslation: exact article ${articleId} and locale ${lang}, never first translation`, async () => {
+      seedTranslations();
+      const before = snapshot();
+      const result = await caller().updateTranslation({ shopProductId: family, articleId, lang, description: "Exact translated description" });
+      assert.deepEqual(result, { success: true, articleId }); assertSelection(articleId);
+      assert.equal(reads[1].sql, '("article_translations"."article_id" = $1 and "article_translations"."lang" = $2)');
+      assert.deepEqual(reads[1].params, [articleId, lang]);
+      for (const [table, original] of before) {
+        if (table === "product_audit_log") continue;
+        for (const row of original) {
+          const actual = rows(table).find(value => value.id === row.id)!;
+          if (table === "article_translations" && row.articleId === articleId && row.lang === lang) {
+            assert.deepEqual(actual, { ...row, description: "Exact translated description" });
+          } else assert.deepEqual(actual, row);
+        }
+      }
+      assert.equal(writes.length, 2);
+      assert.deepEqual(Object.keys(writes[0].value).sort(), ["articleId", "description", "lang"]);
+      const audit = rows("product_audit_log");
+      assert.equal(audit.length, 1); assert.equal(audit[0].articleId, articleId);
+      assert.equal(audit[0].action, "UPDATE_TRANSLATION"); assert.equal(audit[0].fieldName, `lang:${lang}`);
+    });
+  }
+}
+test("updateTranslation: missing locale inserts without changing any existing locale", async () => {
+  seedTranslations(); const before = snapshot();
+  await caller().updateTranslation({ shopProductId: family, articleId: 51, lang: "pl", description: "Polish description" });
+  for (const [table, original] of before) {
+    if (table === "product_audit_log") continue;
+    for (const row of original) assert.deepEqual(rows(table).find(value => value.id === row.id), row);
+  }
+  assert.equal(rows("article_translations").length, 10);
+  assert.equal(writes[0].kind, "insert");
+  assert.deepEqual(writes[0].value, { articleId: 51, lang: "pl", description: "Polish description" });
+});
+test("updateTranslation: wrong family or missing article rejects before write", async () => {
+  seedTranslations(); const before = snapshot();
+  for (const articleId of [999, 404]) {
+    await assert.rejects(caller().updateTranslation({ shopProductId: family, articleId, lang: "en", description: "Denied" }), /nicht gefunden/);
+  }
+  assert.deepEqual(snapshot(), before); assert.deepEqual(writes, []);
+});
+test("updateTranslation: omitted article ID keeps legacy family selection but respects language", async () => {
+  seedTranslations();
+  await caller().updateTranslation({ shopProductId: family, lang: "fr", shortDescription: "French short" });
+  assertSelection();
+  assert.equal(rows("article_translations").find(row => row.articleId === 137 && row.lang === "fr")!.shortDescription, "French short");
+  assert.equal(rows("article_translations").find(row => row.articleId === 137 && row.lang === "de")!.shortDescription, "Short de");
+});
+test("updateTranslation: invalid exact ID rejected before DB", async () => {
+  for (const articleId of [0, -1, 51.5, "51", null, NaN, Infinity]) {
+    await assert.rejects(caller().updateTranslation({ shopProductId: family, articleId, lang: "de", description: "Denied" }), (error: any) => error.code === "BAD_REQUEST");
+  }
+  assert.equal(dbCalls, 0); assert.deepEqual(writes, []);
+});
+test("updateTranslation: authorization unchanged", async () => {
+  for (const role of [null, "packing", "user"]) {
+    await assert.rejects(caller(role).updateTranslation({ shopProductId: family, articleId: 51, lang: "de", description: "Denied" }),
+      (error: any) => error.code === (role === null ? "UNAUTHORIZED" : "FORBIDDEN"));
+  }
+  assert.equal(dbCalls, 0); assert.deepEqual(writes, []);
 });
