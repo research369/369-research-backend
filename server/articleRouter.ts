@@ -13,6 +13,8 @@ import { getPublicSingleBlendComposition } from "./singleBlendComposition.js";
 import { isProductDraftArticle } from "./productDraft.js";
 import { isReadyNasalArticle, nasalDiySetAvailability } from "./nasalSalesPolicy.js";
 import { inspectProductSchema, readFamilyFaqs } from "./productFamily.js";
+import { articleSeo } from "../drizzle/schema.js";
+import { publicDescriptionProjection, publicSeoProjection } from "./publicShopMetadata.js";
 
 type PublicShopVariant = {
   dosage: string;
@@ -936,7 +938,7 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
   // PUBLIC: Get all shop-visible products (Single Source of Truth)
   shopProducts: publicProcedure.query(async () => {
     const db = await getDb();
-    if (!db) return [];
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Public catalog unavailable" });
     const allArticles = await db.select().from(articles)
       .where(and(eq(articles.shopVisible, 1), eq(articles.isActive, 1)))
       .orderBy(asc(articles.sortOrder), asc(articles.name));
@@ -986,7 +988,7 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
           shortDescription: a.shortDescription || null,
           beautyData: a.beautyData || null,
           photoComingSoon: a.photoComingSoon === 1,
-          description: a.description || null,
+          description: publicDescriptionProjection(a.description),
           stock: 0,
           inStock: false,
           variants: [] as any[],
@@ -1020,7 +1022,7 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
     .input(z.object({ shopProductId: z.string() }))
     .query(async ({ input }) => {
       const db = await getDb();
-      if (!db) return null;
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Public catalog unavailable" });
       const allArticles = await db.select().from(articles)
         .where(eq(articles.shopProductId, input.shopProductId));
       const visible = allArticles.filter(a => a.shopVisible === 1 && a.isActive === 1 && !isReadyNasalArticle(a));
@@ -1041,7 +1043,7 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
         id: first.shopProductId,
         shopProductId: first.shopProductId,
         name: first.name.replace(/\s*\(?\d+(?:\.\d+)?\s*(?:mg|IU|ml|mcg|iu)\)?\s*$/i, '').trim(),
-        description: first.description,
+        description: publicDescriptionProjection(first.description),
         sellingPrice: first.sellingPrice ? parseFloat(first.sellingPrice) : 0,
         price: variants.length > 0 ? variants[0].price : (first.sellingPrice ? parseFloat(first.sellingPrice) : 0),
         salePrice: first.salePrice ? parseFloat(first.salePrice) : null,
@@ -1075,17 +1077,22 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
     .input(z.object({ shopProductId: z.string() }))
     .query(async ({ input }) => {
       const db = await getDb();
-      if (!db) return { translations: [], faqs: [] };
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Public catalog unavailable" });
 
-      // Alle article_ids für dieses shopProductId holen
-      const arts = await db.select({ id: articles.id, shopVisible: articles.shopVisible, isActive: articles.isActive, variants: articles.variants })
+      // The exact same public visibility gate as shopArticle. Archived/hidden rows
+      // are not a source of published translations, FAQs or SEO metadata.
+      const candidates = await db.select()
         .from(articles)
         .where(eq(articles.shopProductId, input.shopProductId));
+      const arts = candidates.filter(a => a.shopVisible === 1 && a.isActive === 1 && !isReadyNasalArticle(a));
       if (arts.length === 0) return { translations: [], faqs: [] };
 
       // Do not merge archived/draft content into a newly finalized family.
       const metadataSelection = publicMetadataSelection(arts);
       const articleIds = metadataSelection.articleIds;
+      const [seo] = await db.select({ seoTitle: articleSeo.seoTitle, seoDescription: articleSeo.seoDescription,
+        ogImage: articleSeo.ogImage, robots: articleSeo.robots, schemaEnabled: articleSeo.schemaEnabled, faqEnabled: articleSeo.faqEnabled })
+        .from(articleSeo).where(inArray(articleSeo.articleId, articleIds)).orderBy(asc(articleSeo.articleId), asc(articleSeo.id));
 
       // Translations für alle Varianten laden
       // Verwende getPool() für Raw-SQL um Drizzle inArray()-Probleme mit mehreren IDs zu umgehen
@@ -1132,17 +1139,15 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       }
 
       // FAQs für alle Varianten laden
-      const faqsResult = metadataSelection.finalized
-        ? { rows: (await readFamilyFaqs(db, await inspectProductSchema(db), articleIds)).filter(f => f.isVisible === 1).map(f => ({
+      const faqSchema = await inspectProductSchema(db);
+      const faqFlags = pool && faqSchema.columns.article_faq.has("schema_enabled")
+        ? (await pool.query<{ id: number; schema_enabled: number | null }>(
+          `SELECT id, schema_enabled FROM article_faq WHERE article_id = ANY($1)`, [articleIds])).rows : [];
+      const flagsById = new Map(faqFlags.map(f => [f.id, f.schema_enabled]));
+      const faqsResult = { rows: (await readFamilyFaqs(db, faqSchema, articleIds)).filter(f => f.isVisible === 1).map(f => ({
           id: f.id, article_id: f.articleId, lang: f.lang, question: f.question, answer: f.answer,
           sort_order: f.sortOrder, is_visible: f.isVisible, created_at: f.createdAt, updated_at: f.updatedAt,
-        })) }
-        : pool
-        ? await pool.query(
-            `SELECT * FROM article_faq WHERE article_id = ANY($1) AND active = 1`,
-            [articleIds]
-          )
-        : { rows: [] };
+        })) };
       const allFaqs = faqsResult.rows as Array<{
         id: number; article_id: number; lang: string; question: string;
         answer: string; sort_order: number | null; is_visible: number;
@@ -1150,13 +1155,14 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       }>;
 
       return {
+        seo: publicSeoProjection(seo),
         translations: Array.from(byLang.values()).map(t => ({
           id: (t as unknown as { id: number }).id,
           articleId: (t as unknown as { article_id: number }).article_id,
           lang: t.lang,
           title: (t as unknown as { name: string | null }).name,
           shortDescription: null,
-          description: t.description,
+          description: publicDescriptionProjection(t.description),
           metaTitle: (t as unknown as { seo_title: string | null }).seo_title,
           metaDescription: (t as unknown as { seo_description: string | null }).seo_description,
           keywords: (t as unknown as { keywords: string | null }).keywords,
@@ -1172,6 +1178,7 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
           answer: f.answer,
           sortOrder: f.sort_order,
           isVisible: 1,
+          schemaEnabled: flagsById.get(f.id) === 0 ? 0 : 1,
         })),
       };
     }),
