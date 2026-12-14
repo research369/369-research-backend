@@ -49,3 +49,17 @@ test('legacy embedded FAQs retain public text only and respect hidden flags',()=
  const result=normalize(exports.publicDescriptionProjection({faqs:[{question:'What is HMG?',answer:'Existing public answer.',lang:'de',operatorNotes:'PRIVATE'},{question:'Hidden?',answer:'Hidden answer.',isVisible:0},{question:'Private?',answer:{token:'PRIVATE'}}],faq:[{question:'Legacy?',answer:'Public legacy answer.',draftMeta:'PRIVATE'}]}));
  assert.deepEqual(result,{faqs:[{question:'What is HMG?',answer:'Existing public answer.',lang:'de'}],faq:[{question:'Legacy?',answer:'Public legacy answer.'}]});assert.doesNotMatch(JSON.stringify(result),/PRIVATE/);
 });
+
+test('JSON text from existing translation API is projected exactly like a native object',()=>{
+ const input={summary:'Cosmetic mask set',wirkung:'External cosmetic care',risiko:'Follow original packaging',kurzfazit:'Five masks',quellen:['Verified source'],operatorNotes:'PRIVATE',draftMeta:{token:'PRIVATE'},eigenschaften:{form:'Cosmetic',operatorNotes:'PRIVATE'},faqs:[{question:'Public question?',answer:'Public answer',operatorNotes:'PRIVATE'}]};
+ const serialized=JSON.stringify(input);const result=normalize(exports.publicDescriptionProjection(serialized));
+ assert.deepEqual(result,normalize(exports.publicDescriptionProjection(input)));assert.equal(serialized,JSON.stringify(input));
+ assert.doesNotMatch(JSON.stringify(result),/PRIVATE|operatorNotes|draftMeta/);assert.equal(result.summary,'Cosmetic mask set');
+});
+test('JSON text projection rejects malformed, scalar, array and multiply encoded descriptions',()=>{
+ for(const value of ['not JSON','null','42','true','["Untrusted"]','"Plain scalar"',JSON.stringify(JSON.stringify({summary:'Double encoded'}))]) assert.equal(exports.publicDescriptionProjection(value),null);
+});
+test('serialized descriptions retain public legacy FAQ rules without exposing nested admin data',()=>{
+ const result=normalize(exports.publicDescriptionProjection(JSON.stringify({faq:[{question:'Visible?',answer:'Visible answer'},{question:'Hidden?',answer:'Hidden answer',active:false}],compositionVariants:[{label:'5 mg',operatorNotes:'PRIVATE',draftMeta:{token:'PRIVATE'}}],arbitrary:{summary:'PRIVATE'}})));
+ assert.deepEqual(result,{faq:[{question:'Visible?',answer:'Visible answer'}],compositionVariants:[{label:'5 mg'}]});assert.doesNotMatch(JSON.stringify(result),/PRIVATE|Hidden/);
+});

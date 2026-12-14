@@ -3,6 +3,11 @@ const DESCRIPTION_KEYS = ['summary', 'research', 'forschung', 'disclaimer', 'hig
 // Only named public specification text, never arbitrary nested object values.
 const PROPERTY_KEYS = ['form', 'menge', 'lagerung', 'reinheit', 'haltbarkeit', 'molekulargewicht', 'cas', 'sequenz', 'gesamtgehalt', 'referenzhinweis', 'inhalt', 'blend_typ', 'summenformel', 'menge_pro_einheit', 'gehalt_pro_einheit', 'substanz', 'aktivitaet', 'zusammensetzung', 'gesamtmasse', 'blend', 'lyophilisation', 'reinheit_hinweis', 'hinweis', 'massenverhältnis', 'gesamtvolumen', 'konzentration', 'loesungsmittel', 'chargennachweis', 'loesungsmittelanteile', 'ipamorelin_cas_referenz', 'ipamorelin_referenzmasse', 'tesamorelin_cas_referenz', 'tesamorelin_referenzmasse'] as const;
 export function publicDescriptionProjection(value: unknown): Record<string, unknown> | null {
+  // Existing productAdmin accepts JSON text; JSONB can therefore contain a
+  // serialized object. Decode once, then apply the same strict public allowlist.
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value); } catch { return null; }
+  }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const source = value as Record<string, unknown>;
   const result: Record<string, unknown> = {};
