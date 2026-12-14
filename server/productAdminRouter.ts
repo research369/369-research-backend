@@ -150,7 +150,7 @@ export const productAdminRouter = router({
   // ─── 1. PREVIEW ────────────────────────────────────────────
   /** Vollständige Produktdaten für Preview (kein Schreiben) */
   preview: productManagerProcedure
-    .input(z.object({ shopProductId: z.string() }))
+    .input(z.object({ shopProductId: z.string(), articleId: z.number().int().positive().optional() }))
     .query(async ({ input }) => {
       const db = await getDb();
       if (!db) throw new Error("DB nicht verfügbar");
@@ -158,7 +158,8 @@ export const productAdminRouter = router({
       const article = await db
         .select()
         .from(articles)
-        .where(eq(articles.shopProductId, input.shopProductId))
+        .where(input.articleId === undefined ? eq(articles.shopProductId, input.shopProductId)
+          : and(eq(articles.shopProductId, input.shopProductId), eq(articles.id, input.articleId)))
         .limit(1);
 
       if (!article[0]) throw new Error(`Produkt '${input.shopProductId}' nicht gefunden`);
@@ -193,6 +194,7 @@ export const productAdminRouter = router({
   updateBasicInfo: productManagerProcedure
     .input(z.object({
       shopProductId: z.string(),
+      articleId: z.number().int().positive().optional(),
       name: z.string().min(1).max(200).optional(),
       description: z.string().optional(),
       shortDescription: z.string().max(500).optional(),
@@ -209,13 +211,14 @@ export const productAdminRouter = router({
       const existing = await db
         .select()
         .from(articles)
-        .where(eq(articles.shopProductId, input.shopProductId))
+        .where(input.articleId === undefined ? eq(articles.shopProductId, input.shopProductId)
+          : and(eq(articles.shopProductId, input.shopProductId), eq(articles.id, input.articleId)))
         .limit(1);
 
       if (!existing[0]) throw new Error(`Produkt '${input.shopProductId}' nicht gefunden`);
 
       const old = existing[0];
-      const { shopProductId, ...updates } = input;
+      const { shopProductId, articleId, ...updates } = input;
 
       // Nur definierte Felder aktualisieren
       const patch: Record<string, unknown> = {};
@@ -305,6 +308,7 @@ export const productAdminRouter = router({
   updateSeo: productManagerProcedure
     .input(z.object({
       shopProductId: z.string(),
+      articleId: z.number().int().positive().optional(),
       lang: z.string().default("de"),
       slug: z.string().max(200).optional(),
       seoTitle: z.string().max(70).optional(),
@@ -321,7 +325,8 @@ export const productAdminRouter = router({
       const article = await db
         .select()
         .from(articles)
-        .where(eq(articles.shopProductId, input.shopProductId))
+        .where(input.articleId === undefined ? eq(articles.shopProductId, input.shopProductId)
+          : and(eq(articles.shopProductId, input.shopProductId), eq(articles.id, input.articleId)))
         .limit(1);
 
       if (!article[0]) throw new Error(`Produkt '${input.shopProductId}' nicht gefunden`);
@@ -364,6 +369,7 @@ export const productAdminRouter = router({
   updateMerchant: productManagerProcedure
     .input(z.object({
       shopProductId: z.string(),
+      articleId: z.number().int().positive().optional(),
       lang: z.string().default("de"),
       merchantTitle: z.string().max(150).optional(),
       merchantDescription: z.string().max(5000).optional(),
@@ -381,7 +387,8 @@ export const productAdminRouter = router({
       const article = await db
         .select()
         .from(articles)
-        .where(eq(articles.shopProductId, input.shopProductId))
+        .where(input.articleId === undefined ? eq(articles.shopProductId, input.shopProductId)
+          : and(eq(articles.shopProductId, input.shopProductId), eq(articles.id, input.articleId)))
         .limit(1);
 
       if (!article[0]) throw new Error(`Produkt '${input.shopProductId}' nicht gefunden`);
