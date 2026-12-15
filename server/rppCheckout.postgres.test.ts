@@ -29,7 +29,7 @@ test('real checkout automatically binds the customer, stacks promo, preserves re
   await pool.query("CREATE SEQUENCE test_rpp_customer_seq START 1210; CREATE FUNCTION next_customer_number() RETURNS text LANGUAGE sql AS $$ SELECT nextval('test_rpp_customer_seq')::text $$; CREATE SEQUENCE test_rpp_order_seq; CREATE FUNCTION next_order_id() RETURNS text LANGUAGE sql AS $$ SELECT 'TEST-RPP-'||nextval('test_rpp_order_seq')::text $$;");
   await ensureRppReferralSchema();await ensurePriorityOrderIntegritySchema();await ensureAddressValidationSchema();await ensureCustomerIntegritySchema();
   await pool.query("INSERT INTO shop_settings(key,value) VALUES('address_validation_enabled','false'),('global_automatic_discount',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",[JSON.stringify({...defaultGlobalAutomaticDiscountConfig,enabled:false})]);
-  await pool.query("INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category,is_active) VALUES('RPP-STACK-SYNTHETIC','Synthetic Research Accessory',100,'rpp-stack-synthetic',1,300,'Zubehör',1)");
+  await pool.query("INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category,is_active) VALUES('RPP-STACK-SYNTHETIC-10mg','Synthetic Research Product (10 mg)',100,'rpp-stack-synthetic',1,300,'Peptide',1)");
   await pool.query("INSERT INTO promo_codes(code,discount_type,percentage,fixed_amount,is_active,current_uses,max_uses,min_order) VALUES('SYNTH15','percent',15,0,1,0,0,0),('SYNTH-EXPIRED','percent',15,0,1,0,0,0)");
   await pool.query("UPDATE promo_codes SET valid_until=NOW()-interval '2 days' WHERE code='SYNTH-EXPIRED'");
   const partner='11111111-1111-4111-8111-111111111111',other='22222222-2222-4222-8222-222222222222';
@@ -37,7 +37,7 @@ test('real checkout automatically binds the customer, stacks promo, preserves re
   await pool.query("INSERT INTO rpp_partner_codes(partner_contact_id,code,route_key) VALUES($1,$2,'369-research'),($3,$4,'369-research')",[partner,code,other,otherCode]);
   const make=(key:string)=>({checkoutIdempotencyKey:key.repeat(64),orderSource:'shop' as const,storeKey:'369research' as const,
    customer:{firstName:'Synthetic',lastName:'Research',email:'rpp-checkout@example.invalid',phone:'+491234567898',street:'Teststrasse',houseNumber:'1',zip:'10115',city:'Berlin',country:'DE'},
-   items:[{shopProductId:'rpp-stack-synthetic',name:'Untrusted browser title',type:'accessory',quantity:1,price:1}],
+   items:[{shopProductId:'rpp-stack-synthetic',name:'Synthetic Research Product',type:'peptide',dosage:'10 mg',variant:'10 mg',quantity:1,price:1}],
    subtotal:1,discount:999,discountCode:'SYNTH15',rppReferralCode:code,shipping:0,shippingCountry:'de',total:1,paymentMethod:'SEPA' as const,date:'2026-12-15'});
   const ctx={req:{headers:{}},res:{},user:null} as any;
   const caller=orderRouter.createCaller(ctx),preview=orderRouter.createCaller({...ctx,operationsPreview:{}});
@@ -68,7 +68,7 @@ test('real checkout automatically binds the customer, stacks promo, preserves re
    await pool.query("UPDATE orders SET status='bezahlt',paid_at=NOW() WHERE order_id=$1",[id]);
    assert.equal((await pool.query('SELECT partner_contact_id::text partner FROM rpp_order_events WHERE order_id=$1 ORDER BY event_id DESC LIMIT 1',[id])).rows[0].partner,partner);
   }
-  assert.equal((await pool.query("SELECT stock FROM articles WHERE sku='RPP-STACK-SYNTHETIC'")).rows[0].stock,97);
+  assert.equal((await pool.query("SELECT stock FROM articles WHERE sku='RPP-STACK-SYNTHETIC-10mg'")).rows[0].stock,97);
   // Compatibility: a fresh buyer using the old single-code input still gets 10%.
   const legacy:any=await withReadOnlyDatabase(()=>preview.create({...make('d'),customer:{...make('d').customer,email:'legacy-rpp@example.invalid',phone:'+491234567899'},rppReferralCode:null,discountCode:code}));
   assert.equal(legacy.operationsPreview.discount,30);assert.equal(legacy.operationsPreview.total,278);
