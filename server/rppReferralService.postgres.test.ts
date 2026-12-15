@@ -8,6 +8,7 @@ import {
   RPP_EVENT_FEED_AUDIENCE,
   RPP_REFERRAL_SYNC_AUDIENCE,
   assertRppNewCustomerPreflight,
+  readRppCheckoutEligibility,
   bindRppReferralInTransaction,
   readRppOrderEvents,
   resolveRppPublicPromo,
@@ -123,6 +124,7 @@ test("first order binds permanently, emits idempotent cursor events and refuses 
   );
   const referral = await resolveRppReferralCode(db as any, codeA);
   assert.equal(referral?.partnerContactId, partnerA);
+  assert.equal(await readRppCheckoutEligibility(db as any,null),"new");
   await db.transaction(async tx => bindRppReferralInTransaction(tx as any, {
     customerId: customer.id, orderId: "369-RPP-1", referral: referral!,
   }));
@@ -136,6 +138,7 @@ test("first order binds permanently, emits idempotent cursor events and refuses 
   assert.equal(feed.events.length, 2);
   assert.equal(feed.events[0].partnerContactId, partnerA);
   assert.equal(feed.nextCursor, feed.events[1].eventId);
+  assert.equal(await readRppCheckoutEligibility(db as any,customer.id),"assigned");
   await assert.rejects(assertRppNewCustomerPreflight(db as any, customer.id), /RPP_ZUORDNUNG_BESTEHT/);
   const other = await resolveRppReferralCode(db as any, codeB);
   await assert.rejects(db.transaction(async tx => bindRppReferralInTransaction(tx as any, {

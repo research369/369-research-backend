@@ -193,7 +193,7 @@ test("direct KWK redemption also rejects a restricted wallet owner before any fi
 
 test("canonical checkout and all its previews run the restriction before code lookup or any order transaction", () => {
   const source = readFileSync(new URL("./orderRouter.ts", import.meta.url), "utf8");
-  const guard = source.indexOf("await assertCustomerPartnerBenefitsAllowed(input)");
+  const guard = source.indexOf("await assertCustomerPartnerBenefitsAllowed(");
   assert(guard > 0);
   for (const marker of ["await resolveActivePartnerCode(input.partnerCode)", "await checkCustomerCreationMaintenance", "if(ctx.operationsPreview){", "await db.transaction("]) {
     assert(guard < source.indexOf(marker), marker);
