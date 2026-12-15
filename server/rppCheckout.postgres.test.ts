@@ -7,6 +7,7 @@ import {orderRouter} from './orderRouter.js';
 import {ensureRppReferralSchema} from './rppReferralSchema.js';
 import {ensurePriorityOrderIntegritySchema} from './priorityOrderIntegrity.js';
 import {ensureAddressValidationSchema} from './addressValidationSchema.js';
+import {ensureCustomerIntegritySchema} from './customerIntegritySchema.js';
 import {defaultGlobalAutomaticDiscountConfig} from './globalAutomaticDiscountConfig.js';
 import {calculateCommissionBase} from './partnerCreditService.js';
 
@@ -25,7 +26,8 @@ test('real checkout automatically binds the customer, stacks promo, preserves re
   return originalConnect.apply(this,args as any);
  } as any;
  try {
-  await ensureRppReferralSchema();await ensurePriorityOrderIntegritySchema();await ensureAddressValidationSchema();
+  await pool.query("CREATE SEQUENCE test_rpp_customer_seq START 1210; CREATE FUNCTION next_customer_number() RETURNS text LANGUAGE sql AS $$ SELECT nextval('test_rpp_customer_seq')::text $$; CREATE SEQUENCE test_rpp_order_seq; CREATE FUNCTION next_order_id() RETURNS text LANGUAGE sql AS $$ SELECT 'TEST-RPP-'||nextval('test_rpp_order_seq')::text $$;");
+  await ensureRppReferralSchema();await ensurePriorityOrderIntegritySchema();await ensureAddressValidationSchema();await ensureCustomerIntegritySchema();
   await pool.query("INSERT INTO shop_settings(key,value) VALUES('address_validation_enabled','false'),('global_automatic_discount',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",[JSON.stringify({...defaultGlobalAutomaticDiscountConfig,enabled:false})]);
   await pool.query("INSERT INTO articles(sku,name,stock,shop_product_id,shop_visible,selling_price,category,is_active) VALUES('RPP-STACK-SYNTHETIC','Synthetic Research Accessory',100,'rpp-stack-synthetic',1,300,'Zubehör',1)");
   await pool.query("INSERT INTO promo_codes(code,discount_type,percentage,fixed_amount,is_active,current_uses,max_uses,min_order) VALUES('SYNTH15','percent',15,0,1,0,0,0),('SYNTH-EXPIRED','percent',15,0,1,0,0,0)");
