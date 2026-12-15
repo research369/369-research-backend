@@ -1,3 +1,4 @@
+import { splitRppCheckoutCodes, calculateRppWelcomeDiscount } from './rppCheckout.js';
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
 import { manualPaidReopenPreview } from './manualPaidReopenService.js';
 import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
@@ -16,7 +17,7 @@ import {checkCustomerCreationMaintenance} from './customerCreationMaintenance.js
 import { publicCodeCommissionPreview } from "./partnerCommissionPreview.js";
 import { hasOtherPaidCodeOrder, partnerPaidCodeContactKey } from "./partnerCodeHistory.js";
 import {
-  assertRppNewCustomerPreflight,
+  readRppCheckoutEligibility,
   bindRppReferralInTransaction,
   resolveRppReferralCode,
   type ResolvedRppReferralCode,
@@ -229,6 +230,8 @@ const createOrderSchema = z.object({
   subtotal: z.number(),
   discount: z.number(),
   discountCode: z.string().nullable(),
+  // Dedicated RPP recommendation; discountCode remains the independent promo.
+  rppReferralCode: z.string().trim().min(1).max(64).nullable().optional(),
   // Additiv: erklärt den bereits errechneten Rabatt, verändert ihn nicht.
   discountBreakdown: z.array(discountBreakdownEntrySchema).max(30).optional(),
   shipping: z.number(),
@@ -307,6 +310,22 @@ export const orderRouter = router({
       return publicPeptidpenPreview(result,input.items.map((line,index)=>({reference:line.reference,nativeReference:native.items[index].shopProductId,quantity:line.quantity})));
     });
   }),
+  // Public POST preview for the new shop. It reuses the actual checkout under
+  // database-enforced READ ONLY and exposes monetary/catalog data only.
+  rppCheckoutPreview: publicProcedure.input(createOrderSchema.omit({checkoutIdempotencyKey:true,orderId:true})).mutation(async({input,ctx})=>{
+    if(input.orderSource!=='shop'||input.storeKey!=='369research')throw Error('RPP_SHOP_PREVIEW_ONLY');
+    ctx.res.setHeader?.('Cache-Control','no-store');
+    return withReadOnlyDatabase(async()=>{
+      const result:any=await orderRouter.createCaller({req:ctx.req,res:ctx.res,user:null,operationsPreview:{}}).create(input);
+      const p=result?.operationsPreview;
+      if(!p)throw Error('RPP_PREVIEW_UNAVAILABLE');
+      const cents=(value:number)=>{const n=Math.round(value*100);if(!Number.isFinite(value)||value<0||!Number.isSafeInteger(n))throw Error('RPP_PREVIEW_UNAVAILABLE');return n;};
+      return {v:1 as const,currency:'EUR' as const,subtotalCents:cents(p.subtotal),discountCents:cents(p.discount),shippingCents:cents(p.shipping),totalCents:cents(p.total),
+        rppWelcomeApplied:p.discountBreakdown.some((line:any)=>line.source==='rpp_referral'&&line.amount>0),
+        discountBreakdown:p.discountBreakdown.map((line:any)=>({source:line.source,label:line.label,amountCents:cents(line.amount),...(line.percentage!==undefined?{percentage:line.percentage}:{}),...(line.code?{code:line.code}:{})})),
+        items:p.items.map((line:any)=>({reference:line.shopProductId,name:line.name,quantity:line.quantity,unitPriceCents:cents(line.price)}))};
+    });
+  }),
   // PUBLIC: Create order from checkout (no auth required)
   create: publicProcedure
     .input(createOrderSchema)
@@ -315,8 +334,9 @@ export const orderRouter = router({
       assertNoMixedPartnerOrderInput(input);
       assertManualSaleRole(input.orderSource, ctx.user);
       input.customer = canonicalizeOrderPickupCustomer(input.customer);
-      await assertCustomerPartnerBenefitsAllowed(input);
-      if (ctx.screenshotOrder && (ctx.user?.role !== 'admin' || input.orderSource !== 'wawi_manual' || input.storeKey !== '369research' || input.stockOverride || input.partnerCode || input.partnerNumber || input.kwkCode || input.creditUsed || input.kwkCreditUsed || input.qrAttributionToken || input.sendOrderConfirmation)) throw Error('SCREENSHOT_ORDER_SCOPE');
+      const requestedRppCodes=splitRppCheckoutCodes(input);
+      await assertCustomerPartnerBenefitsAllowed({...input,rppReferralCode:requestedRppCodes.referralCode});
+      if (ctx.screenshotOrder && (ctx.user?.role !== 'admin' || input.orderSource !== 'wawi_manual' || input.storeKey !== '369research' || input.stockOverride || input.partnerCode || input.partnerNumber || input.kwkCode || input.creditUsed || input.kwkCreditUsed || input.qrAttributionToken || input.rppReferralCode || input.sendOrderConfirmation)) throw Error('SCREENSHOT_ORDER_SCOPE');
       const db = await getDb();
       if (!db) throw new Error("Database not available");
       const normalCheckoutKey = input.storeKey === '369research' && !ctx.jarvyOrder ? input.checkoutIdempotencyKey : undefined;
@@ -366,7 +386,7 @@ export const orderRouter = router({
       // Guard before any code validation, wallet redemption, customer/order/stock write.
       // The active campaign wins: a stale code cannot disable it to obtain another benefit.
       assertExclusiveCampaignAllowsBenefits(configuredGlobalDiscount, {
-        discountCode: input.discountCode,
+        discountCode: input.discountCode || requestedRppCodes.referralCode,
         partnerCode: input.partnerCode,
         kwkCode: input.kwkCode,
         creditUsed: input.creditUsed,
@@ -403,29 +423,20 @@ export const orderRouter = router({
         }
       }
 
-      // RPP codes are deliberately separate from Creator, Partner and legacy KWK.
-      // They identify one immutable portal partner and are valid only for a
-      // customer's first non-cancelled 369 Research order. The transaction below
-      // repeats this eligibility check while holding the customer assignment lock.
+      // Referral identity and a general promo are separate server-owned facts.
+      // Legacy callers may still put the RPP code in discountCode.
+      const rppCodes=splitRppCheckoutCodes(input);
       let resolvedRppReferralCode: ResolvedRppReferralCode | null = null;
-      const submittedDiscountCode = input.discountCode?.trim().toUpperCase() || "";
-      if (/^RPP-[A-Z2-7]{4}(?:-[A-Z2-7]{4}){3}$/.test(submittedDiscountCode)) {
-        if (input.partnerCode?.trim() || input.partnerNumber?.trim() || hasKwkRequest || (input.creditUsed || 0) > 0) {
-          throw new Error("RPP_CODE_NICHT_KOMBINIERBAR");
-        }
-        resolvedRppReferralCode = await resolveRppReferralCode(db, submittedDiscountCode);
-        if (!resolvedRppReferralCode) throw new Error("RPP_CODE_UNGUELTIG");
-        if (checkoutCustomerDataChangeResolution?.kind === "conflict"
-          || (checkoutCustomerDataChangeResolution?.kind === "no_unique_match"
-            && checkoutCustomerDataChangeResolution.reason === "ambiguous")) {
-          throw new Error("RPP_KUNDENIDENTITAET_UNGEKLAERT");
-        }
-        await assertRppNewCustomerPreflight(
-          db,
-          checkoutCustomerDataChangeResolution?.kind === "matched"
-            ? checkoutCustomerDataChangeResolution.customer.id : null,
-        );
-        input.discountCode = resolvedRppReferralCode.code;
+      let rppWelcomeEligible=false;
+      if(rppCodes.referralCode) {
+        if(input.storeKey!=='369research')throw Error('RPP_STORE_UNGUELTIG');
+        if(input.partnerCode?.trim()||input.partnerNumber?.trim()||hasKwkRequest||(input.creditUsed||0)>0)throw Error('RPP_CODE_NICHT_KOMBINIERBAR');
+        resolvedRppReferralCode=await resolveRppReferralCode(db,rppCodes.referralCode);
+        if(!resolvedRppReferralCode)throw Error('RPP_CODE_UNGUELTIG');
+        if(checkoutCustomerDataChangeResolution?.kind==='conflict'||(checkoutCustomerDataChangeResolution?.kind==='no_unique_match'&&checkoutCustomerDataChangeResolution.reason==='ambiguous'))throw Error('RPP_KUNDENIDENTITAET_UNGEKLAERT');
+        const existingId=checkoutCustomerDataChangeResolution?.kind==='matched'?checkoutCustomerDataChangeResolution.customer.id:null;
+        rppWelcomeEligible=(await readRppCheckoutEligibility(db,existingId))==='new';
+        input.discountCode=rppCodes.promotionCode;
       }
 
       // A general promo code, including an individual Follow-up code, is also
@@ -433,12 +444,10 @@ export const orderRouter = router({
       // supplied public Creator/Partner code: catalogue/sale price -> automatic
       // shop discount -> promo code -> public partner code. Shipping is never
       // discounted by the partner code. The browser cannot choose a rate.
-      let resolvedPromoCode: PromoDefinition | null = resolvedRppReferralCode
-        ? { discountType: "percent", percentage: 10, fixedAmount: 0, description: "RPP Neukundenrabatt" }
-        : null;
+      let resolvedPromoCode: PromoDefinition | null = null;
       let resolvedPromoCodeRecord: { id: number; code: string; minimumOrder: number } | null = null;
       const normalizedPromotionCode = input.discountCode?.trim().toUpperCase() || "";
-      if (normalizedPromotionCode && !resolvedRppReferralCode) {
+      if (normalizedPromotionCode) {
         if (resolvedPublicPartnerCode && normalizedPromotionCode === resolvedPublicPartnerCode.partnerCode.replace(/\s+/g, "").toUpperCase()) {
           throw new Error("AKTIONSCODE_ENTSPRICHT_PARTNERCODE");
         }
@@ -651,7 +660,7 @@ export const orderRouter = router({
         {
           merchandiseSubtotal: input.subtotal,
           shippingRegion: resolveShippingRegion(input.customer.country),
-          hasPromotionCode: Boolean(resolvedPromoCode),
+          hasPromotionCode: Boolean(resolvedPromoCode || rppWelcomeEligible),
           hasPartnerCreatorCode: Boolean(resolvedPublicPartnerCode || authenticatedPartner),
           hasKwk: hasKwkRequest,
         },
@@ -714,6 +723,7 @@ export const orderRouter = router({
             precedingProductDiscount: automaticGlobalDiscountAmount,
           })
         : 0;
+      const authoritativeRppDiscount=calculateRppWelcomeDiscount({subtotal:input.subtotal,automaticDiscount:automaticGlobalDiscountAmount,promotionDiscount:authoritativePromoDiscount,eligible:rppWelcomeEligible});
       const authoritativePartnerDiscount = resolvedPublicPartnerCode
         ? calculatePublicPartnerCustomerDiscount({
             subtotal: input.subtotal,
@@ -736,7 +746,7 @@ export const orderRouter = router({
           subtotal: input.subtotal,
           shipping: input.shipping,
           automaticGlobalDiscount: automaticGlobalDiscountAmount,
-          promotionDiscount: authoritativePromoDiscount,
+          promotionDiscount: roundMoney(authoritativePromoDiscount + authoritativeRppDiscount),
           partnerDiscount: authoritativePartnerDiscount,
           partnerCreditUsed: authenticatedPartner ? roundMoney(input.creditUsed || 0) : 0,
         });
@@ -961,7 +971,7 @@ export const orderRouter = router({
       const submittedDiscountBreakdown = (input.discountBreakdown || [])
         .filter((entry) => entry.amount > 0
           && shouldKeepClientDiscountBreakdownSource(entry.source, {
-            hasResolvedPromotionCode: Boolean(resolvedPromoCode),
+            hasResolvedPromotionCode: Boolean(resolvedPromoCode || resolvedRppReferralCode),
             hasResolvedPublicPartnerCode: Boolean(resolvedPublicPartnerCode),
             hasAuthenticatedPartnerSelfOrder: Boolean(authenticatedPartner),
           }))
@@ -987,16 +997,15 @@ export const orderRouter = router({
         });
         if (authoritativePromoDiscount > 0) {
           submittedDiscountBreakdown.push({
-            source: resolvedRppReferralCode ? "rpp_referral" as const : "promotion_code" as const,
-            label: resolvedRppReferralCode
-              ? `RPP Neukundenrabatt: ${resolvedRppReferralCode.code}`
-              : `Aktionscode: ${resolvedPromoCodeRecord?.code || normalizedPromotionCode}`,
+            source: "promotion_code" as const,
+            label: `Aktionscode: ${resolvedPromoCodeRecord?.code || normalizedPromotionCode}`,
             amount: authoritativePromoDiscount,
             percentage: resolvedPromoCode.discountType === "percent" ? resolvedPromoCode.percentage : undefined,
             code: resolvedPromoCodeRecord?.code || normalizedPromotionCode,
           });
         }
       }
+      if(resolvedRppReferralCode && authoritativeRppDiscount>0) submittedDiscountBreakdown.push({source:'rpp_referral' as const,label:`RPP Neukundenrabatt: ${resolvedRppReferralCode.code}`,amount:authoritativeRppDiscount,percentage:10,code:resolvedRppReferralCode.code});
       const authoritativePartnerDiscountForBreakdown = roundMoney(input.partnerDiscount || 0);
       if ((resolvedPublicPartnerCode || authenticatedPartner) && authoritativePartnerDiscountForBreakdown > 0) {
         const isCreatorSelfOrder = Boolean(authenticatedPartner && authenticatedSelfOrderProgram?.key === "creator");
@@ -2057,7 +2066,7 @@ export const orderRouter = router({
       if (customerId) {
         await db.update(orders).set({ customerId }).where(eq(orders.orderId, orderId));
       }
-      if (resolvedRppReferralCode) {
+      if (resolvedRppReferralCode && rppWelcomeEligible) {
         if (!customerId) throw new Error("RPP_KUNDENZUORDNUNG_FEHLT");
         await bindRppReferralInTransaction(db, {
           customerId,

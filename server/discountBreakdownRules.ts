@@ -18,7 +18,7 @@ export function shouldKeepClientDiscountBreakdownSource(
   source: string,
   context: ClientDiscountBreakdownContext,
 ): boolean {
-  if (source === "automatic_global_percent") return false;
+  if (source === "automatic_global_percent" || source === "rpp_referral") return false;
 
   if (source === "promotion_code") {
     return !context.hasResolvedPromotionCode && !context.hasResolvedPublicPartnerCode;

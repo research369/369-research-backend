@@ -153,6 +153,21 @@ export async function resolveRppPublicPromo(db: Executor, rawCode: string): Prom
   };
 }
 
+/** Existing assignments are authoritative, including when another code is presented.
+ * This read does not bind or overwrite a customer; new bindings are rechecked in
+ * the order transaction by bindRppReferralInTransaction.
+ */
+export async function readRppCheckoutEligibility(db: Executor, customerId:number|null):Promise<'new'|'assigned'> {
+  if(customerId===null)return 'new';
+  if(!Number.isSafeInteger(customerId)||customerId<=0)throw Error('RPP_KUNDENIDENTITAET_UNGEKLAERT');
+  const rows=resultRows(await db.execute(sql`SELECT
+    EXISTS(SELECT 1 FROM rpp_customer_referrals WHERE store_key='369research' AND customer_id=${customerId}) AS assigned,
+    EXISTS(SELECT 1 FROM orders WHERE store_key='369research' AND customer_id=${customerId} AND status::text<>'storniert' AND cancelled_at IS NULL) AS ordered`));
+  if(rows[0]?.assigned===true)return 'assigned';
+  if(rows[0]?.ordered===true)throw Error('RPP_NEUKUNDENRABATT_NICHT_VERFUEGBAR');
+  return 'new';
+}
+
 export async function assertRppNewCustomerPreflight(
   db: Executor,
   customerId: number | null,

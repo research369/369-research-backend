@@ -285,7 +285,13 @@ test("partial CARTENDON-shaped 20 mg at61/15 leaves 48 mg row EXACTLY unchanged 
   assert.equal(shop.variants.length, 1); assert.equal(shop.variants[0].sku, input.variants[0].sku); assert.equal(shop.variants[0].price, 61);
   assert.equal(shop.variants[0].stock, 15); assert.equal(shop.variants[0].image, input.variants[0].imageUrl); assert.equal(shop.purity, null);
   assert(!JSON.stringify(shop).includes(input.variants[1].sku)); assert(!JSON.stringify(shop).includes(input.variants[1].imageUrl));
-  assert.deepEqual(Object.keys(shop.description.compositionVariants), [input.variants[0].sku]);
+  // The current public projection intentionally exposes a marker, not raw
+  // composition/admin JSON. The stored master must still retain exactly the
+  // released SKU, and the unreleased sibling must never escape publicly.
+  assert.deepEqual(shop.description.compositionVariants, [{}]);
+  const storedMasterDescription = after.articles.find(a => a.id === created.masterArticleId)!.description;
+  const storedComposition = typeof storedMasterDescription === "string" ? JSON.parse(storedMasterDescription) : storedMasterDescription;
+  assert.deepEqual(Object.keys(storedComposition.compositionVariants), [input.variants[0].sku]);
   assert.equal(pricing.resolveAuthoritativeItemPrice(priceItem(input.shopProductId, "20 mg"), family.articles), 61);
   for (const item of [priceItem(input.shopProductId, "48 mg"), priceItem(input.shopProductId, "99 mg"), priceItem(input.variants[1].sku, "48 mg")])
     assert.throws(() => pricing.resolveAuthoritativeItemPrice(item, family.articles));

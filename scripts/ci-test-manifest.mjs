@@ -17,6 +17,7 @@ export const operationsFixtures = [
   'server/operationsSimulation.test.ts','server/operationsDetails.test.ts','server/operationsPartnerCode.test.ts',
   'server/blackFridayCheckout.postgres.test.ts',
   'server/islandPostalCheckout.postgres.test.ts',
+  'server/rppCheckout.postgres.test.ts',
 ];
 for(const file of operationsFixtures) dedicated.set(file,'operations-rehearsal');
 export const allTests = ['server','tests'].flatMap(directory=>readdirSync(directory).filter(name=>name.endsWith('.test.ts')).map(name=>`${directory}/${name}`)).sort();

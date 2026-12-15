@@ -3,6 +3,7 @@ import { getPool } from "./db.js";
 export type PartnerBenefitCustomer = { email?: string | null; phone?: string | null };
 export type PartnerBenefitInput = {
   customer: PartnerBenefitCustomer;
+  rppReferralCode?: string | null;
   partnerCode?: string | null;
   partnerNumber?: string | null;
   creditUsed?: number;
@@ -38,7 +39,7 @@ export async function isCustomerPartnerBenefitBlocked(
 }
 
 export function hasPartnerBenefitAttempt(input: PartnerBenefitInput): boolean {
-  return Boolean(input.partnerCode?.trim() || input.partnerNumber?.trim() || input.kwkCode?.trim()
+  return Boolean(input.rppReferralCode?.trim() || input.partnerCode?.trim() || input.partnerNumber?.trim() || input.kwkCode?.trim()
     || (input.creditUsed || 0) > 0 || (input.partnerDiscount || 0) > 0
     || (input.kwkCreditUsed || 0) > 0 || (input.kwkDiscount || 0) > 0);
 }
