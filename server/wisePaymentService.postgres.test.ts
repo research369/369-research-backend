@@ -827,3 +827,83 @@ test('latest distinct reopen cutoff catches transfer between two manual correcti
  const base=new Date('2026-12-02T02:00:00Z');await pool.query('UPDATE priority_order_actions SET created_at=$1 WHERE order_id=$2 AND action=$3',[new Date(base.getTime()+30_000),'369-11408',audits[0].action]);await pool.query('UPDATE priority_order_actions SET created_at=$1 WHERE order_id=$2 AND action=$3',[new Date(base.getTime()+90_000),'369-11408',audits[1].action]);
  records=[transfer(860,'369-11408',{created:'2026-12-02 02:01:00'})];await s.cycle();assert.equal((await ledger())[0].review_reason,'manual_paid_reopened');assert.equal((await state()).paid_at,null);assert.equal(sends.length,0);
 });
+
+async function activityFixture() {
+ await order();
+ const credit={id:990,cents:7800,created:'2026-12-02T02:01:00.000Z',payer:'Synthetic Owner'};
+ const alerts:string[]=[];
+ let calls=0;
+ const provider:WisePaymentSource={...source,activities:async()=>[credit],transfer:async()=>{calls++;throw Error('wise_auth_denied')}};
+ const s=await activate(createWisePaymentService({source:provider,getPool:async()=>pool,now:()=>new Date(clock),
+   sendReceipt:async r=>{sends.push(r);return {sent:true,resendEmailId:'synthetic'};},
+   activityAlert:async key=>{alerts.push(key)}}));
+ await pool.query("DELETE FROM wise_activity_checks");
+ await pool.query("UPDATE wise_activity_monitor SET started_at='2026-12-02T02:00:00Z', failure_since=NULL,last_alert_at=NULL");
+ return {s,credit,provider,alerts,calls:()=>calls};
+}
+test('activity only: denied detail is visible once, cannot pay by name/amount and can be acknowledged',async()=>{
+ const {s,calls,alerts}=await activityFixture();
+ await s.cycle();await s.cycle();
+ assert.equal(calls(),1);assert.deepEqual(alerts,['review-990']);
+ assert.equal((await s.reviewList()).total,1);
+ const p=await s.reviewPreview({transferId:990,orderId:'369-11408'});
+ assert.equal(p.canConfirm,false);assert.equal(p.review.amountCents,7800);
+ const request={transferId:990,expectedFingerprint:p.fingerprint,idempotencyKey:randomUUID(),reason:'verified externally'};
+ await assert.rejects(s.reviewDecide({...request,action:'confirm',orderId:'369-11408'},'operator'),/WISE_REVIEW_SOURCE/);
+ const plain=await s.reviewPreview({transferId:990});
+ await s.reviewDecide({...request,action:'reject',expectedFingerprint:plain.fingerprint},'operator');
+ records=[transfer(990)];await s.cycle();
+ assert.equal((await s.reviewList()).total,0);assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});
+test('activity missing from list + exact independently verified detail goes through normal payment once',async()=>{
+ const {s,provider,alerts}=await activityFixture();
+ provider.transfer=async id=>transfer(id);
+ await s.cycle();await s.cycle();records=[transfer(990)];await s.cycle();
+ const [row]=await ledger();assert.equal(row.decision,'applied');assert.equal(row.evidence.initialWiseActivity.id,990);
+ assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,1);assert.equal(alerts.length,0);
+});
+test('activity recovered in regular feed upgrades after denial, never double books a manual paid order',async()=>{
+ const {s}=await activityFixture();await s.cycle();
+ await db.transaction((tx:any)=>transitionOrderStatusInTransaction(tx,{orderId:'369-11408',status:'bezahlt'}));
+ records=[transfer(990)];await s.cycle();await s.cycle();
+ assert.equal((await ledger())[0].decision,'already_paid');assert.equal(sends.length,0);
+});
+test('activity amount conflict cannot pay from a mismatched detail or later list',async()=>{
+ const {s,credit,provider}=await activityFixture();credit.cents=7700;provider.transfer=async id=>transfer(id);
+ await assert.rejects(s.cycle(),/wise_activity_detail_failed/);
+ records=[transfer(990)];await s.cycle();
+ assert.equal((await ledger())[0].decision,'review');assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});
+test('activity outage preserves native payments and receipts, alerts once after five minutes, then recovers',async()=>{
+ const {s,provider,alerts}=await activityFixture();records=[transfer(990)];
+ provider.activities=async()=>{throw Error('wise_activity_incomplete')};
+ await assert.rejects(s.cycle(),/wise_activity_incomplete/);assert.equal(alerts.length,0);
+ clock=new Date(+clock+360000);
+ await assert.rejects(s.cycle());await assert.rejects(s.cycle());assert.equal(alerts.length,1);
+ provider.activities=async()=>[];await s.cycle();assert.equal((await s.status()).lastError,null);
+ assert.equal((await ledger())[0].decision,'applied');assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,1);
+});
+test('already applied, shipped and baseline credits never create a second payment',async()=>{
+ const {s,provider,credit,alerts}=await activityFixture();
+ await pool.query("UPDATE orders SET status='versendet',paid_at=NOW(),shipped_at=NOW()");
+ credit.created='2026-12-01T22:00:00Z';await s.cycle();assert.equal((await ledger()).length,0);
+ credit.created='2026-12-02T02:01:00Z';provider.transfer=async id=>transfer(id);
+ await s.cycle();await s.cycle();assert.equal((await ledger())[0].decision,'already_paid');
+ assert.equal((await state()).status,'versendet');assert.equal(sends.length,0);assert.equal(alerts.length,0);
+});
+test('historical gaps are visible without a rollout notification or payment',async()=>{
+ const {s,alerts}=await activityFixture();
+ await pool.query("UPDATE wise_activity_monitor SET started_at='2026-12-02T02:01:30Z'");
+ await s.cycle();await s.cycle();
+ assert.equal((await s.reviewList()).total,1);assert.equal(alerts.length,0);
+ assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});
+test('a malformed sibling cannot hide an independent credit and marks the scan incomplete',async()=>{
+ const {s,provider,alerts}=await activityFixture();
+ const {listActivityCredits}=await import('./wiseActivity.js');
+ const good={type:'TRANSFER',status:'COMPLETED',primaryAmount:'<positive>+ 78 EUR</positive>',resource:{type:'TRANSFER',id:'990'},createdOn:'2026-12-02T02:01:00Z'};
+ provider.activities=(start,end)=>listActivityCredits(async()=>({activities:[{...good,resource:null},good]}),start,end);
+ await assert.rejects(s.cycle(),/wise_activity_format/);
+ assert.equal((await s.reviewList()).total,1);assert.deepEqual(alerts,['review-990']);
+ assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
+});
