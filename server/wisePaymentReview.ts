@@ -1,3 +1,4 @@
+import { activityGap } from './wiseActivity.js';
 import { createHash } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
@@ -29,7 +30,9 @@ function canonical(v: any): string {
 const hash = (v: any) => createHash('sha256').update(canonical(v)).digest('hex');
 const fail = (code: string): never => { throw Error('WISE_REVIEW_' + code); };
 function item(r: any): WiseReviewItem {
-  return { transferId: Number(r.transfer_id), amountCents: r.amount_cents == null ? null : Number(r.amount_cents), currency: r.currency, reference: typeof r.evidence?.details?.reference === 'string' ? r.evidence.details.reference : '', createdAt: iso(r.transfer_created_at), firstObservedAt: iso(r.first_observed_at)!, reason: r.review_reason ?? '', orderId: r.order_id, decision: r.decision, resolution: r.action ? { action: r.action, orderId: r.chosen_order_id, actor: r.actor_username, decidedAt: iso(r.decided_at)! } : null };
+  const hint = r.evidence?.source==='wise_activity';
+  const display = hint ? 'Wise-Gutschrift · '+(r.evidence.payer || 'Absender unbekannt') : r.evidence?.details?.reference;
+  return { transferId: Number(r.transfer_id), amountCents: r.amount_cents == null ? null : Number(r.amount_cents), currency: r.currency, reference: typeof display==='string' ? display : '', createdAt: iso(r.transfer_created_at), firstObservedAt: iso(r.first_observed_at)!, reason: r.review_reason===activityGap ? 'Wise zeigt den Eingang ohne Transferdetails. Bitte die Bestellnummer im Wise-Beleg prüfen.' : r.review_reason ?? '', orderId: r.order_id, decision: r.decision, resolution: r.action ? { action: r.action, orderId: r.chosen_order_id, actor: r.actor_username, decidedAt: iso(r.decided_at)! } : null };
 }
 function reviewOrder(o: any): WiseReviewOrder { return { orderId: o.orderId, firstName: o.firstName, lastName: o.lastName, email: o.email, totalCents: euroCents(o.total), status: o.status, paidAt: iso(o.paidAt), externalOrderReference: o.externalOrderReference ?? null, orderDate: iso(o.orderDate) }; }
 const openOrder = `status='offen' AND paid_at IS NULL AND shipped_at IS NULL AND delivered_at IS NULL AND cancelled_at IS NULL AND bunq_payment_id IS NULL AND bunq_matched_at IS NULL`;
@@ -108,6 +111,7 @@ export function createWisePaymentReview(options: {
     let blocked: string | null = null;
     if (r.action) blocked='ALREADY_RESOLVED';
     else if (r.decision==='applied') blocked='APPLIED_READ_ONLY';
+    else if (r.evidence?.source==='wise_activity') blocked='SOURCE_INVALID_FULL_REFERENCE';
     else if (t.id !== Number(r.transfer_id)) blocked='TRANSFER_ID_MISMATCH';
     else if (hash(immutable(t)) !== hash(immutable(r.evidence))) blocked='EVIDENCE_CHANGED';
     else if (/evidence_changed/.test(r.review_reason ?? '')) blocked='EVIDENCE_CHANGED';
@@ -131,7 +135,16 @@ export function createWisePaymentReview(options: {
     const preview: WiseReviewPreview = {review:item(r),candidates:all.filter(Boolean).map(reviewOrder),selectedOrder:selected ? reviewOrder(selected) : null,fingerprint,canConfirm:!blocked,blockingReason:blocked ? 'WISE_REVIEW_'+blocked : null};
     return {preview,selected};
   }
-  async function fresh(transferId: number) {
+  async function fresh(transferId: number, row: any) {
+    // An activity alone cannot pay even an explicitly selected order. A fresh
+    // matching snapshot only enables dismissal after an operator review.
+    if (row.review_reason===activityGap && row.evidence?.source==='wise_activity') {
+      const when = new Date(row.evidence.created).getTime();
+      const credits=await options.source.activities?.(new Date(when-60000),new Date(Math.min(+options.now(),when+60000)));
+      const credit=credits?.find(c=>c.id===transferId);
+      if (!credit || hash({...credit,source:'wise_activity'})!==hash(row.evidence)) return fail('EVIDENCE_CHANGED');
+      return {t:row.evidence as WiseTransfer,account:null};
+    }
     if (!Number.isSafeInteger(transferId) || transferId<=0) fail('INPUT_INVALID');
     try { return {t:await options.source.transfer(transferId),account:await options.source.account(S.accountId)}; }
     catch { return fail('SOURCE_UNAVAILABLE'); }
@@ -139,7 +152,7 @@ export function createWisePaymentReview(options: {
   async function reviewPreview(input: {transferId: number; orderId?: string}): Promise<WiseReviewPreview> {
     if (!Number.isSafeInteger(input.transferId) || input.transferId<=0 || (input.orderId!==undefined && (typeof input.orderId!=='string' || !input.orderId.trim() || input.orderId.length>32))) fail('INPUT_INVALID');
     return options.withSession(async client => {
-      const r=await load(client,input.transferId), {t,account}=await fresh(input.transferId);
+      const r=await load(client,input.transferId), {t,account}=await fresh(input.transferId,r);
       return (await build(client,r,t,account,input.orderId)).preview;
     });
   }
@@ -155,7 +168,7 @@ export function createWisePaymentReview(options: {
         return {transferId:input.transferId,action:previous.action,orderId:previous.chosen_order_id,decidedAt:iso(previous.decided_at)!,replayed:true};
       }
       // First-time decisions still fetch fresh evidence before any transaction/order lock.
-      const {t,account}=await fresh(input.transferId);
+      const {t,account}=await fresh(input.transferId,await load(client,input.transferId));
       await client.query('BEGIN');
       try {
         await client.query("SET LOCAL lock_timeout='1000ms'; SET LOCAL statement_timeout='5000ms'; SET LOCAL synchronous_commit=on");

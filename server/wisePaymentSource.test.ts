@@ -54,3 +54,24 @@ test('approved DE receipt exact content; immutable cents, language, HTML escapin
   assert.match(buildPaymentReceiptPresentation({...snapshot,communicationLanguage:'it'}).plainText,/Importo ricevuto: 78,00 €/);
   assert.equal(buildPaymentReceiptPresentation({...snapshot,storeKey:'peps4pets',externalOrderReference:'P4P-TEST'}).profile?.replyTo,'support@369research.eu');
 });
+
+test('activity feed is bounded, follows cursors and only accepts explicit completed EUR credits',async()=>{
+ const credit={type:'TRANSFER',status:'COMPLETED',resource:{type:'TRANSFER',id:'900'},createdOn:'2026-12-01T20:01:02.321Z',title:'<strong>Synthetic</strong>',primaryAmount:'<positive>+ 12 EUR</positive>'};
+ const source=createWisePaymentSource(async()=>'synthetic',async(url,opts)=>{
+  assert.equal(opts?.redirect,'error');
+  const u=new URL(String(url));assert.equal(u.pathname,'/2026Q4/profiles/82107617/activities');
+  if (u.searchParams.get('nextCursor')==='a/b?') return Response.json({cursor:null,activities:[credit,{...credit,resource:{type:'TRANSFER',id:901},primaryAmount:'<positive>+ 1,270.30 EUR</positive>'}]});
+  return Response.json({cursor:'a/b?',activities:[credit,{...credit,type:'BALANCE_CASHBACK'},{...credit,status:'IN_PROGRESS'},{...credit,primaryAmount:'<positive>+ 12 USD</positive>'},{...credit,primaryAmount:'1,500 EUR'}]});
+ });
+ const start=new Date(+at-86400000);
+ assert.deepEqual((await source.activities!(start,at)).map(c=>[c.id,c.cents]),[[900,1200],[901,127030]]);
+ for (const [page,error] of [
+  [{activities:[credit],cursor:'loop'},/wise_activity_incomplete/],
+  [{activities:[{...credit,createdOn:'2027-01-01T00:00:00Z'}]},/wise_activity_range/],
+  [{activities:[credit,{...credit,primaryAmount:'<positive>+ 15 EUR</positive>'}]},/wise_activity_conflict/],
+  [{activities:[{...credit,primaryAmount:'<positive>+ 12,5 EUR</positive>'}]},/wise_activity_format/]
+ ] as const) {
+  const bad=createWisePaymentSource(async()=>'synthetic',async()=>Response.json(page));
+  await assert.rejects(bad.activities!(start,at),error);
+ }
+});

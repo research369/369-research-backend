@@ -1,3 +1,4 @@
+import { activityGap, notifyWiseReviews, recordWiseFailure, sameCredit, scanActivityCredits, sendWiseAlert, type WiseAlert } from './wiseActivity.js';
 import { createWisePaymentReview, type WiseReviewDecideInput, type WiseReviewOrdersInput } from './wisePaymentReview.js';
 export type { WiseReviewItem, WiseReviewOrder, WiseReviewOrdersInput, WiseReviewOrdersResult, WiseReviewPreview, WiseReviewDecision, WiseReviewDecideInput } from './wisePaymentReview.js';
 import { createHash } from 'node:crypto';
@@ -18,7 +19,7 @@ const S = WISE_PAYMENT_SCOPE;
 const LOCK = WISE_PAYMENT_LOCK;
 const MAX_RETAINED_DETAILS = 50;
 const MAX_TASKS = 50;
-const safeErrors = new Set(['wise_token_missing','wise_auth_denied','wise_api_failed','wise_invalid_response','wise_response_too_large','wise_scope_validation_failed','wise_transfer_scope_invalid','wise_pagination_incomplete','wise_list_incomplete','wise_list_inconsistent','wise_filter_not_honored','wise_transfer_identity_invalid','wise_retained_pending_limit','wise_busy','wise_database_unavailable','wise_baseline_incomplete','wise_journal_identity_invalid']);
+const safeErrors = new Set(['wise_activity_check_failed','wise_activity_detail_failed','wise_activity_format','wise_activity_range','wise_activity_incomplete','wise_activity_conflict','wise_alert_failed','wise_alert_unavailable','wise_token_missing','wise_auth_denied','wise_api_failed','wise_invalid_response','wise_response_too_large','wise_scope_validation_failed','wise_transfer_scope_invalid','wise_pagination_incomplete','wise_list_incomplete','wise_list_inconsistent','wise_filter_not_honored','wise_transfer_identity_invalid','wise_retained_pending_limit','wise_busy','wise_database_unavailable','wise_baseline_incomplete','wise_journal_identity_invalid']);
 const errorCode = (error: unknown) => error instanceof Error && safeErrors.has(error.message) ? error.message : 'wise_cycle_failed';
 async function connectBounded(pool: Pool): Promise<PoolClient> {
   let expired = false;
@@ -44,6 +45,7 @@ const warning = 'Only standard EUR transfers to the validated own Wise Balance a
 export function createWisePaymentService(options: {
   getPool: () => Promise<Pool | null>; source: WisePaymentSource; now?: () => Date;
   getReadPool?: () => Promise<Pool | null>;
+  activityAlert?: WiseAlert;
   sendReceipt?: (snapshot: PaymentReceiptSnapshot) => Promise<any>;
 }) {
   const now = options.now ?? (() => new Date());
@@ -57,6 +59,7 @@ export function createWisePaymentService(options: {
       await client.query("SET LOCAL lock_timeout='500ms'; SET LOCAL statement_timeout='5000ms'");
       await client.query(await readFile(new URL('../drizzle/migrations/wise_0041_payment_reconciliation.sql', import.meta.url), 'utf8'));
       await client.query(await readFile(new URL('../drizzle/migrations/wise_0042_manual_review.sql', import.meta.url), 'utf8'));
+      await client.query(await readFile(new URL('../drizzle/migrations/wise_0043_activity_monitor.sql', import.meta.url), 'utf8'));
       await client.query('COMMIT'); installed = true;
     } catch (error) { await client.query('ROLLBACK').catch(() => {}); throw error; }
     finally { client.release(); }
@@ -157,7 +160,10 @@ export function createWisePaymentService(options: {
       // review stays sticky; original evidence, activation and order guards remain.
       const referenceOnlyRetry = existing?.decision === 'review' && existing.review_reason === 'invalid_full_reference'
         && normalizeWiseOrderReference(t.details?.reference) !== null;
-      if (existing && existing.decision !== 'pending' && !referenceOnlyRetry) return;
+      const gap = existing?.decision==='review' && existing.review_reason===activityGap
+        && existing.evidence?.source==='wise_activity';
+      if (existing && existing.decision !== 'pending' && !referenceOnlyRetry && !gap) return;
+      if (gap && (!sameCredit(t,existing.evidence) || !parseWiseCreated(t.created))) return;
       const [baseline] = resultRows(await tx.execute(sql`SELECT * FROM wise_transfer_baseline WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}`));
       const created = parseWiseCreated(t.created);
       let reason = wiseTransferReviewReason(t, account, at);
@@ -173,7 +179,7 @@ export function createWisePaymentService(options: {
       else if (baseline?.pending_at_activation && (parseWiseCreated(baseline.evidence.created)?.getTime() !== created.getTime() || euroCents(baseline.evidence.targetValue) !== euroCents(t.targetValue) || baseline.evidence.targetCurrency !== t.targetCurrency || baseline.evidence.details?.reference !== t.details?.reference || baseline.evidence.targetAccount !== t.targetAccount || baseline.evidence.type !== t.type)) {
         decision = 'review'; reason = 'baseline_pending_evidence_changed';
       }
-      else if (existing && (new Date(existing.transfer_created_at).getTime() !== created.getTime() || existing.amount_cents !== String(euroCents(t.targetValue)) || existing.currency !== t.targetCurrency || existing.evidence.details?.reference !== t.details?.reference)) {
+      else if (existing && !gap && (new Date(existing.transfer_created_at).getTime() !== created.getTime() || existing.amount_cents !== String(euroCents(t.targetValue)) || existing.currency !== t.targetCurrency || existing.evidence.details?.reference !== t.details?.reference)) {
         decision = 'review'; reason = 'pending_transfer_evidence_changed';
       } else if (reason === 'pending_transfer' && await isOldReopenedPendingTransfer(tx,t.details?.reference,created)) {
         decision = 'review'; reason = 'manual_paid_reopened';
@@ -202,8 +208,16 @@ export function createWisePaymentService(options: {
           }
         }
       }
-      const evidence = JSON.stringify(t);
+      // A linked activity was only a hint. Preserve it alongside the first
+      // authoritative transfer in the same transaction as the guarded transition.
+      const evidence = JSON.stringify(gap ? {...t, initialWiseActivity:existing.evidence} : t);
       const hash = createHash('sha256').update(evidence).digest('hex');
+      if (gap) {
+        await tx.execute(sql`UPDATE wise_payment_ledger SET evidence=${evidence}::jsonb,
+          evidence_sha256=${hash},transfer_created_at=${created}
+          WHERE profile_id=${S.profileId} AND balance_id=${S.balanceId} AND transfer_id=${t.id}
+          AND decision='review' AND review_reason=${activityGap}`);
+      }
       const amount = euroCents(t.targetValue);
       await tx.execute(sql`INSERT INTO wise_payment_ledger(profile_id,balance_id,transfer_id,amount_cents,currency,transfer_created_at,first_observed_at,confirmed_observed_at,decision,review_reason,order_id,matched_order_total_cents,receipt_snapshot,evidence,evidence_sha256,latest_evidence,latest_status)
         VALUES(${S.profileId},${S.balanceId},${t.id},${amount},${t.targetCurrency ?? null},${created},${at},${decision === 'applied' ? at : null},${decision},${reason},${orderId},${total},${receipt ? JSON.stringify(receipt) : null}::jsonb,${evidence}::jsonb,${hash},${evidence}::jsonb,${t.status})
@@ -311,10 +325,27 @@ export function createWisePaymentService(options: {
         // Hydrate only the admitted target, once/cycle, before ANY order transaction.
         const account = await options.source.account(S.accountId);
         for (const transfer of map.values()) await observe(client,transfer,account,control.activated_at,at);
+        // Standard transfers commit first. Activity failure cannot undo, block
+        // or duplicate these payments. Never report a partial scan as healthy.
+        if (options.source.activities) {
+          try {
+            try {
+              await scanActivityCredits(client,options.source,at,control.activated_at,WISE_LOOKBACK_DAYS,map,
+                t=>observe(client,t,account,control.activated_at,at));
+            } finally {
+              if (options.activityAlert) await notifyWiseReviews(client,at,options.activityAlert);
+            }
+            await client.query('UPDATE wise_activity_monitor SET failure_since=NULL,last_alert_at=NULL WHERE singleton AND failure_since IS NOT NULL');
+          } catch (e) {
+            if (errorCode(e)==='wise_cycle_failed') throw Error('wise_activity_check_failed');
+            throw e;
+          }
+        }
         await client.query('UPDATE wise_payment_control SET last_success_at=$1,last_error=NULL WHERE singleton=true',[now()]);
         return { enabled:true,scanned:map.size };
       } catch (error) {
         await client.query('UPDATE wise_payment_control SET last_error=$1 WHERE singleton=true',[errorCode(error)]).catch(() => {});
+        await recordWiseFailure(client,now(),options.activityAlert).catch(()=>console.warn('[Wise] operator alert unavailable'));
         throw Error(errorCode(error));
       } finally {
         // A committed payment survives API outages; pending obligations still drain.
@@ -358,7 +389,7 @@ async function getWiseReviewReadPool() {
   }
   return reviewReadPool;
 }
-const service = createWisePaymentService({getPool:getWiseWorkerPool,getReadPool:getWiseReviewReadPool,source:createWisePaymentSource(getWiseApiTokenForWorker)});
+const service = createWisePaymentService({getPool:getWiseWorkerPool,getReadPool:getWiseReviewReadPool,source:createWisePaymentSource(getWiseApiTokenForWorker),activityAlert:sendWiseAlert});
 export const installWisePaymentReconciliation = () => service.install();
 export const setWisePaymentEnabled = (enabled: boolean) => service.setEnabled(enabled);
 export const getWisePaymentStatus = () => service.status();

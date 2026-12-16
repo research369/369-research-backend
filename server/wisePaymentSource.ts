@@ -5,6 +5,7 @@ export const WISE_MAX_PAGES = 10;
 export const WISE_LOOKBACK_DAYS = 14;
 export type WiseTransfer = Record<string, any> & { id: number };
 export interface WisePaymentSource {
+  activities?(start: Date, end: Date): Promise<import('./wiseActivity.js').ActivityCredit[]>;
   validate(): Promise<void>;
   list(start: Date | null, end: Date, pendingOnly?: boolean, budget?: { pages: number }): Promise<WiseTransfer[]>;
   transfer(id: number): Promise<WiseTransfer>;
@@ -77,6 +78,10 @@ export function createWisePaymentSource(getToken: () => Promise<string | null>, 
     try { return JSON.parse(text); } catch { throw Error('wise_invalid_response'); }
   }
   return {
+    async activities(start,end) {
+      const { listActivityCredits } = await import('./wiseActivity.js');
+      return listActivityCredits(get,start,end);
+    },
     async validate() {
       if (!isOwnWiseEuroBalance(await get(`/accounts/${WISE_PAYMENT_SCOPE.accountId}`))) throw Error('wise_scope_validation_failed');
       // An account read alone does not establish transfer-read entitlement.
