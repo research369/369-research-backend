@@ -1,0 +1,35 @@
+name: Widget status mail (disabled candidate)
+on:
+  pull_request:
+    paths:
+      - 'server/widgetStatusMail*'
+      - 'server/orderReadService.ts'
+      - 'server/orderRouter.ts'
+      - 'server/index.ts'
+      - 'scripts/test-widget-statusmail.sh'
+      - '.github/workflows/widget-statusmail.yml'
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      WIDGET_STATUS_MAIL_ENABLED: 'false'
+      DATABASE_URL: ''
+      RAILWAY_DB_URL: ''
+      RESEND_API_KEY: ''
+      DOTENV_CONFIG_PATH: /dev/null
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci --no-audit --no-fund --ignore-scripts
+      - name: Code typecheck (declaration portability baseline tracked separately)
+        run: npx tsc --noEmit --declaration false
+      - name: Install throwaway PostgreSQL 16 binaries
+        run: sudo apt-get update -qq && sudo apt-get install -y postgresql-16 postgresql-client-16
+      - name: Native widget and source-contract tests, no provider credentials
+        run: bash scripts/test-widget-statusmail.sh
