@@ -32,6 +32,12 @@ test('missing destination/sender fails before any activation', () => assert.thro
 test('status definition cannot be guessed', () => assert.throws(() => widgetConfig({WIDGET_STATUS_MAIL_ENABLED:'true',WIDGET_STATUS_MAIL_FROM:config.from,WIDGET_STATUS_MAIL_TO:config.to,WIDGET_STATUS_MAIL_SENDER_VERIFIED:'true'}),/STATUS_DEFINITION/));
 test('detail route cannot be invented', () => assert.throws(() => widgetConfig({WIDGET_STATUS_MAIL_ENABLED:'true',WIDGET_STATUS_MAIL_FROM:config.from,WIDGET_STATUS_MAIL_TO:config.to,WIDGET_STATUS_MAIL_SENDER_VERIFIED:'true',WIDGET_STATUS_MAIL_EXCLUDED_STATUSES:'versendet,storniert'}),/DETAIL_ROUTE/));
 for (const raw of ['versendet', 'storniert', 'offen']) test('mandatory sent/cancelled exclusion cannot be omitted: '+raw, () => assert.throws(() => widgetConfig({WIDGET_STATUS_MAIL_ENABLED:'true',WIDGET_STATUS_MAIL_FROM:config.from,WIDGET_STATUS_MAIL_TO:config.to,WIDGET_STATUS_MAIL_SENDER_VERIFIED:'true',WIDGET_STATUS_MAIL_EXCLUDED_STATUSES:raw}), /STATUS_DEFINITION/));
+test('confirmed closed statuses and existing verified sender configure without a new provider', () => {
+ const c = widgetConfig({WIDGET_STATUS_MAIL_ENABLED:'true',WIDGET_STATUS_MAIL_FROM:'noreply@coreversand.de',WIDGET_STATUS_MAIL_TO:config.to,WIDGET_STATUS_MAIL_SENDER_VERIFIED:'true',WIDGET_STATUS_MAIL_EXCLUDED_STATUSES:'versendet,zugestellt,abgeholt,storniert',WIDGET_STATUS_MAIL_WAWI_ORIGIN:'https://example.org',WIDGET_STATUS_MAIL_ORDER_URL_TEMPLATE:'https://example.org/wawi/orders?orderId={orderId}',WIDGET_STATUS_MAIL_ROUTE_SOURCE_SHA:'a'.repeat(40)})!;
+ assert.equal(c.from,'noreply@coreversand.de'); assert.deepEqual(c.excludedStatuses,['versendet','zugestellt','abgeholt','storniert']);
+ assert.deepEqual((['offen','bezahlt','gepackt','versendet','zugestellt','abgeholt','storniert'] as const).filter(s=>!c.excludedStatuses.includes(s)),['offen','bezahlt','gepackt']);
+ assert.equal(c.orderUrl('369-12345'),'https://example.org/wawi/orders?orderId=369-12345');
+});
 test('initial empty snapshot creates exactly one accepted mail', async () => {
  const m=memory(); let sends=0; const args={config,store:m.store,snapshot:async()=>snapshot(),now,transport:async(input:any)=>{sends++;assert.equal(input.subject,WIDGET_SUBJECT);assert.equal(input.text,'===WIDGET-JSON===\n'+JSON.stringify(snapshot().payload)+'\n===END===');return accepted();}};
  assert.equal(await runWidgetStatusMail(args),'accepted'); assert.equal(await runWidgetStatusMail(args),'unchanged');assert.equal(sends,1);assert.deepEqual(m.counts(),{stages:1,acks:1});
