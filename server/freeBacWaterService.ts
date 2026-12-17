@@ -60,7 +60,7 @@ function findArticleForItem(item: CheckoutOrderItem, catalog: BacEligibilityArti
   return undefined;
 }
 
-function isVialForm(item: CheckoutOrderItem, article: BacEligibilityArticle | undefined): boolean {
+export function isVialForm(item: CheckoutOrderItem, article: BacEligibilityArticle | undefined): boolean {
   if (item.type !== "peptide") return false;
   if (item.isFreeGift || item.isNasalSpray || item.isNasalDiySet || item.isPlugPlay) return false;
   const isBundlePosition = item.variant?.startsWith("Bundle:") === true;
@@ -76,7 +76,7 @@ function isGeneratedFreeBacWater(item: CheckoutOrderItem): boolean {
     && normalise(item.name) === "bac wasser 3ml (gratis)";
 }
 
-function isCampaignExcludedForm(item: CheckoutOrderItem, article: BacEligibilityArticle | undefined): boolean {
+export function isCampaignExcludedForm(item: CheckoutOrderItem, article: BacEligibilityArticle | undefined): boolean {
   const formDescription = [item.name, item.variant, ...articleCategories(article)].join(" ");
   return /nasal|nasenspray|plug\s*[&+]?\s*play|fertigpen|forscherpen|patrone|beautyline|kosmetik|cosmetic|serum|kapsel|tablette/i.test(formDescription);
 }
@@ -129,4 +129,43 @@ export function reconcileFreeBacWaterForShopOrder(
       isFreeGift: true,
     },
   ];
+}
+
+type WaterArticle = { sku: string; shopProductId: string | null; isActive: number };
+
+function waterArticle<T extends WaterArticle>(item: CheckoutOrderItem, catalog: readonly T[]) {
+  const ref = normalise(item.shopProductId);
+  if (!ref || item.type !== "accessory" || item.isNasalDiySet || item.isNasalSpray || item.isPlugPlay) return;
+  const matches = catalog.filter(a => a.isActive === 1 &&
+    (normalise(a.sku) === ref || normalise(a.shopProductId) === ref));
+  if (matches.length !== 1) return;
+  const a = matches[0];
+  if (a.shopProductId === FREE_BAC_WATER_PRODUCT_ID || a.shopProductId === "bac-wasser") return a;
+}
+
+// Older shops sent a zero-price bundle placeholder as a normal accessory.
+// Discard ONLY that placeholder before catalog repricing. Entitlement is
+// rebuilt from qualifying items later; the marker never grants a free unit.
+export function cleanBundleWater<T extends CheckoutOrderItem>(items: T[], catalog: readonly WaterArticle[]): T[] {
+  return items.filter(item => {
+    if (item.variant !== "Gratis im Bundle" || item.price !== 0) return true;
+    return waterArticle(item, catalog)?.shopProductId !== FREE_BAC_WATER_PRODUCT_ID;
+  });
+}
+
+// Preserve the authoritative ID before order_items drops the public product
+// reference. Multipacks require their own physical unit mapping.
+export function paidWaterBinding(item: CheckoutOrderItem, catalog: readonly (WaterArticle & {id: number})[]) {
+  if (item.isFreeGift || !(item.price > 0) || !Number.isSafeInteger(item.quantity) || item.quantity < 1) return;
+  const article = waterArticle(item, catalog);
+  if (!article) return;
+  const volume = article.shopProductId === FREE_BAC_WATER_PRODUCT_ID ? "3ml" : "10ml";
+  const name = normalise(item.name).replaceAll(" ", "");
+  if (name !== "bacwasser" + volume && name !== "bacwasser") return;
+  const dosage = normalise(item.dosage).replaceAll(" ", "");
+  if (dosage && dosage !== volume) return;
+  const variant = normalise(item.variant).replaceAll(" ", "");
+  if (variant && variant !== volume && !(volume === "3ml" && item.variant === "Gratis im Bundle") &&
+      !new RegExp("^1x" + volume + "([–-][0-9]+([,.][0-9]+)?€)?$").test(variant)) return;
+  return { articleId: article.id, units: item.quantity, volume };
 }
