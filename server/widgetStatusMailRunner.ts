@@ -17,7 +17,7 @@ export function widgetConfig(env: NodeJS.ProcessEnv = process.env): WidgetConfig
   const raw = env.WIDGET_STATUS_MAIL_EXCLUDED_STATUSES;
   if (!raw) throw Error('WIDGET_STATUS_DEFINITION_UNCONFIRMED');
   const excludedStatuses = raw.split(',') as WidgetOrderStatus[];
-  if (!excludedStatuses.length || new Set(excludedStatuses).size !== excludedStatuses.length || excludedStatuses.some(s => !WIDGET_STATUSES.includes(s))) throw Error('WIDGET_STATUS_DEFINITION_UNCONFIRMED');
+  if (!excludedStatuses.includes('versendet') || !excludedStatuses.includes('storniert') || new Set(excludedStatuses).size !== excludedStatuses.length || excludedStatuses.some(s => !WIDGET_STATUSES.includes(s))) throw Error('WIDGET_STATUS_DEFINITION_UNCONFIRMED');
   const template = env.WIDGET_STATUS_MAIL_ORDER_URL_TEMPLATE;
   const origin = env.WIDGET_STATUS_MAIL_WAWI_ORIGIN;
   const routeSource = env.WIDGET_STATUS_MAIL_ROUTE_SOURCE_SHA;

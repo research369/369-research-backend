@@ -16,7 +16,7 @@ Der Job liest dieselben Helfer in der vorhandenen `withReadOnlyDatabase`-Transak
 
 Die Datenfelder sind `orderId`, `orderDate`, `firstName`/`lastName`, `total`, `status` sowie `order_items.name` und `order_items.quantity`. Der Job hängt Dosage nicht zusätzlich an den Namen. Bestellbestätigungen werden nicht ausgewertet. Ein fehlender oder inkonsistenter Detailabruf verhindert die gesamte neue Mail; es entsteht keine Teilmail mit erfundenen Positionen.
 
-Reale Statuswerte: `offen`, `bezahlt`, `gepackt`, `versendet`, `zugestellt`, `abgeholt`, `storniert`. `alle` ist nur der vorhandene Listenfilter, kein Bestellstatus. Die Ausschlussmenge wird ausdrücklich konfiguriert und gegen diese Werte geprüft.
+Reale Statuswerte: `offen`, `bezahlt`, `gepackt`, `versendet`, `zugestellt`, `abgeholt`, `storniert`. `alle` ist nur der vorhandene Listenfilter, kein Bestellstatus. Die Ausschlussmenge wird ausdrücklich konfiguriert und gegen diese Werte geprüft. `versendet` und `storniert` müssen in jedem Fall ausgeschlossen sein; eine Fehlkonfiguration kann diesen verbindlichen Auftrag nicht aufweichen. Die Entscheidung zu `zugestellt` und `abgeholt` bleibt offen.
 
 ## Exakter Mailvertrag
 
@@ -78,7 +78,7 @@ Keine Empfänger-, Absender- oder URLwerte werden mit diesem Draft konfiguriert.
 
 ## Prüfungen und Grenzen
 
-Die finale gezielte Suite bestand mit 198 Tests, null Fehlern und null Skips. Davon sind 189 Widgettests und neun bestehende RPP/emailService-Regressionen. Sie enthält Projektion/DST/Datenschutz, Store/Fault-Cleanup, Runner/Disabled/Retry/Concurrency, Main-Sourceguards und eine echte isolierte PostgreSQL-Prüfgruppe. Die native Gruppe belegt gemeinsame list/get-Positionsquelle, kanonische und externe Referenz, Notify erst nach COMMIT, keinen Notify nach ROLLBACK, unveränderlichen Retry über neuen Store, Mehrinstanzenschutz und Empty-Mail nach Abgang der letzten Bestellung.
+Der integrierte Lauf bestand mit 198 Tests. Nach drei zusätzlichen Konfigurationsregressionen bestand der finale schlüsselfreie CI-Harness mit 192 Widgettests; separat bestanden alle neun bestehenden RPP/emailService-Regressionen. Der abschließende Prüfbereich umfasst damit 201 bestandene Tests, null Fehler und null Skips. Sie enthält Projektion/DST/Datenschutz, Store/Fault-Cleanup, Runner/Disabled/Retry/Concurrency, Main-Sourceguards und eine echte isolierte PostgreSQL-Prüfgruppe. Die native Gruppe belegt gemeinsame list/get-Positionsquelle, kanonische und externe Referenz, Notify erst nach COMMIT, keinen Notify nach ROLLBACK, unveränderlichen Retry über neuen Store, Mehrinstanzenschutz und Empty-Mail nach Abgang der letzten Bestellung.
 
 `bash scripts/test-widget-statusmail.sh` startet eine eigene kurzlebige PostgreSQL16-Instanz nur am Unixsocket, führt alle Widgettests mit leerer Provider-/DB-Konfiguration aus und beendet und entfernt den Cluster kontrolliert. PostgreSQL16-Binaries müssen lokal vorhanden sein; bei Bedarf kann `WIDGET_TEST_PG_BIN` gesetzt werden. Das bestehende CI-Manifest erkennt diesen neuen expliziten Fixtureowner. Keine bestehende Fixture wird aus dem Unitrunner entfernt oder umklassifiziert. Die neue dedizierte Workflowdatei führt Code-Typecheck und Harness auf Pull Requests aus; sie besitzt keinen Deployschritt und keine Providersecrets.
 
