@@ -60,7 +60,7 @@ function findArticleForItem(item: CheckoutOrderItem, catalog: BacEligibilityArti
   return undefined;
 }
 
-function isVialForm(item: CheckoutOrderItem, article: BacEligibilityArticle | undefined): boolean {
+export function isVialForm(item: CheckoutOrderItem, article: BacEligibilityArticle | undefined): boolean {
   if (item.type !== "peptide") return false;
   if (item.isFreeGift || item.isNasalSpray || item.isNasalDiySet || item.isPlugPlay) return false;
   const isBundlePosition = item.variant?.startsWith("Bundle:") === true;
@@ -76,7 +76,7 @@ function isGeneratedFreeBacWater(item: CheckoutOrderItem): boolean {
     && normalise(item.name) === "bac wasser 3ml (gratis)";
 }
 
-function isCampaignExcludedForm(item: CheckoutOrderItem, article: BacEligibilityArticle | undefined): boolean {
+export function isCampaignExcludedForm(item: CheckoutOrderItem, article: BacEligibilityArticle | undefined): boolean {
   const formDescription = [item.name, item.variant, ...articleCategories(article)].join(" ");
   return /nasal|nasenspray|plug\s*[&+]?\s*play|fertigpen|forscherpen|patrone|beautyline|kosmetik|cosmetic|serum|kapsel|tablette/i.test(formDescription);
 }

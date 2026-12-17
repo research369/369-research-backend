@@ -5,7 +5,7 @@ import {
   currentPackLabel,
   markPackShipped,
 } from "./packShipment.js";
-import { FREE_BAC_WATER_PRODUCT_ID } from "./freeBacWaterService.js";
+import { FREE_BAC_WATER_PRODUCT_ID, FREE_BAC_WATER_THRESHOLD, isVialForm, isCampaignExcludedForm } from "./freeBacWaterService.js";
 import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
 import { packSourceFingerprint } from "./packLineIdentity.js";
 import { createHash, randomBytes } from "node:crypto";
@@ -84,6 +84,8 @@ async function openOrder(db: PoolClient, actor: Actor, id: string) {
   if (!rows.length) throw new PackError(404, "Packauftrag nicht verfügbar.");
   return rows[0];
 }
+// Only used for scan routing. Keep existing JSON and photo proofs unchanged.
+const checkoutWater = Symbol("checkoutWater");
 const hasPackLabel = `(b.barcode_value=a.sku AND b.symbology='CODE128' OR
    b.article_id IS NULL AND a.is_active=1 AND EXISTS
      (SELECT 1 FROM product_qr_tokens t WHERE t.article_id=a.id AND t.is_active))`;
@@ -115,22 +117,64 @@ export async function packLines(db: PoolClient, id: string, articleId: number | 
       WHERE g.order_id=$1 AND g.reversed_at IS NULL
   ), lines AS (
     SELECT origin,source_id,quantity,concat_ws('/',origin,source_id,i.article_id,version,quantity) AS key,
+      i.article_id, a.category, a.categories, a.is_active, a.shop_product_id,
       CASE WHEN ${hasPackLabel} THEN a.sku END AS sku
       FROM items i LEFT JOIN articles a ON a.id=i.article_id
       LEFT JOIN internal_article_barcodes b ON b.article_id=a.id
-      WHERE ($3::integer IS NULL OR i.article_id=$3)
-  ) SELECT l.*, (SELECT count(*)::int FROM pack_unit_scans s WHERE s.order_id=$1 AND s.line_key=l.key AND s.sku=l.sku) AS scanned
-    FROM lines l ORDER BY origin,source_id,key`,
-    [id, FREE_BAC_WATER_PRODUCT_ID, articleId],
+  ) SELECT l.*, oi.name, oi.variant, oi.quantity AS ordered, oi.price, oi.type,
+       oi.is_plug_play, oi.is_nasal_diy_set, oi.is_nasal_spray,
+       (oi.type='accessory' AND oi.name='BAC Wasser 3ml (GRATIS)' AND oi.variant='3ml'
+         AND oi.price=0 AND l.shop_product_id=$2 AND l.is_active=1
+         AND oi.quantity=l.quantity) AS bac_gift, (SELECT count(*)::int FROM pack_unit_scans s WHERE s.order_id=$1 AND s.line_key=l.key AND s.sku=l.sku) AS scanned
+    FROM lines l LEFT JOIN order_items oi ON l.origin='i' AND oi.id=l.source_id::int
+    ORDER BY l.origin,l.source_id,l.key`,
+    [id, FREE_BAC_WATER_PRODUCT_ID],
   );
-  return rows.map((row) => ({
+  const lines = rows.map((row) => ({
     key: String(row.key),
     origin: String(row.origin),
     sourceId: Number(row.source_id),
     sku: barcode.safeParse(row.sku).success ? String(row.sku) : null,
     quantity: Number(row.quantity),
     scanned: Number(row.scanned),
+    autoIncluded: undefined as number | undefined,
+    [checkoutWater]: row.bac_gift === true,
   }));
+
+  // Use the entire order even for a QR lookup. Never create a scan or consume a
+  // serial for water that comes with the vial. Manual scans overlap that count.
+  const gifts = rows.flatMap((r, i) => r.bac_gift ? [i] : []);
+  if (gifts.length === 1 && lines[gifts[0]].sku) {
+    const gift = lines[gifts[0]];
+    const standard: number[] = [], campaign: number[] = [];
+    const countByItem = new Map<number, number>();
+    for (const l of lines) if (l.origin === "i")
+      countByItem.set(l.sourceId, (countByItem.get(l.sourceId) ?? 0) + 1);
+    rows.forEach((r, i) => {
+      const l = lines[i];
+      if (l.origin !== "i" || !l.sku || r.is_active !== 1 || Number(r.price) <= 0 ||
+          countByItem.get(l.sourceId) !== 1 || l.quantity !== Number(r.ordered)) return;
+      const item = { type: r.type, name: r.name, variant: r.variant, price: Number(r.price),
+        quantity: l.quantity, isPlugPlay: r.is_plug_play, isNasalDiySet: r.is_nasal_diy_set,
+        isNasalSpray: r.is_nasal_spray };
+      if (!isVialForm(item, r) || isCampaignExcludedForm(item, r)) return;
+      campaign.push(i);
+      if (item.price >= FREE_BAC_WATER_THRESHOLD || item.variant?.startsWith("Bundle:"))
+        standard.push(i);
+    });
+    // The promotion may have ended since checkout. Require an exact match to
+    // the stored gift quantity, never apply today's promotion to past orders.
+    const match = [standard, campaign].find(indices =>
+      indices.reduce((sum, i) => sum + lines[i].quantity, 0) === gift.quantity);
+    if (match) {
+      const included = match.reduce((sum, i) => sum + lines[i].scanned, 0);
+      if (included > gift.scanned && included <= gift.quantity) {
+        gift.autoIncluded = included - gift.scanned;
+        gift.scanned = included;
+      }
+    }
+  }
+  return lines.filter((_, i) => articleId === null || rows[i].article_id === articleId);
 }
 export async function recordPackScan(
   db: PoolClient,
@@ -170,7 +214,10 @@ export async function recordPackScan(
     if (used.rows.some(s => s.order_id !== id || lines.some(l => l.key === s.line_key && l.sku === s.sku)))
       throw new PackError(409, "Dieses Einzeletikett wurde bereits gepackt.");
   }
-  const line = lines.find(row => row.sku === sku && row.scanned < row.quantity);
+  // For a shared 3 ml SKU always allocate a physical scan to the separate
+  // position first, even when the checkout gift appears earlier in the list.
+  const available = lines.filter(row => row.sku === sku && row.scanned < row.quantity);
+  const line = available.find(row => !row[checkoutWater]) ?? available[0];
   if (!line)
     throw new PackError(
       409,
@@ -323,10 +370,11 @@ async function detail(
     return {
       recipient,
       photoReady: await hasPackPhoto(db, id, lines),
-      lines: lines.map(({ sku, quantity, scanned }) => ({
+      lines: lines.map(({ sku, quantity, scanned, autoIncluded }) => ({
         sku,
         quantity,
         scanned,
+        autoIncluded,
       })),
     };
   }

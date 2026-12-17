@@ -242,6 +242,58 @@ test(
       await call("/orders/Q1/scan", admin, scanQr("chargelabel"),409);
       assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM pack_unit_scans WHERE batch_id=200 AND order_id='Q1'")).rows[0].n,3);
       assert.equal((await pool.query("SELECT stock FROM articles WHERE id=120")).rows[0].stock,20);
+      // Existing scan, checkout gift and paid water must stay distinct across roles.
+      await pool.query(`
+        UPDATE order_items SET name='Vial',price=70,type='peptide' WHERE id=5;
+        INSERT INTO order_items(id,order_id,name,variant,quantity,price,type)
+          VALUES(6,'Q2','BAC Wasser 3ml (GRATIS)','3ml',1,0,'accessory');
+        INSERT INTO product_qr_tokens(token,article_id,serial_code) VALUES('wateritem',171,'BAC-001');
+      `);
+      const water = (n: number) => ({ sku:'20AB3CD', quantity:1, scanned:n, ...(n ? {autoIncluded:n} : {}) });
+      assert.deepEqual((await call('/orders/Q2', a.secret)).lines[1], water(0));
+      const vial = scanQr('chargelabel');
+      assert.deepEqual((await call('/orders/Q2/scan', a.secret, vial)).lines[1], water(1));
+      assert.deepEqual((await call('/orders/Q2/scan', a.secret, vial)).lines[1], water(1));
+      assert.equal((await call('/orders/Q2', admin)).lines[1].autoIncluded, 1);
+      await call('/orders/Q2/scan', admin, scanQr('wateritem'),409);
+      assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM pack_unit_scans WHERE order_id='Q2'")).rows[0].n,1);
+      await pool.query(`
+        INSERT INTO order_items(id,order_id,name,variant,quantity,article_id,price,type)
+          VALUES(7,'Q2','BAC Wasser 3 ml','Gratis im Bundle',1,171,4,'accessory');
+      `);
+      const mixed = await call('/orders/Q2', a.secret);
+      assert.deepEqual(mixed.lines[1],water(1));
+      assert.equal(mixed.lines[2].scanned,0);
+      assert.equal((await call('/orders/Q2/scan', a.secret,scanQr('wateritem'))).lines[2].scanned,1);
+      // Changing eligibility must remove derived progress without recording a synthetic scan.
+      await pool.query("UPDATE articles SET category='Kapseln / Tabletten' WHERE id=120");
+      assert.deepEqual((await call('/orders/Q2', a.secret)).lines[1], water(0));
+      await pool.query(`
+        UPDATE articles SET category='Vials' WHERE id=120;
+        UPDATE order_items SET quantity=2,variant='Bundle: Test',price=30 WHERE id=5;
+        UPDATE order_items SET quantity=2 WHERE id=6;
+      `);
+      const partial = await call('/orders/Q2/scan', admin, scanQr('chargelabel'));
+      assert.equal(partial.lines[1].scanned,1);
+      assert.equal(partial.lines[1].quantity,2);
+      assert.equal((await call('/orders/Q2/scan', a.secret, scanQr('chargelabel'))).lines[1].autoIncluded,2);
+      await pool.query("UPDATE order_items SET quantity=3 WHERE id=6");
+      assert.equal((await call('/orders/Q2',a.secret)).lines[1].scanned,0);
+      // Paid water scanned before the vial, with the gift listed first.
+      await pool.query(`
+        INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
+          VALUES('Q3','bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,74,74);
+        INSERT INTO order_items(id,order_id,name,variant,quantity,article_id,price,type) VALUES
+          (21,'Q3','BAC Wasser 3ml (GRATIS)','3ml',1,NULL,0,'accessory'),
+          (22,'Q3','BAC Wasser 3 ml','3ml',1,171,4,'accessory'),
+          (23,'Q3','Vial','10mg',1,109,70,'peptide');
+      `);
+      const paidFirst = await call('/orders/Q3/scan', admin, {sku:'20AB3CD',requestId:randomUUID()});
+      assert.deepEqual(paidFirst.lines.map((l:any)=>l.scanned),[0,1,0]);
+      const done = await call('/orders/Q3/scan', a.secret, {sku:'36AB100CD',requestId:randomUUID()});
+      assert.deepEqual(done.lines.map((l:any)=>l.scanned),[1,1,1]);
+      assert.deepEqual(done.lines[0],water(1));
+      assert.equal(done.lines[1].autoIncluded,undefined);
       await call("/operators/" + b.id + "/revoke", admin, {});
       await call("/orders", b.secret, undefined, 401);
     } finally {
