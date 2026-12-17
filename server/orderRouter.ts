@@ -1,6 +1,7 @@
 import { splitRppCheckoutCodes, calculateRppWelcomeDiscount } from './rppCheckout.js';
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
 import { manualPaidReopenPreview } from './manualPaidReopenService.js';
+import { readOrderListRows, readOrderDetailRows } from './orderReadService.js';
 import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
 import { packSourceFingerprint } from "./packLineIdentity.js";
@@ -146,18 +147,6 @@ async function releaseKwkCreditForPaidOrder(orderId: string): Promise<void> {
   await releaseCredit(orderId);
   console.log(`[KWK] Zahlungsgebundene Freigabe geprüft: ${orderId}`);
 }
-
-// Die WaWi-Liste benötigt nur die Information, ob ein Label vorliegt. Die großen
-// Base64-/Legacy-Labeldaten bleiben ausschließlich für den gezielten, geschützten Abruf.
-const {
-  shippingLabelContent: _shippingLabelContent,
-  shippingLabelUrl: _shippingLabelUrl,
-  ...orderListColumns
-} = getTableColumns(orders);
-const orderListColumnsWithLabelPresence = {
-  ...orderListColumns,
-  hasShippingLabel: sql<boolean>`CASE WHEN ${orders.shippingLabelUrl} IS NOT NULL THEN TRUE ELSE FALSE END`.as("has_shipping_label"),
-};
 
 // Zod schemas
 const discountBreakdownEntrySchema = z.object({
@@ -2182,9 +2171,7 @@ export const orderRouter = router({
         );
       }
 
-      const filteredOrders = conditions.length > 0
-        ? await db.select(orderListColumnsWithLabelPresence).from(orders).where(and(...conditions)).orderBy(desc(orders.orderDate))
-        : await db.select(orderListColumnsWithLabelPresence).from(orders).orderBy(desc(orders.orderDate));
+      const filteredOrders = await readOrderListRows(db, conditions);
 
       // Get items for all returned orders in a single query
       const orderIds = filteredOrders.map(o => o.orderId);
@@ -2246,13 +2233,7 @@ export const orderRouter = router({
       const db = await getDb();
       if (!db) throw new Error("Database not available");
 
-      const [order] = await db.select().from(orders).where(or(
-        eq(orders.orderId, input.orderId),
-        eq(orders.externalOrderReference, input.orderId),
-      )).limit(1);
-      if (!order) throw new Error("Order not found");
-
-      const items = await db.select().from(orderItems).where(eq(orderItems.orderId, order.orderId));
+      const { order, items } = await readOrderDetailRows(db, input.orderId);
       const personalPromoAssignments = await getPersonalPromoAssignmentsForOrderIds([order.orderId]);
       const communicationPhone = await getEffectiveCommunicationPhone(order.orderId);
       const dhlLabelLifecycle = await getDhlLabelLifecycleForOrders(

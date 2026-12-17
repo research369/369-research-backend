@@ -27,6 +27,7 @@ import { reconcilePaidKwkCredits } from "./kwkCreditReconciliation.js";
 import { dhlExpressRouter } from "./dhlExpressRouter.js";
 import { dhlReturnsRouter } from "./dhlReturnsRouter.js";
 import { startWisePaymentWorker } from './wisePaymentService.js';
+import { startWidgetStatusMailJob } from './widgetStatusMailJob.js';
 import { trackingRouter } from "./trackingRouter.js";
 import { checkoutErrorRouter, ensureCheckoutFailureSchema } from "./checkoutErrorRouter.js";
 import { packingPhotoRouter } from "./packingPhotoRouter.js";
@@ -1442,6 +1443,8 @@ start().then(() => {
   // Wise schema/API/worker failures are disjoint from core application readiness.
   // Persisted disabled is the default; startup never enables or backfills payments.
   try { startWisePaymentWorker(); } catch { console.warn('[Wise] worker startup unavailable (non-fatal)'); }
+  // Separate opt-in status mail; missing configuration never blocks shop readiness.
+  void startWidgetStatusMailJob().catch(() => console.warn('[Widget-Statusmail] startup unavailable (disabled or unconfigured)'));
   // Historical KWK positions are reconciled only after the shop is ready, so
   // they never prolong startup. The ledger operation is order-locked and
   // idempotent; it releases only pending credits with a stored paid timestamp.
