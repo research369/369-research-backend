@@ -259,12 +259,16 @@ test(
       assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM pack_unit_scans WHERE order_id='Q2'")).rows[0].n,1);
       await pool.query(`
         INSERT INTO order_items(id,order_id,name,variant,quantity,article_id,price,type)
-          VALUES(7,'Q2','BAC Wasser 3 ml','Gratis im Bundle',1,171,4,'accessory');
+          VALUES(7,'Q2','BAC Wasser 3 ml','Gratis im Bundle',1,NULL,4,'accessory');
       `);
       const mixed = await call('/orders/Q2', a.secret);
       assert.deepEqual(mixed.lines[1],water(1));
-      assert.equal(mixed.lines[2].scanned,0);
+      assert.deepEqual(mixed.lines[2],water(0));
+      assert.equal((await call('/orders/Q2', admin)).lines[2].sku, '20AB3CD');
       assert.equal((await call('/orders/Q2/scan', a.secret,scanQr('wateritem'))).lines[2].scanned,1);
+      const excess = await call('/orders/Q2/scan', admin, {sku:'20AB3CD',requestId:randomUUID()},409);
+      assert.match(JSON.stringify(excess), /Sollmenge bereits erreicht/);
+      assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM pack_unit_scans WHERE order_id='Q2'")).rows[0].n,2);
       // Changing eligibility must remove derived progress without recording a synthetic scan.
       await pool.query("UPDATE articles SET category='Kapseln / Tabletten' WHERE id=120");
       assert.deepEqual((await call('/orders/Q2', a.secret)).lines[1], water(0));
@@ -294,6 +298,21 @@ test(
       assert.deepEqual(done.lines.map((l:any)=>l.scanned),[1,1,1]);
       assert.deepEqual(done.lines[0],water(1));
       assert.equal(done.lines[1].autoIncluded,undefined);
+      // No ID, two paid bottles, a separate 10 ml line and an ambiguous multipack.
+      await pool.query(`
+        INSERT INTO articles(id,sku,name,shop_product_id) VALUES(111,'20AB10CD','BAC Wasser 10 ml','bac-wasser');
+        INSERT INTO internal_article_barcodes(article_id,barcode_value,symbology) VALUES(111,'20AB10CD','CODE128');
+        INSERT INTO order_items(id,order_id,name,variant,quantity,price,type) VALUES
+          (24,'Q3','Bac Wasser 3ml','1x 3ml – 4€',2,4,'accessory'),
+          (25,'Q3','BAC Wasser 10 ml',NULL,1,7,'accessory'),
+          (26,'Q3','BAC Wasser 3 ml','5x 3ml – 15€',1,15,'accessory');
+      `);
+      const extras = (await call('/orders/Q3', admin)).lines.slice(3);
+      assert.deepEqual(extras.map((l:any)=>[l.sku,l.quantity,l.scanned]),[['20AB3CD',2,0],['20AB10CD',1,0],[null,1,0]]);
+      await pool.query("INSERT INTO articles(id,sku,name,shop_product_id) VALUES(172,'20XY3ZZ','Duplicate','bac-wasser-3ml')");
+      const conflict = (await call('/orders/Q3', admin)).lines;
+      assert.equal(conflict.find((l:any)=>l.sourceId===24).sku,null);
+      assert.equal(conflict.find((l:any)=>l.sourceId===22).sku,'20AB3CD');
       await call("/operators/" + b.id + "/revoke", admin, {});
       await call("/orders", b.secret, undefined, 401);
     } finally {

@@ -104,7 +104,7 @@ import { assertExclusiveCampaignAllowsBenefits, isStrictExclusiveCampaign } from
 import { resolveTrustedColdShippingItems, normalizePublicCheckoutPricingOptions } from "./coldShippingCatalog.js";
 import { getColdShippingAvailability } from "./coldShippingAvailability.js";
 import { authorizePublicGiftLines, type MultiBuyGiftConfig } from "./publicGiftAuthorization.js";
-import { reconcileFreeBacWaterForShopOrder } from "./freeBacWaterService.js";
+import { cleanBundleWater, paidWaterBinding, reconcileFreeBacWaterForShopOrder } from "./freeBacWaterService.js";
 import { refreshCustomerOrderMetrics } from "./customerMetricsService.js";
 import { isCommercialOrder, isCompletedCommercialOrder } from "./commercialOrderMetrics.js";
 import { shouldKeepClientDiscountBreakdownSource } from "./discountBreakdownRules.js";
@@ -553,6 +553,13 @@ export const orderRouter = router({
         category: articles.category, categories: articles.categories, shopVisible: articles.shopVisible, isActive: articles.isActive,
         id: articles.id, stock: articles.stock,
       }).from(articles);
+      if (!isAuthenticatedWawiManualSale) {
+        const cleaned = cleanBundleWater(input.items, coldShippingCatalog);
+        if (cleaned.length !== input.items.length && !cleaned.some(item => !item.isFreeGift)) {
+          throw new Error("SHOP_WARENKORB_LEER: Bitte den Warenkorb aktualisieren.");
+        }
+        input.items = cleaned;
+      }
       // Raw ready selections must never be silently normalized into ordinary vials.
       // This new-sale guard also applies to authenticated/manual callers.
       assertNewNasalSale(input.items, coldShippingCatalog);
@@ -1822,11 +1829,14 @@ export const orderRouter = router({
 
       for (const item of input.items) {
         const displayDosage = await resolveDisplayDosage(item);
+        const water = !ctx.screenshotOrder && !packedComponents.has(item)
+          ? paidWaterBinding(item, allArticlesForCheck) : undefined;
         const [packItem] = await db.insert(orderItems).values({
           orderId: orderId,
           name: item.name,
           dosage: displayDosage,
-          variant: item.variant || null,
+          variant: water && !isAuthenticatedWawiManualSale && item.variant === "Gratis im Bundle"
+            ? water.volume : item.variant || null,
           type: item.type,
           price: item.price.toFixed(2),
           quantity: item.quantity,
@@ -1838,6 +1848,7 @@ export const orderRouter = router({
             item.name.toLowerCase().includes('[plug&play') ||
             item.name.toLowerCase().includes('plug&play patrone'),
         }).returning({id:orderItems.id});
+        if (water) packRows.push({item_id:packItem.id,article_id:water.articleId,units:water.units});
         for (const component of packedComponents.get(item) ?? []) {
           packRows.push({item_id:packItem.id,article_id:component.articleId,units:component.units});
         }
