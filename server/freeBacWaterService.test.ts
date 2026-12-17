@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reconcileFreeBacWaterForShopOrder } from "./freeBacWaterService.js";
+import { repricePublicCheckoutItems } from "./publicCheckoutPricing.js";
+import { cleanBundleWater, paidWaterBinding, reconcileFreeBacWaterForShopOrder } from "./freeBacWaterService.js";
 
 const blueWonder = {
   name: "Blue Wonder – GHK-Cu & SNAP 8 Serum",
@@ -79,4 +80,41 @@ test("never replaces a paid BAC product line", () => {
   };
   const result = reconcileFreeBacWaterForShopOrder([blueWonder, paidBac], catalog);
   assert.deepEqual(result, [blueWonder, paidBac]);
+});
+
+const water3 = {id:171,sku:"20AB3CD",name:"BAC Wasser 3 ml",shopProductId:"bac-wasser-3ml",
+  isActive:1,shopVisible:1,sellingPrice:4,salePrice:null,variants:null};
+const ghost = {name:water3.name,type:"accessory",shopProductId:water3.sku,variant:"Gratis im Bundle",quantity:1,price:0};
+
+test("a stale neutral SKU bundle gift cannot turn into a paid accessory during repricing", () => {
+  const product = {...water3,id:36,sku:"23AB15CD",name:"Vial",shopProductId:"vial",sellingPrice:105};
+  const vial = {name:"Vial",shopProductId:"vial",quantity:1,type:"peptide",variant:"",price:105};
+  const paid = {...ghost,price:4,variant:"3ml"};
+  const articles = [water3,product];
+  for (const extra of [[],[paid]]) {
+    const cleaned = cleanBundleWater([ghost,vial,...extra,freeBac],articles);
+    const priced = repricePublicCheckoutItems(cleaned,articles);
+    assert.equal(priced.subtotal,105+4*extra.length);
+    const final = reconcileFreeBacWaterForShopOrder(priced.items,articles);
+    assert.deepEqual(final.map(i=>i.price),[105,...extra.map(i=>i.price),0]);
+    assert.equal(final.at(-1)?.quantity,1);
+  }
+  assert.deepEqual(cleanBundleWater([{...ghost,price:4}],articles),[{...ghost,price:4}]);
+  assert.deepEqual(cleanBundleWater([{...ghost,shopProductId:"vial"}],articles),[{...ghost,shopProductId:"vial"}]);
+});
+
+test("exact paid 3 and 10 ml catalog bindings preserve units and reject conflicting identities", () => {
+  const water10 = {...water3,id:111,sku:"20AB10CD",name:"BAC Wasser 10 ml",shopProductId:"bac-wasser"};
+  const articles = [water3,water10];
+  const paid = {...ghost,price:4,quantity:2};
+  for (const shopProductId of [water3.sku,water3.shopProductId]) {
+    assert.deepEqual(paidWaterBinding({...paid,shopProductId},articles),{articleId:171,units:2,volume:"3ml"});
+  }
+  assert.deepEqual(paidWaterBinding({...paid,variant:"",name:water10.name,shopProductId:"bac-wasser"},articles),
+    {articleId:111,units:2,volume:"10ml"});
+  for (const item of [ghost,freeBac,{...paid,variant:"5x 3ml – 15€"},{...paid,dosage:"10ml"},
+    {...paid,shopProductId:water10.sku},{...paid,isNasalDiySet:true},{...paid,isFreeGift:true}]) {
+    assert.equal(paidWaterBinding(item,articles),undefined);
+  }
+  assert.equal(paidWaterBinding(paid,[water3,{...water3,id:172}]),undefined);
 });

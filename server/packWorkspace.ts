@@ -104,6 +104,21 @@ export async function packLines(db: PoolClient, id: string, articleId: number | 
       WHERE i.type='accessory' AND i.name='BAC Wasser 3ml (GRATIS)' AND i.variant='3ml' AND i.price=0
         AND a.shop_product_id=$2 AND a.is_active=1 HAVING count(*)=1
       UNION ALL
+      -- Paid single bottles from older checkouts lost their shop ID. Keep
+      -- the paid line separate even when its old variant says "Gratis im Bundle".
+      -- Never infer multipack sizes or override explicit bindings.
+      SELECT min(a.id) AS article_id FROM articles a
+      WHERE i.type IN ('accessory','Zubehör') AND i.price>0 AND i.quantity>0
+        AND NOT (i.is_plug_play OR i.is_nasal_diy_set OR i.is_nasal_spray)
+        AND a.is_active=1 AND (
+          (a.shop_product_id=$2 AND lower(replace(i.name,' ',''))='bacwasser3ml'
+            AND coalesce(i.dosage,'') IN ('','3ml','3 ml')
+            AND coalesce(i.variant,'') IN ('','3ml','3 ml','1x 3ml – 4€','Gratis im Bundle'))
+          OR (a.shop_product_id='bac-wasser' AND lower(replace(i.name,' ',''))='bacwasser10ml'
+            AND coalesce(i.dosage,'') IN ('','10ml','10 ml')
+            AND coalesce(i.variant,'') IN ('','10ml','10 ml','1x 10ml – 7€'))
+        ) HAVING count(*)=1
+      UNION ALL
       -- Older single-vial checkouts lack an item ID. Accept only the sole matching, actually booked movement.
       SELECT h.article_id FROM stock_history h JOIN articles a ON a.id=h.article_id
       WHERE i.type='peptide' AND NOT (i.is_plug_play OR i.is_nasal_diy_set OR i.is_nasal_spray)
