@@ -133,17 +133,22 @@ type ParsedOrder = {
   cents: bigint;
 };
 
+export type WidgetUrlMode = 'empty' | 'detail';
+
 /** Pure public DTO projection. Any invalid eligible detail aborts the whole snapshot. */
 export function buildWidgetSnapshot(input: {
   orders: WidgetSourceOrder[];
   details: WidgetSourceDetail[];
   excludedStatuses: WidgetOrderStatus[];
   now: Date;
-  orderUrl: (id: string) => string;
+  urlMode?: WidgetUrlMode;
+  orderUrl?: (id: string) => string;
 }): WidgetSnapshot {
+  const urlMode = input.urlMode === undefined ? 'detail' : input.urlMode;
+  if (urlMode !== 'empty' && urlMode !== 'detail') fail('url mode');
   const now = validDate(input.now, 'now');
   if (!Array.isArray(input.orders) || !Array.isArray(input.details)
-      || !Array.isArray(input.excludedStatuses) || typeof input.orderUrl !== 'function') fail('input');
+      || !Array.isArray(input.excludedStatuses) || (urlMode === 'detail' && typeof input.orderUrl !== 'function')) fail('input');
   const excluded = new Set(input.excludedStatuses.map(status));
   const orders = new Map<string, ParsedOrder>();
   for (const source of input.orders) {
@@ -178,16 +183,23 @@ export function buildWidgetSnapshot(input: {
     const last = text(order.source.lastName, 'lastName', true);
     const customer = [first, last].filter(part => part !== '').join(' ');
     if (!customer) fail('customer');
-    const url = safeUrl(input.orderUrl(order.id));
-    if (origin !== undefined && origin !== url.origin) fail('url origin');
-    origin = url.origin;
+    let orderUrl = '';
+    if (urlMode === 'detail') {
+      const value = input.orderUrl!(order.id);
+      const url = safeUrl(value);
+      // Explicit detail uses the verified route; older pure-projection callers retain safeUrl validation.
+      if (input.urlMode === 'detail' && value !== `${url.origin}/wawi/orders?orderId=${encodeURIComponent(order.id)}`) fail('url detail route');
+      if (origin !== undefined && origin !== url.origin) fail('url origin');
+      origin = url.origin;
+      orderUrl = input.urlMode === 'detail' ? value : url.href;
+    }
     allOrders.push({
       number: order.id,
       createdAt: order.date.toISOString(),
       customer,
       total: Number(order.cents) / 100,
       status: order.status,
-      url: url.href,
+      url: orderUrl,
       items: items(detail.items),
     });
     totalCents += order.cents;
