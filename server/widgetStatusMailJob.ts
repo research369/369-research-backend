@@ -56,7 +56,7 @@ export async function createWidgetStatusMailWorker(pool: Pool, config: NonNullab
       const result = await runWidgetStatusMail({ config, store, now: new Date(), transport: resendWidgetTransport,
         snapshot: async () => {
           const source = await readWidgetStatusMailSource(config.excludedStatuses);
-          return buildWidgetSnapshot({ ...source, excludedStatuses: config.excludedStatuses, now: new Date(), orderUrl: config.orderUrl });
+          return buildWidgetSnapshot({ ...source, excludedStatuses: config.excludedStatuses, now: new Date(), urlMode: config.urlMode, orderUrl: config.orderUrl });
         },
       });
       if (result === 'busy' || result === 'retry') needsRetry = true;

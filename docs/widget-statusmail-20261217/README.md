@@ -8,9 +8,9 @@ Die Nutzerantwort vom 17.12.2026, 13:48 CET bestätigt Empfänger, Statussemanti
 
 Offen sind ausschließlich `offen`, `bezahlt`, `gepackt`. Ausgeschlossen werden ausdrücklich `versendet,zugestellt,abgeholt,storniert`. Der vorhandene zentrale NoReply-Absender ist `noreply@coreversand.de`; die bestehende Resenddomain ist verifiziert und Sending aktiviert. Keine neue Domain, kein neuer Maildienst und kein zusätzlicher Providerkey.
 
-Standardmäßig bleibt der Job deaktiviert. Aktiviert werden darf er erst nach belegter tatsächlicher Production-Frontend-Veröffentlichung des geschützten, rein lesenden Orderdetailhandlers sowie Prüfung des bestehenden produktiven Sender-/Providerscopes. Ein Konfigurationswert `SENDER_VERIFIED=true` oder ein Source-SHA allein ist kein Veröffentlichungs- oder Sendernachweis.
+Die ausdrückliche Nutzerfreigabe vom 18.12.2026, 04:36 CET ersetzt den bisherigen Frontend-Veröffentlichungsblocker: Aktivierung im expliziten URLmodus `empty` ist erlaubt. Jede ausgegebene Order enthält dabei das Feld `url` exakt als leeren String; kein Feldverlust und kein erfundener Link. Standardmäßig bleibt der Job deaktiviert. Vor Aktivierung ist der bestehende produktive Sender-/Providerscope weiterhin tatsächlich zu prüfen. Ein Konfigurationswert `SENDER_VERIFIED=true` allein ist kein Sendernachweis.
 
-Production-Frontendbasis ist `research369/369-research-frontend/main` auf `0f9e46e65afc887f2d8751d7368454b689fb4bf4`. Der getrennte Frontendowner implementiert den minimalen Handler auf der bestehenden Route `/wawi/orders?orderId=<encoded canonical orderId>`. Ein Querylink darf nicht die normale Liste mounten, da deren bestehender Mount AutoInvoiceaktionen auslösen kann. Ohne Query bleibt die bestehende Liste unverändert. Ein sicherer lokaler Loginreturn muss den Link erhalten; kein OpenRedirect und keine neue Auth-/Tokenanlage. Mailaktivierung erfolgt erst nach tatsächlichem Handler-Publish-ACK und belegter Production-Origin-/Site-/Branchbindung.
+Production-Frontendbasis ist `research369/369-research-frontend/main` auf `0f9e46e65afc887f2d8751d7368454b689fb4bf4`. Der getrennte Frontendowner implementiert den minimalen Handler auf der bestehenden Route `/wawi/orders?orderId=<encoded canonical orderId>`. Ein Querylink darf nicht die normale Liste mounten, da deren bestehender Mount AutoInvoiceaktionen auslösen kann. Ohne Query bleibt die bestehende Liste unverändert. Ein sicherer lokaler Loginreturn muss den Link erhalten; kein OpenRedirect und keine neue Auth-/Tokenanlage. Erst ein späterer Wechsel auf `detail` benötigt tatsächlichen Handler-Publish-ACK und belegte Production-Origin-/Site-/Branchbindung. Es gibt keinen automatischen Moduswechsel.
 
 ## Tatsächlicher Order-Lesepfad
 
@@ -59,13 +59,18 @@ Ein eigener PG-Client-Errorlistener verhindert ungefangene Verbindungsfehler wä
 | `WIDGET_STATUS_MAIL_TO` | Private, konkret autorisierte Empfängeradresse. |
 | `WIDGET_STATUS_MAIL_SENDER_VERIFIED` | Exakt `true` erst nach Betriebsnachweis. |
 | `WIDGET_STATUS_MAIL_EXCLUDED_STATUSES` | `versendet,zugestellt,abgeholt,storniert`. |
-| `WIDGET_STATUS_MAIL_ORDER_URL_TEMPLATE` | Echte veröffentlichte Detailroute mit genau einem `{orderId}`. |
-| `WIDGET_STATUS_MAIL_WAWI_ORIGIN` | Exakte HTTPS-Origin der tatsächlichen Production-WaWi. |
-| `WIDGET_STATUS_MAIL_ROUTE_SOURCE_SHA` | 40-stelliger Commit-SHA des veröffentlichten Handlers. |
+| `WIDGET_STATUS_MAIL_URL_MODE` | Explizit `empty` für Aktivierung ohne Frontendrelease; später `detail`. Fehlend bleibt ausschließlich mit gültiger Detailkonfiguration kompatibel; unbekannte Werte werden abgelehnt. |
+| `WIDGET_STATUS_MAIL_ORDER_URL_TEMPLATE` | Nur in `detail`: exakt `<origin>/wawi/orders?orderId={orderId}`, keine zusätzlichen Parameter oder Pfade. |
+| `WIDGET_STATUS_MAIL_WAWI_ORIGIN` | Nur in `detail`: exakte HTTPS-Origin der tatsächlichen Production-WaWi. |
+| `WIDGET_STATUS_MAIL_ROUTE_SOURCE_SHA` | Nur in `detail`: 40-stelliger Commit-SHA des veröffentlichten Handlers. |
 
-Kein Absender-/Empfänger-/URLdefault. Private Laufzeitwerte werden nicht mit dem Featurebranch in Git konfiguriert. Source-SHA ist verpflichtender Betriebsbeleg, keine automatische Deploymentverifikation.
+Kein Absender-/Empfängerdefault und kein impliziter Leermodus. `empty` benötigt keine Frontendvariablen, ruft keinen URLgenerator auf und berücksichtigt ungenutzte Detailvariablen nicht im Konfigurationshash. Der Modus ist Teil des Konfigurationshashs; ein offenes Pending mit anderem Hash bleibt unverändert gesperrt. Vor einem späteren Moduswechsel muss das ursprüngliche Pending korrekt abgeschlossen oder ein ungeklärter Ausgang separat durch den Operator geprüft werden: kein Umschreiben unter gleicher UUID und kein blindes Resend. Private Laufzeitwerte werden nicht mit dem Featurebranch in Git konfiguriert. Im Detailmodus ist Source-SHA ein verpflichtender Betriebsbeleg, keine automatische Deploymentverifikation.
+
+Produktionskonfiguration und Aktivierung ausschließlich im bestehenden Backenddienst und dessen Production-Environment. Fremde Railway-Pendingänderungen (Domains, PostgreSQL, PITR und andere Dienste) dürfen weder mit angewandt noch verworfen werden. Ein erfolgreicher Gitdeploy oder Healthcheck ist kein Beleg für aktiven Widgetstart oder Providerannahme. Diese werden gesondert ohne Mailbody-/PII-Logging geprüft; keine Testorder, Statusmutation oder manuelle Dummy-Mail als Jobbeleg.
 
 ## Prüfungen und Grenzen
+
+Der additive URLmodus-Nachtrag vom 18.12.2026 auf Main `867d463eda7e833e2c1c1bcac5364b159908e2d3` besteht **250/250 native Widgettests auf Node22 und exakt Node18.20.8**, jeweils null Fehler und null Skips. Darin enthalten: 57 neue URLmodus-/Konfigurations-/Pendingregressionen, voller 41-Order-Fingerprint bei Top40, Callbackfreiheit im Leermodus und streng gebundener späterer Detailmodus. Zusätzlich neun bestehende zentrale Mail-/RPP-Regressionsfälle bestanden, Code-Typecheck `--noEmit --declaration false` EXIT0 und 14 aktuelle Mainquellen bytegleich geschützt. Bestehende Tests, der gemeinsame tatsächliche Orderreader, Outbox/ACK, Auth, Businessquellen, Package und Lock bleiben unverändert. Der initial fehlende lokale PostgreSQL16-Fixtureprerequisite wurde ausschließlich unter `/tmp` aus offiziellen Paketen bereitgestellt; kein dauerhafter Datenbankdienst. Gitdeploy, tatsächlicher aktivierter Start und Providerannahme sind davon getrennte Betriebsbelege.
 
 Auf der aktuellen Mainbasis bestanden **193 Widgettests, null Fehler, null Skips**, einschließlich der bestätigten Status-/NoReply-Konfigurationsregression. Native PostgreSQL16-Fixture belegt tatsächlichen gemeinsamen list/get-Reader, kanonische/externe Referenz, Notify erst nach COMMIT, kein Rollbacknotify, persistenten Retry über neuen Store, Mehrinstanzenschutz und Empty-Mail nach letztem Orderabgang. Projektion/DST/Datenschutz, Fault-Cleanup, Disabled/Retry/Concurrency und 14 aktuelle Main-Sourceguards sind enthalten.
 
