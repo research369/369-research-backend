@@ -1,5 +1,6 @@
 import { channelId, channelLinks } from "./productQrChannels.js";
 import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
+import { defaultProductQrVideos, withDefaultProductQrVideos } from "./productQrVideos.js";
 import { Router, static as serveStatic } from "express";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -205,7 +206,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
   try {
     const result = await pool.query(
       `SELECT COALESCE(p.display_name, a.name) AS article_name,
-              t.article_id, a.name AS inventory_name, a.category, p.card_fields,
+              t.article_id, a.name AS inventory_name, a.category, a.categories, a.beauty_data, p.card_fields,
               p.strength_label, p.hidden_channels,
               p.protocol_text,
               p.product_note,
@@ -262,7 +263,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
       hiddenChannels: row.hidden_channels ?? [],
       protocolText: selected.showOriginal ? row.protocol_text : "",
       productNote: selected.showOriginal ? row.product_note : "",
-      videos: normalizeVideoEntries(row.video_entries),
+      videos: withDefaultProductQrVideos({ name: row.inventory_name, category: row.category, categories: row.categories, beautyData: row.beauty_data }, normalizeVideoEntries(row.video_entries)),
       documents: documentRows.rows.map((document: any) => ({
         id: document.id,
         title: document.title,
@@ -296,7 +297,7 @@ export const productQrAdminRouter = router({
       if (!pool) throw new Error("Database not available");
       const result = await pool.query(
         `SELECT a.id AS article_id, COALESCE(p.display_name, a.name) AS article_name,
-                p.strength_label, a.is_active, a.name AS inventory_name, a.category, p.card_fields, p.hidden_channels, p.xmin::text AS page_version,
+                p.strength_label, a.is_active, a.name AS inventory_name, a.category, a.categories, a.beauty_data, p.card_fields, p.hidden_channels, p.xmin::text AS page_version,
                 p.protocol_text, p.product_note, p.video_entries, p.recommended_shop_product_ids,
                 p.updated_at, p.updated_by,
                 (SELECT COUNT(*)::int FROM product_qr_tokens t WHERE t.article_id = a.id) AS token_count
@@ -332,6 +333,7 @@ export const productQrAdminRouter = router({
         protocolText: row.protocol_text || "",
         productNote: row.product_note || "",
         videos: normalizeVideoEntries(row.video_entries),
+        defaultVideos: defaultProductQrVideos({ name: row.inventory_name, category: row.category, categories: row.categories, beautyData: row.beauty_data }),
         documents: documents.rows.map((document: any) => ({
           id: document.id,
           batchId: document.batch_id == null ? null : Number(document.batch_id),
