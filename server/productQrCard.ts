@@ -2,7 +2,7 @@ import { z } from "zod";
 
 export const cardLabels = {
   vial: "Vial",
-  concentration: "Konzentration",
+  concentration: "Protokoll",
   cartridge: "Plug & Play Patrone",
   units: "Einheiten",
   application: "Anwendung",
