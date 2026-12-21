@@ -1,3 +1,4 @@
+import { qrMedia, isQrShort } from "./productQrMedia.js";
 import { channelId, channelLinks } from "./productQrChannels.js";
 import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
 import { defaultProductQrVideos, withDefaultProductQrVideos } from "./productQrVideos.js";
@@ -36,6 +37,7 @@ function optionalSection(title: string, value: unknown): string {
 function safeVideoEmbedUrl(value: unknown): string | null {
   if (typeof value !== "string" || !value.trim() || value.length > 2048) return null;
   try {
+    if (isQrShort(value.trim())) return value.trim();
     const url = new URL(value.trim());
     if (url.protocol !== "https:" || url.username || url.password || url.port) return null;
     const host = url.hostname.toLowerCase();
@@ -118,6 +120,10 @@ function renderProductCard(input: {
   const videos = (input.videos || []).flatMap((video) => {
     const title = String(video.title || "").trim();
     const embedUrl = safeVideoEmbedUrl(video.url);
+    if (title && embedUrl && isQrShort(embedUrl)) {
+      const path = new URL(embedUrl).pathname;
+      return ['<section class="video-section"><h2>' + escapeHtml(title) + '</h2><video class="qr-short" controls playsinline preload="none" aria-label="' + escapeHtml(title) + '" poster="' + path.slice(0, -4) + '.jpg" src="' + path + '"></video></section>'];
+    }
     return title && embedUrl
       ? [`<section class="video-section"><h2>${escapeHtml(title)}</h2><div class="video-frame"><iframe title="${escapeHtml(title)}" src="${escapeHtml(embedUrl)}" loading="lazy" referrerpolicy="strict-origin-when-cross-origin" allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share" allowfullscreen></iframe></div></section>`]
       : [];
@@ -147,6 +153,7 @@ function renderProductCard(input: {
 }
 
 export const productQrPublicRouter = Router();
+productQrPublicRouter.use("/i/media", qrMedia);
 productQrPublicRouter.use("/i/assets", serveStatic(cardAssets, { index: false, maxAge: "1h", setHeaders: res => res.setHeader("Access-Control-Allow-Origin", "*") }));
 
 productQrPublicRouter.get("/i/:token/documents/:documentId", async (req, res) => {
@@ -251,7 +258,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self'; frame-src https://www.youtube-nocookie.com https://player.vimeo.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; font-src 'self'; media-src 'self'; frame-src https://www.youtube-nocookie.com https://player.vimeo.com; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
       "X-Robots-Tag": "noindex, nofollow",
     });
     const selected = selectCard(row.inventory_name, row.category ?? "", row.card_fields, row.protocol_text || "", row.product_note || "");
@@ -444,7 +451,7 @@ export const productQrAdminRouter = router({
       productNote: z.string().max(20000),
       videos: z.array(z.object({
         title: z.string().trim().min(1).max(160),
-        url: z.string().trim().min(1).max(2048).refine((value) => safeVideoEmbedUrl(value) !== null, "Nur gültige HTTPS-YouTube- oder Vimeo-URLs sind erlaubt"),
+        url: z.string().trim().min(1).max(2048).refine((value) => safeVideoEmbedUrl(value) !== null, "Gültige YouTube-, Vimeo- oder 369-Video-URL erforderlich"),
       }).strict()).max(20).optional(),
       recommendedShopProductIds: z.array(z.string().trim().min(1).max(120)).max(3),
     }))
