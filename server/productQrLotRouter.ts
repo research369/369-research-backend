@@ -3,7 +3,7 @@ import { and, eq } from "drizzle-orm";
 import { articles } from "../drizzle/schema.js";
 import { getDb, getPool } from "./db.js";
 import { registerLot } from "./articleLot.js";
-import { QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
+import { scannedProductToken } from "./productQrScan.js";
 import { adminProcedure } from "./trpc.js";
 
 const id = z.number().int().positive();
@@ -24,9 +24,9 @@ async function processLabels(input: z.infer<typeof assignment>, actor?: string) 
     if (source.last < source.first) throw new Error("Die Endnummer liegt vor der Startnummer.");
     identifiers = Array.from({ length: source.last - source.first + 1 }, (_, index) =>
       source.prefix + "-" + String(index + source.first).padStart(4, "0"));
-  } else if (source.code.startsWith(QR_PUBLIC_BASE_URL + "/i/")) {
-    const token = source.code.slice((QR_PUBLIC_BASE_URL + "/i/").length);
-    if (!/^[A-Za-z0-9_-]{8,80}$/.test(token)) throw new Error("Ungültige Etiketten-URL.");
+  } else if (/^https?:/i.test(source.code)) {
+    const token = await scannedProductToken(pool, source.code);
+    if (!token) throw new Error("Ungültige Etiketten-URL.");
     identifiers = [token];
     byUrl = true;
   } else {

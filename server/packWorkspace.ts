@@ -200,7 +200,7 @@ export async function recordPackScan(
   const { sku: scan, requestId } = z
     .object({ sku: z.string().trim().min(1).max(500), requestId: z.string().uuid() })
     .parse(body);
-  const token = scannedProductToken(scan);
+  const token = await scannedProductToken(db, scan);
   if (!token && !barcode.safeParse(scan).success)
     throw new PackError(400, "Bitte den Produkt-QR oder Artikelbarcode scannen.");
   const existing = await db.query(

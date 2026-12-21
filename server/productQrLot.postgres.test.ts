@@ -63,6 +63,15 @@ test("supplier lots, printed ranges, single scans and generated labels share the
   assert.match(image.pngDataUrl, /^data:image\/png;base64,/);
   assert.equal(image.dynamicUrl, oldUrl.href);
   assert.deepEqual(await caller.qrAsset({token: oldToken}), image);
+  const compact = await caller.qrAsset({token: oldToken, compactLot:true});
+  assert.match(compact.dynamicUrl, /^HTTPS:\/\/Q\.369RESEARCH\.EU\/L\/[A-F0-9]{20}$/);
+  const png = Buffer.from(compact.pngDataUrl.split(",")[1], "base64");
+  assert.deepEqual([png.readUInt32BE(16), png.readUInt32BE(20)], [132,132]);
+  assert.deepEqual(await inspect(compact.dynamicUrl), await inspect(oldUrl.href));
+  assert.deepEqual(await inspect(new URL(compact.dynamicUrl).href), await inspect(oldUrl.href));
+  assert.equal(await inspect(compact.dynamicUrl + "X"), null);
+  assert.equal(await inspect(compact.dynamicUrl.replace("Q.", "OTHER.")), null);
+  await assert.rejects(caller.qrAsset({token:"testcode1", compactLot:true}));
   const newUrl = new URL((await printLot(b.id)).urls[0]);
   assert.notEqual(newUrl.href, oldUrl.href);
   await assert.rejects(caller.assignBatch({token: oldToken, batchId: b.id}), /dauerhaft/);
@@ -88,6 +97,21 @@ test("supplier lots, printed ranges, single scans and generated labels share the
   t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
   await new Promise<void>(resolve => server.once("listening", resolve));
   const root = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const compactPath = new URL(compact.dynamicUrl).pathname;
+  const redirect = await fetch(root + compactPath, { redirect: "manual" });
+  assert.equal(redirect.status, 302);
+  assert.equal(redirect.headers.get("location"), oldUrl.pathname);
+  assert.equal(await (await fetch(root + compactPath)).text(), await (await fetch(root + oldUrl.pathname)).text());
+  assert.equal((await fetch(root + compactPath.slice(0,-1))).status,404);
+  await pool.query("UPDATE product_qr_tokens SET is_active=false WHERE token=$1",[oldToken]);
+  assert.equal((await fetch(root + compactPath)).status,404);
+  assert.equal(await inspect(compact.dynamicUrl),null);
+  await pool.query("UPDATE product_qr_tokens SET is_active=true WHERE token=$1",[oldToken]);
+  const collision = oldToken.slice(0,20) + (oldToken[20]==="a" ? "b" : "a") + oldToken.slice(21);
+  await pool.query("INSERT INTO product_qr_tokens (token,article_id,batch_id,is_lot_label,is_active) VALUES ($1,613,9999,TRUE,FALSE)",[collision]);
+  assert.equal((await fetch(root + compactPath)).status,404);
+  assert.equal(await inspect(compact.dynamicUrl),null);
+  await pool.query("DELETE FROM product_qr_tokens WHERE token=$1",[collision]);
   for (const [path, included, excluded] of [
     [oldUrl.pathname, "Freigabe-Quelle-A", "Freigabe-Quelle-B"],
     [newUrl.pathname, "Freigabe-Quelle-B", "Freigabe-Quelle-A"],

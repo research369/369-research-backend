@@ -1,3 +1,4 @@
+import { compactLotUrl, lotTokenFromCode } from "./compactLotQr.js";
 import { qrMedia, isQrShort } from "./productQrMedia.js";
 import { channelId, channelLinks } from "./productQrChannels.js";
 import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
@@ -204,6 +205,19 @@ productQrPublicRouter.get("/i/:token/documents/:documentId", async (req, res) =>
   }
 });
 
+productQrPublicRouter.get("/L/:code", async (req, res) => {
+  res.set({ "Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow", "Referrer-Policy": "no-referrer" });
+  try {
+    const pool = await getPool();
+    if (!pool) return res.sendStatus(503);
+    const token = await lotTokenFromCode(pool, req.params.code);
+    if (!token) return res.status(404).send("QR-Code nicht gefunden");
+    return res.redirect(302, "/i/" + token);
+  } catch {
+    return res.status(503).send("Information derzeit nicht verfügbar");
+  }
+});
+
 productQrPublicRouter.get("/i/:token", async (req, res) => {
   const token = tokenSchema.safeParse(req.params.token);
   if (!token.success) return res.status(404).send("QR-Code nicht gefunden");
@@ -289,11 +303,10 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
 
 export const productQrAdminRouter = router({
   inspectLabel: adminProcedure.input(z.object({ scan: z.string().trim().min(1).max(500) })).query(async ({input}) => {
-    const token = scannedProductToken(input.scan);
-    if (!token) return null;
     const pool = await getPool();
     if (!pool) throw new Error("Database not available");
-    return resolveProductQr(pool, token);
+    const token = await scannedProductToken(pool, input.scan);
+    return token ? resolveProductQr(pool, token) : null;
   }),
   ...qrLotProcedures,
   ...lotDirectoryProcedures,
@@ -657,12 +670,20 @@ export const productQrAdminRouter = router({
     }),
 
   qrAsset: adminProcedure
-    .input(z.object({ token: tokenSchema }))
+    .input(z.object({ token: tokenSchema, compactLot: z.boolean().optional() }))
     .query(async ({ input }) => {
       const pool = await getPool();
       if (!pool) throw new Error("Database not available");
       const result = await pool.query("SELECT token FROM product_qr_tokens WHERE token = $1 AND is_active = TRUE LIMIT 1", [input.token]);
       if (result.rows.length === 0) throw new Error("QR-Token nicht gefunden");
+      if (input.compactLot) {
+        const dynamicUrl = compactLotUrl(input.token);
+        if (await scannedProductToken(pool, dynamicUrl) !== input.token)
+          throw new Error("Chargen-QR nicht eindeutig oder inaktiv");
+        const pngDataUrl = await QRCode.toDataURL([{ data: dynamicUrl, mode: "alphanumeric" }],
+          { version: 2, errorCorrectionLevel: "L", margin: 4, scale: 4 });
+        return { dynamicUrl, pngDataUrl };
+      }
       const dynamicUrl = `${QR_PUBLIC_BASE_URL}/i/${result.rows[0].token}`;
       const pngDataUrl = await QRCode.toDataURL(dynamicUrl, { width: 900, margin: 2, errorCorrectionLevel: "M" });
       return { dynamicUrl, pngDataUrl };
