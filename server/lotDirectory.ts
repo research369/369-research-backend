@@ -76,7 +76,7 @@ export const lotDirectoryProcedures = {
     .input(z.object({ scan: z.string().trim().min(1).max(500) }))
     .query(async ({ input }) => {
       const pool = await database();
-      const token = scannedProductToken(input.scan);
+      const token = await scannedProductToken(pool, input.scan);
       if (token) {
         const qr = await resolveProductQr(pool, token);
         if (qr) return { kind: "qr" as const, ...qr };

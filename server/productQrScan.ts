@@ -1,7 +1,10 @@
 import type { PoolClient } from "pg";
 import { QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
+import { compactLotCode, lotTokenFromCode } from "./compactLotQr.js";
 
-export function scannedProductToken(value: string) {
+export async function scannedProductToken(db: Pick<PoolClient, "query">, value: string) {
+  const code = compactLotCode(value);
+  if (code) return lotTokenFromCode(db, code);
   const prefix = QR_PUBLIC_BASE_URL + "/i/";
   if (!value.startsWith(prefix)) return null;
   const token = value.slice(prefix.length);
