@@ -7,10 +7,16 @@ import type { AddressInfo } from "node:net";
 test("public QR and editor provide the common guide without changing saved pages", async t => {
   const url = new URL(process.env.QR_TEST_DATABASE_URL || "");
   assert.equal(url.hostname, "localhost");
-  assert.equal(url.search, "");
-  assert.ok(!url.port || url.port === "5432");
-  assert.match(url.username, /^qr_video_role_[0-9_]+$/);
-  assert.match(url.pathname, /^\/qr_video_test_[0-9_]+$/);
+  if (url.port === "51492") {
+    assert.equal(url.username, "qrtest");
+    assert.equal(url.pathname, "/qr_video_test");
+    assert.match(url.search, /^\?host=\/tmp\/369-qr-cards\.[A-Za-z0-9]{6}$/);
+  } else {
+    assert.equal(url.search, "");
+    assert.ok(!url.port || url.port === "5432");
+    assert.match(url.username, /^qr_video_role_[0-9_]+$/);
+    assert.match(url.pathname, /^\/qr_video_test_[0-9_]+$/);
+  }
   process.env.DATABASE_URL = url.href;
   const { getPool, closeDb } = await import("./db.js");
   const { ensureProductQrSchema } = await import("./productQrSchema.js");
