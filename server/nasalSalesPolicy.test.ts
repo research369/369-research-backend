@@ -27,8 +27,8 @@ test('valid canonical and exact-SKU DIY accepts legacy dual flag; +7 once, unpre
     assert.equal(reconcileFreeBacWaterForShopOrder([{...physical,price:62}],catalog).length,1);
   }
 });
-test('all six former nasal families expose only vial and DIY, no cartridge option or silent conversion', () => {
-  for (const id of ['semax','selank','adamax','oxytocin','pt-141','kisspeptin-10']) {
+test('eligible nasal families expose only vial and DIY, no cartridge option or silent conversion', () => {
+  for (const id of ['semax','semax-selank','selank','adamax','oxytocin','pt-141','kisspeptin-10']) {
     const selected=row(99,id.toUpperCase()+'-10MG',id+' (10 mg)',id);
     const rows=[selected,catalog[2]];
     const request={...item(selected.sku),isPlugPlay:true};
@@ -84,3 +84,22 @@ test('invalid manual type cannot opt out of the vial demand for a selected DIY k
 await import('./freeBacWaterService.test.js');
 await import('./kwkCheckoutPricing.test.js');
 await import('./coldShippingCatalog.test.js');
+
+test('Semax + Selank supports the 20mg vial or one DIY surcharge by family and neutral SKU', () => {
+  const blend = {...row(157,'65AB20CD','Semax + Selank 20mg','semax-selank','Peptide',28),categories:['Nasensprays'],sellingPrice:50};
+  const rows = [blend, row(111,'20AB10CD','BAC Wasser 10 ml','bac-wasser','Zubehör',97)];
+  const kit = nasalDiySetAvailability(blend.sku, rows).nasalDiySet;
+  assert.equal(kit?.stock,28);
+  assert.equal(kit?.inStock,true);
+  assert.equal(nasalDiySetAvailability(blend.sku,[blend]).nasalDiySet?.inStock,false);
+  for (const ref of [blend.shopProductId,blend.sku]) {
+    const raw = {...item(ref),name:blend.name,dosage:'20mg'};
+    const diy = {...raw,isNasalSpray:true,isNasalDiySet:true};
+    assert.doesNotThrow(()=>assertNewNasalSale([diy],rows));
+    assert.equal(resolveAuthoritativeItemPrice(raw,rows),50);
+    const [option] = normalizePublicCheckoutPricingOptions([diy],rows);
+    assert.equal(resolveAuthoritativeItemPrice(option,rows),57);
+    assert.equal(reconcileFreeBacWaterForShopOrder([{...option,price:57}],rows).length,1);
+    assert.throws(()=>assertNewNasalSale([{...raw,isNasalSpray:true}],rows), /READY_NASAL_SALE_DISABLED/);
+  }
+});
