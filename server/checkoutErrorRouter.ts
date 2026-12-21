@@ -10,6 +10,7 @@
 import { Router, type Request, type Response } from "express";
 import { ENV } from "./env.js";
 import { getPool } from "./db.js";
+import { buildCheckoutFailureAlert, checkoutFailureNotificationStatus } from "./checkoutFailurePresentation.js";
 
 const RESEND_EMAILS_URL = "https://api.resend.com/emails";
 const MAX_FAILURE_PAYLOAD_BYTES = 160 * 1024;
@@ -40,16 +41,6 @@ type StoredCheckoutFailure = {
   inputJson: string;
   errorMessage: string;
 };
-
-function escapeHtml(value: unknown): string {
-  return String(value ?? "").replace(/[&<>'"]/g, (character) => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    "'": "&#39;",
-    '"': "&quot;",
-  }[character] || character));
-}
 
 function stringValue(value: unknown, maxLength: number): string {
   return typeof value === "string" ? value.trim().slice(0, maxLength) : "";
@@ -216,37 +207,7 @@ async function persistCheckoutFailure(payload: StoredCheckoutFailure): Promise<{
   }
 }
 
-function buildCheckoutFailureAlert(payload: StoredCheckoutFailure): { subject: string; text: string; html: string } {
-  const customerName = `${stringValue(payload.customer.firstName, 100)} ${stringValue(payload.customer.lastName, 100)}`.trim() || "Unbekannt";
-  const customerEmail = stringValue(payload.customer.email, 320) || "nicht hinterlegt";
-  const customerPhone = stringValue(payload.customer.phone, 50) || "nicht hinterlegt";
-  const street = stringValue(payload.customer.street, 160);
-  const houseNumber = stringValue(payload.customer.houseNumber, 32);
-  const zip = stringValue(payload.customer.zip, 20);
-  const city = stringValue(payload.customer.city, 120);
-  const address = [street, houseNumber].filter(Boolean).join(" ") + ([zip, city].filter(Boolean).join(" ") ? `, ${[zip, city].filter(Boolean).join(" ")}` : "");
-  const itemsText = payload.items.length > 0
-    ? payload.items.map((item) => `${numericValue(item.quantity) || 1}× ${stringValue(item.name, 160)} ${stringValue(item.dosage, 64)}`).join(", ")
-    : "Keine Artikelpositionen übermittelt";
-  const subject = `⚠️ Checkout-Abschluss fehlgeschlagen · ${payload.orderId}`;
-  const text = [
-    "Ein Checkout konnte nicht erfolgreich abgeschlossen werden.",
-    `Fehlerreferenz: ${payload.orderId}`,
-    `Kunde: ${customerName}`,
-    `E-Mail: ${customerEmail}`,
-    `Telefon: ${customerPhone}`,
-    `Adresse: ${address || "nicht vollständig"}`,
-    `Betrag: ${payload.total.toFixed(2)} €`,
-    `Artikel: ${itemsText}`,
-    `Fehler: ${payload.errorMessage}`,
-    "Die Daten sind revisionssicher unter failed_orders gespeichert.",
-    "Ob bereits eine Bestellung oder Bestandsbuchung existiert, muss anhand der Fehlerreferenz geprüft werden. Nicht ungeprüft erneut anlegen.",
-  ].join("\n");
-  const html = `<!doctype html><html lang="de"><body style="margin:0;padding:24px;background:#f6f7f8;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;color:#17212b;"><section style="max-width:660px;margin:0 auto;background:#fff;border:1px solid #dce1e5;border-radius:14px;overflow:hidden;"><header style="padding:22px 26px;background:#7f1d1d;color:#fff;"><p style="margin:0 0 6px;font-size:12px;letter-spacing:.08em;">BETRIEBSHINWEIS</p><h1 style="margin:0;font-size:22px;">Checkout-Abschluss fehlgeschlagen</h1></header><main style="padding:24px 26px;"><p style="margin:0 0 18px;line-height:1.5;">Ein Checkout konnte nicht erfolgreich abgeschlossen werden. Der vollständige Versuch ist gespeichert und muss geprüft werden.</p><table style="border-collapse:collapse;width:100%;font-size:14px;"><tbody><tr><td style="padding:9px 0;color:#64748b;width:34%;">Fehlerreferenz</td><td style="padding:9px 0;font-weight:700;">${escapeHtml(payload.orderId)}</td></tr><tr><td style="padding:9px 0;color:#64748b;">Kunde</td><td style="padding:9px 0;font-weight:700;">${escapeHtml(customerName)}</td></tr><tr><td style="padding:9px 0;color:#64748b;">Kontakt</td><td style="padding:9px 0;">${escapeHtml(customerEmail)}<br>${escapeHtml(customerPhone)}</td></tr><tr><td style="padding:9px 0;color:#64748b;">Adresse</td><td style="padding:9px 0;">${escapeHtml(address || "nicht vollständig")}</td></tr><tr><td style="padding:9px 0;color:#64748b;">Betrag</td><td style="padding:9px 0;font-size:18px;color:#0040C1;font-weight:700;">${escapeHtml(payload.total.toFixed(2))} €</td></tr><tr><td style="padding:9px 0;color:#64748b;vertical-align:top;">Artikel</td><td style="padding:9px 0;line-height:1.45;">${escapeHtml(itemsText)}</td></tr><tr><td style="padding:9px 0;color:#64748b;vertical-align:top;">Fehler</td><td style="padding:9px 0;color:#991b1b;line-height:1.45;">${escapeHtml(payload.errorMessage)}</td></tr></tbody></table><p style="margin:20px 0 0;padding:14px;background:#fef2f2;border-radius:9px;color:#7f1d1d;font-size:13px;line-height:1.5;">Dieser Bericht bestätigt keinen erfolgreichen Bestellabschluss. Bitte den gespeicherten Vorgang und einen eventuell bereits vorhandenen Bestelldatensatz prüfen. Nicht ungeprüft erneut anlegen.</p></main></section></body></html>`;
-  return { subject, text, html };
-}
-
-async function sendCheckoutFailureAlert(payload: StoredCheckoutFailure): Promise<{ sent: true; messageId: string | null } | { sent: false; error: string }> {
+export async function sendCheckoutFailureAlert(payload: StoredCheckoutFailure): Promise<{ sent: true; messageId: string | null } | { sent: false; error: string }> {
   if (!ENV.resendApiKey) return { sent: false, error: "RESEND_API_KEY nicht konfiguriert" };
   const message = buildCheckoutFailureAlert(payload);
   try {
@@ -310,18 +271,18 @@ checkoutErrorRouter.post("/api/checkout-error", async (req: Request, res: Respon
     await ensureCheckoutFailureSchema();
     const { shouldAlert } = await persistCheckoutFailure(payload);
     if (!shouldAlert) {
-      return res.status(200).json({ success: true, stored: true, alert: "already_sent_or_in_progress" });
+      return res.status(200).json({ success: true, stored: true, alert: "already_sent_or_in_progress", ...checkoutFailureNotificationStatus("already_sent_or_in_progress") });
     }
 
     const alertResult = await sendCheckoutFailureAlert(payload);
     await updateCheckoutFailureAlert(payload.orderId, alertResult);
     if (!alertResult.sent) {
-      return res.status(503).json({ success: false, stored: true, error: alertResult.error });
+      return res.status(503).json({ success: false, stored: true, error: alertResult.error, ...checkoutFailureNotificationStatus("failed") });
     }
 
-    return res.status(201).json({ success: true, stored: true, alert: "sent" });
+    return res.status(201).json({ success: true, stored: true, alert: "sent", ...checkoutFailureNotificationStatus("accepted") });
   } catch (error: any) {
     console.error("[checkout-error] recovery failure:", error?.message || error);
-    return res.status(503).json({ success: false, error: "Checkout-Fehlerbericht konnte nicht sicher gespeichert werden." });
+    return res.status(503).json({ success: false, error: "Checkout-Fehlerbericht konnte nicht sicher gespeichert werden.", ...checkoutFailureNotificationStatus("unknown") });
   }
 });

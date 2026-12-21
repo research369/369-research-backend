@@ -15,6 +15,8 @@ import { isReadyNasalArticle, nasalDiySetAvailability } from "./nasalSalesPolicy
 import { inspectProductSchema, readFamilyFaqs } from "./productFamily.js";
 import { articleSeo } from "../drizzle/schema.js";
 import { publicDescriptionProjection, publicSeoProjection, selectPublicFamilySeo } from "./publicShopMetadata.js";
+import { planShopStock, shopStockPlanInput } from "./shopStockPlan.js";
+import { isSubstitutionEnabled } from "./substitutionService.js";
 
 type PublicShopVariant = {
   dosage: string;
@@ -324,6 +326,14 @@ const articleSchema = z.object({
 });
 
 export const articleRouter = router({
+  // PUBLIC: preview complete physical paid + gift demand; never reserve or create an order.
+  shopStockPlan: publicProcedure.input(shopStockPlanInput).query(async ({ input }) => {
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Bestandsprüfung derzeit nicht verfügbar." });
+    const catalog = await db.select().from(articles).where(eq(articles.isActive, 1));
+    return planShopStock(input.items, catalog, await isSubstitutionEnabled());
+  }),
+
   // PUBLIC: Get stock availability for shop products
   shopAvailability: publicProcedure.query(async () => {
     const db = await getDb();

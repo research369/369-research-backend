@@ -46,6 +46,7 @@ import { orders, orderItems, articles, stockHistory, customers, customerCommunic
 import { getIncomingPayments, matchPaymentToOrder, intelligentMatch, type MatchResult } from "./bunqService.js";
 import { sendOrderConfirmationEmail, sendShippingNotificationEmail, sendAdminOrderNotification, sendPackingNotificationEmail } from "./emailService.js";
 import { getReleasedBankTransferInstructions } from "./paymentInstructionsConfig.js";
+import { buildCheckoutFailureAlert } from "./checkoutFailurePresentation.js";
 import { isSubstitutionEnabled, resolveSubstitution, extractDosageMg, isSubstitutionEligible } from "./substitutionService.js";
 // KWK-Modul: statischer Import (sicherer als dynamischer Import)
 import { isKwkEnabled, hashAddress, calculateKwkCommission, calculateKwkCommissionBase, redeemCreditInTransaction } from "./kwkService.js";
@@ -1152,16 +1153,19 @@ export const orderRouter = router({
         try {
           const { ENV } = await import('./env.js');
           if (ENV.resendApiKey) {
-            await fetch('https://api.resend.com/emails', {
+            const alert = buildCheckoutFailureAlert({ orderId: attemptedOrderId || 'Unbekannte Referenz', customer: input.customer, items: input.items, total: input.total, errorMessage: errorMsg });
+            const response = await fetch('https://api.resend.com/emails', {
               method: 'POST',
               headers: { 'Authorization': `Bearer ${ENV.resendApiKey}`, 'Content-Type': 'application/json' },
               body: JSON.stringify({
                 from: 'noreply@mail.369research.eu',
                 to: ['369rebackup@gmail.com'],
-                subject: `⚠️ CHECKOUT FEHLER: ${input.customer.firstName} ${input.customer.lastName} | ${input.total.toFixed(2)}€`,
-                html: `<h2>Checkout-Fehler</h2><p><strong>Kunde:</strong> ${input.customer.firstName} ${input.customer.lastName}</p><p><strong>E-Mail:</strong> ${input.customer.email}</p><p><strong>Telefon:</strong> ${input.customer.phone}</p><p><strong>Betrag:</strong> ${input.total.toFixed(2)}€</p><p><strong>Fehler:</strong> ${errorMsg}</p><p><strong>Artikel:</strong> ${input.items.map(i => `${i.quantity}x ${i.name} ${i.dosage || ''}`).join(', ')}</p><p><strong>Adresse:</strong> ${input.customer.street} ${input.customer.houseNumber}, ${input.customer.zip} ${input.customer.city}</p>`,
+                subject: alert.subject,
+                html: alert.html,
+                text: alert.text,
               }),
             });
+            if (!response.ok) throw new Error(`Operator checkout alert was not accepted (HTTP ${response.status})`);
           }
         } catch (emailErr) {
           console.error('[Orders] Failed to send failed-order alert email:', emailErr);
