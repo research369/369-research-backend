@@ -19,7 +19,7 @@
  * Externe Agenten: Alle Logik hier, keine Hardcodes in anderen Dateien.
  */
 
-import { articleVariantDosage } from "./orderItemIdentity.js";
+import { articleVariantDosage, findOrderVariantArticles, normalizeVariantDosage } from "./orderItemIdentity.js";
 import { getDb } from "./db.js";
 import { articles, stockHistory } from "../drizzle/schema.js";
 import { eq, and } from "drizzle-orm";
@@ -121,6 +121,39 @@ export async function setSubstitutionEnabled(enabled: boolean): Promise<void> {
 
 // ─── Kern-Logik ────────────────────────────────────────────────────────────────
 
+type SubstitutionInventoryArticle = {
+  id: number;
+  name: string;
+  sku: string;
+  stock: number | null;
+  shopProductId: string | null;
+  category: string | null;
+  isActive?: number;
+  variants?: unknown;
+};
+
+/** Neutral master names/SKUs get their strength only from a verified inventory binding. */
+function substitutionInventoryDosage(article: SubstitutionInventoryArticle, catalog: SubstitutionInventoryArticle[]): string {
+  const legacy = articleVariantDosage(article);
+  if (legacy) return legacy;
+  const family = article.shopProductId?.trim().toLowerCase();
+  if (!family) return "";
+  const dosages = new Set<string>();
+  for (const owner of catalog) {
+    if (owner.shopProductId?.trim().toLowerCase() !== family || !Array.isArray(owner.variants)) continue;
+    for (const definition of owner.variants) {
+      if (!definition || typeof definition !== "object") continue;
+      const label = definition.dosage ?? definition.label ?? definition.name;
+      if (typeof label !== "string") continue;
+      const dosage = normalizeVariantDosage(label);
+      if (!/^\d+(?:\.\d+)? mg$/.test(dosage)) continue;
+      const matches = findOrderVariantArticles({ name: owner.name, shopProductId: family, dosage }, catalog);
+      if (matches.length === 1 && matches[0].id === article.id && matches[0].sku === article.sku) dosages.add(dosage);
+    }
+  }
+  return dosages.size === 1 ? [...dosages][0] : "";
+}
+
 /**
  * Versucht eine ausverkaufte Variante durch kleinere Varianten zu ersetzen.
  *
@@ -140,14 +173,7 @@ export function resolveSubstitution(
   shopProductId: string,
   orderedDosageMg: number,
   orderedQuantity: number,
-  allArticles: Array<{
-    id: number;
-    name: string;
-    sku: string;
-    stock: number | null;
-    shopProductId: string | null;
-    category: string | null;
-  }>,
+  allArticles: SubstitutionInventoryArticle[],
   orderedArticle?: { name: string; sku: string; category: string | null },
 ): SubstitutionResult {
   if (!Number.isFinite(orderedDosageMg) || orderedDosageMg <= 0 || !Number.isSafeInteger(orderedQuantity) || orderedQuantity <= 0) {
@@ -174,7 +200,7 @@ export function resolveSubstitution(
     .map(a => ({
       ...a,
       // Konsolidierte Legacy-Lagerzeilen können die Dosierung nur in der SKU tragen.
-      dosageMg: extractDosageMg(articleVariantDosage(a)) ?? 0,
+      dosageMg: extractDosageMg(substitutionInventoryDosage(a, allArticles)) ?? 0,
       stock: a.stock ?? 0,
     }))
     .filter(a => a.dosageMg > 0 && a.dosageMg < orderedDosageMg && Number.isSafeInteger(a.stock) && a.stock > 0)

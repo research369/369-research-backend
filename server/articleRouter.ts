@@ -1250,6 +1250,8 @@ Nur das JSON, kein Markdown, keine Erklärung.`;
       stock: article.stock,
       shopProductId: article.shopProductId,
       category: article.category,
+      variants: article.variants,
+      isActive: article.isActive,
     }));
 
     // Zielvarianten kommen aus der kanonischen variants-Konfiguration und aus

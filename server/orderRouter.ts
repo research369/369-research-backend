@@ -1525,6 +1525,8 @@ export const orderRouter = router({
                     stock: a.stock,
                     shopProductId: a.shopProductId,
                     category: a.category,
+                    variants: a.variants,
+                    isActive: a.isActive,
                   })),
                   matchingArticles[0],
                 );

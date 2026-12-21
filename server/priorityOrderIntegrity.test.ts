@@ -708,3 +708,33 @@ test('MULTIBUY expired generated gift does not block checkout or become a charge
   assert.equal((await pool.query('SELECT count(*)::int n FROM order_items WHERE order_id=$1',[result.orderId])).rows[0].n,1);
   assert.equal(await stock(),8);assert.equal(external,0);
 });
+
+test('TIRZE50 actual checkout substitutes two paid and one free unit using neutral master stock; replay is safe', async () => {
+  await seedMultiBuy();
+  await pool.query('UPDATE substitution_config SET enabled=true WHERE id=1');
+  const definitions = [
+    {label:'10 mg',sku:'LOCAL-T10',inventoryArticleId:136,price:49,isActive:true},
+    {label:'20 mg',sku:'LOCAL-MASTER',inventoryArticleId:51,price:80,isActive:true},
+    {label:'30 mg',sku:'LOCAL-T30',inventoryArticleId:183,price:105,isActive:true},
+    {label:'50 mg',sku:'LOCAL-T50',inventoryArticleId:160,price:140,isActive:true},
+  ];
+  await pool.query(`INSERT INTO articles(id,sku,name,shop_product_id,stock,is_active,shop_visible,category,selling_price,variants)
+    VALUES (51,'LOCAL-MASTER','Tirzepatide','tirzepatide',8,1,1,'Vials',80,$1),
+           (136,'LOCAL-T10','Tirzepatide (10 mg)','tirzepatide',0,1,0,'Vials',49,NULL),
+           (183,'LOCAL-T30','Tirzepatide (30 mg)','tirzepatide',4,1,0,'Vials',105,NULL),
+           (160,'LOCAL-T50','Tirzepatide (50 mg)','tirzepatide',0,1,0,'Vials',140,NULL)`, [JSON.stringify(definitions)]);
+  const paid = {name:'Tirzepatide',dosage:'50 mg',variant:'50 mg',shopProductId:'tirzepatide',price:140,quantity:2,type:'peptide'};
+  const body = input({items:[paid,{...paid,variant:'2f3 Gratis (50 mg)',price:0,quantity:1,isFreeGift:true}],subtotal:280,total:298});
+  const result = await caller().create(body);
+  const saved = (await pool.query('SELECT subtotal,discount,total,internal_note FROM orders WHERE order_id=$1',[result.orderId])).rows[0];
+  assert.deepEqual([saved.subtotal,saved.discount,saved.total],['280.00','0.00','298.00']);
+  assert.match(saved.internal_note,/Smart Substitution/);
+  assert.equal(await stock(183),1); assert.equal(await stock(51),5);
+  assert.equal(await stock(136),0); assert.equal(await stock(160),0);
+  const movements = (await pool.query('SELECT article_id,sum(quantity_change)::int change FROM stock_history WHERE order_id=$1 GROUP BY article_id ORDER BY article_id',[result.orderId])).rows;
+  assert.deepEqual(movements,[{article_id:51,change:-3},{article_id:183,change:-3}]);
+  const lines = (await pool.query("SELECT dosage,price,quantity FROM order_items WHERE order_id=$1 AND dosage='50 mg' ORDER BY price DESC",[result.orderId])).rows;
+  assert.deepEqual(lines,[{dosage:'50 mg',price:'140.00',quantity:2},{dosage:'50 mg',price:'0.00',quantity:1}]);
+  assert.equal((await caller().create(body)).orderId,result.orderId);
+  assert.equal(await stock(183),1);assert.equal(await stock(51),5);assert.equal(await count('orders'),1);assert.equal(external,0);
+});
