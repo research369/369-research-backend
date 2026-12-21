@@ -19,3 +19,9 @@ env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test DOTENV_CONFIG_PATH=/dev/null \
 env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test DOTENV_CONFIG_PATH=/dev/null \
   QR_TEST_DATABASE_URL="postgresql://qrtest@localhost:51492/qr_card_test?host=$qr_tmp" \
   ./node_modules/.bin/tsx --test server/lotDirectory.postgres.test.ts
+
+# Video fixture creates its own schema in an empty database on the same isolated socket.
+"$pgbin/createdb" -h "$qr_tmp" -p 51492 -U qrtest qr_video_test
+env -i PATH="$PATH" HOME="$HOME" NODE_ENV=test DOTENV_CONFIG_PATH=/dev/null \
+  QR_TEST_DATABASE_URL="postgresql://qrtest@localhost:51492/qr_video_test?host=$qr_tmp" \
+  ./node_modules/.bin/tsx --test server/productQrVideos.postgres.test.ts
