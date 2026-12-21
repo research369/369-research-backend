@@ -1,9 +1,30 @@
 import { resolveAuthoritativeItemPrice, type KwkCatalogArticle } from "./kwkCheckoutPricing.js";
 
-export type PublicGiftItem = { shopProductId?: string; dosage?: string; quantity: number; price: number; isFreeGift?: boolean };
+export type PublicGiftItem = { shopProductId?: string; dosage?: string; variant?: string; quantity: number; price: number; isFreeGift?: boolean };
 export type MultiBuyGiftConfig = { enabled: boolean; expiresAt: string | null; mode: "all" | "include" | "exclude"; products: string[] };
 const norm = (value: unknown) => String(value ?? "").trim().toLowerCase();
 const generatedBac = (item: PublicGiftItem) => ["bac-wasser-3ml", "bac-water-3ml"].includes(norm(item.shopProductId));
+
+/** A gift campaign excludes codes, not authenticated wallet balances or self-order identity. */
+export function assertMultiBuyAllowsCodes(
+  items: readonly PublicGiftItem[],
+  config: MultiBuyGiftConfig,
+  input: { discountCode?: string | null; partnerCode?: string | null; kwkCode?: string | null; rppReferralCode?: string | null },
+  now = Date.now(),
+): void {
+  const active = config.enabled && (!config.expiresAt || (Number.isFinite(Date.parse(config.expiresAt)) && now < Date.parse(config.expiresAt)));
+  if (!active || !items.some(item => item.isFreeGift && !generatedBac(item))) return;
+  if ([input.discountCode, input.partnerCode, input.kwkCode, input.rppReferralCode].some(code => code?.trim())) {
+    throw new Error("MULTIBUY_CODES_NICHT_KOMBINIERBAR: 3 für 2 ist nicht mit anderen Codes kombinierbar. Vorhandenes Guthaben kann weiterhin eingelöst werden.");
+  }
+}
+
+/** Expired, recognizable generated gifts are removed, never charged or carried into a new order. */
+export function removeExpiredMultiBuyGifts<T extends PublicGiftItem>(items: readonly T[], config: MultiBuyGiftConfig, now = Date.now()): T[] {
+  const expiry = config.expiresAt ? Date.parse(config.expiresAt) : NaN;
+  if (!Number.isFinite(expiry) || now < expiry) return [...items];
+  return items.filter(item => !(item.isFreeGift && item.price === 0 && !generatedBac(item) && /^2f3 Gratis(?:$|\s*\()/i.test(item.variant || "")));
+}
 
 /** BAC is independently removed/rebuilt from canonical paid-vial entitlement.
  * Other free merchandise requires the same paid variant and an active server

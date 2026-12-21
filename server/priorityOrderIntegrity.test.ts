@@ -663,3 +663,48 @@ test('bank markers and applied/resolved Wise evidence with missing paidAt remain
  assert.deepEqual(await editSnapshot(),before);assert.deepEqual((await pool.query('SELECT * FROM wise_payment_ledger ORDER BY transfer_id')).rows,ledger);assert.deepEqual((await pool.query('SELECT * FROM wise_payment_review_resolutions ORDER BY transfer_id')).rows,resolutions);
  assert.equal(await count('priority_order_actions'),0);assert.equal(external,0);
 });
+
+async function seedMultiBuy(expiresAt = '2099-01-01T00:00:00Z', enabled = true) {
+  for (const [key, value] of [['promo_2for3_enabled',String(enabled)],['promo_2for3_expires_at',expiresAt],['promo_2for3_mode','all'],['promo_2for3_products','[]']])
+    await pool.query('INSERT INTO shop_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value',[key,value]);
+}
+function multiBuyInput(extra:any={}) {
+  const paid = {...input().items[0],quantity:2};
+  return input({items:[paid,{...paid,price:0,quantity:1,isFreeGift:true,variant:'2f3 Gratis (10 mg)'}],subtotal:40,total:58,...extra});
+}
+test('MULTIBUY actual checkout rejects every code family before order, stock or wallet changes',async()=>{
+  await seedMultiBuy();await seedCheckoutCredit();
+  for (const field of ['discountCode','partnerCode','kwkCode','rppReferralCode'])
+    await assert.rejects(caller().create(multiBuyInput({[field]:field === 'rppReferralCode' ? 'RPP-ABCD-EFGH-IJKL-MNOP' : 'ANYCODE'})),/MULTIBUY_CODES_NICHT_KOMBINIERBAR/);
+  assert.equal(await count('orders'),0);assert.equal(await count('stock_history'),0);assert.equal(await stock(),10);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM kwk_ledger WHERE type='redeemed'")).rows[0].n,0);assert.equal(external,0);
+});
+test('MULTIBUY actual KWK wallet debit remains authorized, atomic and replay-safe with three physical units',async()=>{
+  await seedMultiBuy();await seedCheckoutCredit();
+  const body=multiBuyInput({kwkCreditUsed:10,kwkCreditToken:createKwkToken(1)});
+  const result=await caller().create(body);
+  const saved=(await pool.query('SELECT subtotal,discount,total,kwk_credit_used FROM orders')).rows[0];
+  assert.deepEqual(saved,{subtotal:'40.00',discount:'10.00',total:'48.00',kwk_credit_used:'10.00'});
+  assert.equal(await stock(),7);
+  assert.equal((await pool.query('SELECT credit_available FROM kwk_accounts WHERE id=1')).rows[0].credit_available,'40.00');
+  assert.equal((await caller().create(body)).orderId,result.orderId);
+  assert.equal(await stock(),7);assert.equal(await count('orders'),1);
+  assert.equal((await pool.query("SELECT count(*)::int n FROM kwk_ledger WHERE type='redeemed'")).rows[0].n,1);assert.equal(external,0);
+});
+test('MULTIBUY actual authenticated partner wallet preview keeps self-order identity and available credit',async()=>{
+  await seedMultiBuy();
+  await pool.query("INSERT INTO partner_programs(key,label,customer_discount_policy,commission_policy,settlement_method,allow_self_order_credit,active) VALUES('partner','Synthetic partner','each_valid_code_use','each_paid_code_order','shop_credit',true,true)");
+  await pool.query("INSERT INTO partners(id,name,email,code,partner_number,program_key,credit_balance,customer_discount_percent,commission_percent,country) VALUES(31,'Synthetic Owner','synthetic@example.test','OWN31','OWN-31','partner',50,10,10,'CH')");
+  const preview=orderRouter.createCaller({req:{headers:{}},res:{},user:null,operationsPreview:{partnerId:31}} as any);
+  const result:any=await preview.create(multiBuyInput({partnerNumber:'OWN-31',creditUsed:10}));
+  assert.equal(result.operationsPreview.subtotal,40);assert.equal(result.operationsPreview.total,44);
+  assert.equal((await pool.query('SELECT credit_balance FROM partners WHERE id=31')).rows[0].credit_balance,'50.00');
+  assert.equal(await count('orders'),0);assert.equal(await count('stock_history'),0);assert.equal(await stock(),10);assert.equal(external,0);
+});
+test('MULTIBUY expired generated gift does not block checkout or become a charged line',async()=>{
+  await seedMultiBuy('2020-01-01T00:00:00Z',false);
+  const result=await caller().create(multiBuyInput());
+  assert.equal((await pool.query('SELECT total FROM orders WHERE order_id=$1',[result.orderId])).rows[0].total,'58.00');
+  assert.equal((await pool.query('SELECT count(*)::int n FROM order_items WHERE order_id=$1',[result.orderId])).rows[0].n,1);
+  assert.equal(await stock(),8);assert.equal(external,0);
+});

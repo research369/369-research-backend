@@ -104,7 +104,7 @@ import { isFinanciallyPaidStatus } from "./paidFinancialStatus.js";
 import { assertExclusiveCampaignAllowsBenefits, isStrictExclusiveCampaign } from "./exclusiveCampaignPolicy.js";
 import { resolveTrustedColdShippingItems, normalizePublicCheckoutPricingOptions } from "./coldShippingCatalog.js";
 import { getColdShippingAvailability } from "./coldShippingAvailability.js";
-import { authorizePublicGiftLines, type MultiBuyGiftConfig } from "./publicGiftAuthorization.js";
+import { assertMultiBuyAllowsCodes, authorizePublicGiftLines, removeExpiredMultiBuyGifts, type MultiBuyGiftConfig } from "./publicGiftAuthorization.js";
 import { cleanBundleWater, paidWaterBinding, reconcileFreeBacWaterForShopOrder } from "./freeBacWaterService.js";
 import { refreshCustomerOrderMetrics } from "./customerMetricsService.js";
 import { isCommercialOrder, isCompletedCommercialOrder } from "./commercialOrderMetrics.js";
@@ -384,6 +384,21 @@ export const orderRouter = router({
         kwkDiscount: input.kwkDiscount,
       });
 
+      // This is deliberately NOT the exclusive-percent campaign policy: wallets remain allowed.
+      let multiBuy: MultiBuyGiftConfig = { enabled: false, expiresAt: null, mode: "all", products: [] };
+      const nonBacGifts = input.items.some(item => item.isFreeGift && !["bac-wasser-3ml", "bac-water-3ml"].includes((item.shopProductId || "").trim().toLowerCase()));
+      if (!isAuthenticatedWawiManualSale && nonBacGifts && !strictExclusiveCampaign) {
+        const rows = await db.select({ key: shopSettings.key, value: shopSettings.value }).from(shopSettings)
+          .where(inArray(shopSettings.key, ["promo_2for3_enabled", "promo_2for3_expires_at", "promo_2for3_mode", "promo_2for3_products"]));
+        const settings = new Map(rows.map(row => [row.key, row.value]));
+        let products: string[] = [];
+        try { const parsed = JSON.parse(settings.get("promo_2for3_products") || "[]"); if (Array.isArray(parsed)) products = parsed.filter(value => typeof value === "string"); } catch { /* existing gift validation rejects malformed filters */ }
+        const mode = settings.get("promo_2for3_mode");
+        multiBuy = { enabled: settings.get("promo_2for3_enabled") === "true", expiresAt: settings.get("promo_2for3_expires_at") || null, mode: mode === "include" || mode === "exclude" ? mode : "all", products };
+        input.items = removeExpiredMultiBuyGifts(input.items, multiBuy);
+        assertMultiBuyAllowsCodes(input.items, multiBuy, { ...input, rppReferralCode: requestedRppCodes.referralCode });
+      }
+
       // A public Creator/Partner code is a server-authoritative commercial term.
       // Its customer discount is never accepted from the browser. Creator codes
       // are reusable by policy; exact terms are snapshotted with the new order.
@@ -597,17 +612,6 @@ export const orderRouter = router({
           isActive: articles.isActive,
           shopVisible: articles.shopVisible,
         }).from(articles);
-        const nonBacGifts = input.items.some((item) => item.isFreeGift && !["bac-wasser-3ml", "bac-water-3ml"].includes((item.shopProductId || "").trim().toLowerCase()));
-        let multiBuy: MultiBuyGiftConfig = { enabled: false, expiresAt: null, mode: "all", products: [] };
-        if (nonBacGifts && !strictExclusiveCampaign) {
-          const rows = await db.select({ key: shopSettings.key, value: shopSettings.value }).from(shopSettings)
-            .where(inArray(shopSettings.key, ["promo_2for3_enabled", "promo_2for3_expires_at", "promo_2for3_mode", "promo_2for3_products"]));
-          const settings = new Map(rows.map((row) => [row.key, row.value]));
-          let products: string[] = [];
-          try { const parsed = JSON.parse(settings.get("promo_2for3_products") || "[]"); if (Array.isArray(parsed)) products = parsed.filter((value) => typeof value === "string"); } catch { /* fail closed for malformed filtering */ }
-          const mode = settings.get("promo_2for3_mode");
-          multiBuy = { enabled: settings.get("promo_2for3_enabled") === "true", expiresAt: settings.get("promo_2for3_expires_at") || null, mode: mode === "include" || mode === "exclude" ? mode : "all", products };
-        }
         authorizePublicGiftLines(input.items, catalog, multiBuy, strictExclusiveCampaign);
         const repriced = repricePublicCheckoutItems(input.items, catalog);
         input.items = repriced.items;

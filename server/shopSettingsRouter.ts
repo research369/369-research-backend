@@ -301,7 +301,7 @@ export const shopSettingsRouter = router({
         ? Math.max(0, Math.floor((new Date(expiresAt).getTime() - Date.now()) / 1000))
         : null;
 
-      return { enabled, expiresAt, remainingSeconds, mode, products };
+      return { enabled, expiresAt, remainingSeconds, mode, products, stackWithCodes: false, allowCredit: true };
     }),
 
   // ─── ADMIN: Set 2-for-3 promo ────────────────────────────────────
