@@ -44,9 +44,9 @@ export async function putProductQrDocument(key: string, body: Buffer, contentTyp
   }));
 }
 
-export async function getProductQrDocument(key: string) {
+export async function getProductQrDocument(key: string, range?: string) {
   const config = configuration();
-  return getClient(config).send(new GetObjectCommand({ Bucket: config.bucket, Key: key }));
+  return getClient(config).send(new GetObjectCommand({ Bucket: config.bucket, Key: key, Range: range }));
 }
 
 export async function deleteProductQrDocument(key: string): Promise<void> {

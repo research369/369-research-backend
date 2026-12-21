@@ -82,4 +82,20 @@ test("public QR and editor provide the common guide without changing saved pages
   await caller.savePage({ articleId: 106, protocolText: page.protocolText, productNote: page.productNote, videos: page.videos, recommendedShopProductIds: page.recommendedShopProductIds });
   assert.deepEqual((await caller.page({ articleId: 106 })).videos, [otherVideo]);
   assert.deepEqual((await caller.page({ articleId: 106 })).defaultVideos, [PEPTIDE_MIXING_GUIDE]);
+
+  const short = {title:"Produktvideo",url:"https://q.369research.eu/i/media/"+"a".repeat(64)+".mp4"};
+  const update = {articleId:106,protocolText:page.protocolText,productNote:page.productNote,recommendedShopProductIds:page.recommendedShopProductIds};
+  await caller.savePage({...update,videos:[otherVideo,short]});
+  assert.deepEqual((await caller.page({articleId:106})).videos,[otherVideo,short]);
+  const token = tokenSnapshot.find(row=>row.article_id===106)!.token;
+  const response = await fetch(root+"/i/"+token);
+  assert.match(response.headers.get("content-security-policy")!, /media-src 'self'/);
+  const html = await response.text();
+  assert.ok(html.includes('src="/i/media/'+'a'.repeat(64)+'.mp4"'));
+  assert.ok(html.includes('poster="/i/media/'+'a'.repeat(64)+'.jpg"'));
+  assert.equal((html.match(/<video /g)||[]).length,1);
+  assert.equal((await fetch(root+"/i/media/"+"b".repeat(64)+".mp4")).status,404);
+  assert.equal((await fetch(root+"/i/media/other.pdf")).status,404);
+  await assert.rejects(caller.savePage({...update,videos:[{...short,url:short.url+"?fake=1"}]}));
+  await assert.rejects(caller.savePage({...update,videos:[{...short,url:short.url.replace("q.369research.eu","other.example")}]}));
 });

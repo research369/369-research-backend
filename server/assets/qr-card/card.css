@@ -51,3 +51,5 @@ main { width: min(100%, 460px); margin: auto; }
 a.channel-link:hover { border-color: #829fb7; }
 a.channel-link:focus-visible { outline: 3px solid #076da1; outline-offset: 2px; }
 .channel-links[hidden], .channel-link[hidden] { display: none; }
+
+.qr-short { display:block; width:100%; max-width:360px; max-height:72vh; aspect-ratio:9/16; margin:12px auto 0; border-radius:12px; background:#0b1528; object-fit:contain; }
