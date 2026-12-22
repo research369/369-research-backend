@@ -738,3 +738,94 @@ test('TIRZE50 actual checkout substitutes two paid and one free unit using neutr
   assert.equal((await caller().create(body)).orderId,result.orderId);
   assert.equal(await stock(183),1);assert.equal(await stock(51),5);assert.equal(await count('orders'),1);assert.equal(external,0);
 });
+
+// Unbooked legacy plain-accessory repair: real admin route, local synthetic data only.
+async function seedUnbookedBac() {
+  const orderId='369-11494';
+  await seedOrder(orderId,{subtotal:'8',discount:'0',shipping:'8',shippingCountry:'de',total:'16'});
+  await pool.query('DELETE FROM order_items WHERE order_id=$1',[orderId]);
+  await db.insert(orderItems).values({id:3265,orderId,name:'Bac Wasser 3ml',variant:'5x 3ml – 15€',type:'accessory',price:'4',quantity:2,articleId:null,isNasalSpray:false,isNasalDiySet:false,isPlugPlay:false});
+  await pool.query(`INSERT INTO articles(id,sku,name,stock,is_active,category,selling_price,variants)
+    VALUES(171,'20AB3CD','BAC Wasser 3 ml',100,1,'Zubehör',7,'[]')`);
+  const p=await editPayload(orderId);
+  return {...p,items:[{...p.items[0],name:'BAC Wasser 3 ml',variant:undefined,articleId:171,quantity:15,price:2}],subtotal:30,discount:0,shipping:8,total:38};
+}
+test('BAC unbooked ACTUAL order.update: binds canonical article, keeps row ID, books full 15 not delta 13; concurrent/reloaded replay is no-op without returns or sends',async()=>{
+  const p=await seedUnbookedBac();const before=await editSnapshot();
+  assert.equal(before.order_items[0].id,3265);assert.equal(before.order_items[0].article_id,null);assert.equal(before.order_items[0].quantity,2);assert.equal(before.stock_history.length,0);
+  const results=await Promise.all([caller().update(p),caller().update(p)]);
+  assert.equal(results.filter(r=>r.unchanged).length,1);assert.equal(await stock(171),85);
+  const after=await editSnapshot(),item=after.order_items[0],o=after.orders[0];
+  assert.equal(item.id,3265);assert.equal(item.article_id,171);assert.equal(item.quantity,15);assert.equal(item.price,'2.00');assert.equal(item.name,'BAC Wasser 3 ml');assert.equal(item.variant,null);assert.equal(item.type,'accessory');
+  for(const flag of ['is_nasal_spray','is_nasal_diy_set','is_plug_play'])assert.equal(item[flag],false);
+  assert.deepEqual([o.subtotal,o.discount,o.shipping,o.total],['30.00','0.00','8.00','38.00']);
+  for(const field of ['status','paid_at','shipped_at','payment_method','shipping_country','email'])assert.deepEqual(o[field],before.orders[0][field]);
+  assert.equal(after.stock_history.length,1);const h=after.stock_history[0];
+  assert.deepEqual([h.article_id,h.quantity_before,h.quantity_change,h.quantity_after,h.change_type,h.order_id,h.user_name],[171,100,-15,85,'verkauf',p.orderId,'local-admin']);
+  assert.equal(after.priority_stock_returns.length,0);assert.equal(after.priority_order_actions.length,1);assert.equal(after.priority_order_actions[0].stock_units,15);
+  const audit=JSON.parse(after.priority_order_actions[0].reason);assert.equal(audit.beforeItems[0].shape.articleId,null);assert.equal(audit.afterItems[0].shape.articleId,171);assert.equal(audit.paymentOrRefundInitiated,false);
+  assert.equal((await caller().update(await editPayload(p.orderId))).unchanged,true);assert.equal((await caller().update(p)).unchanged,true);assert.deepEqual(await editSnapshot(),after);
+  assert.deepEqual(after.priority_order_tasks,before.priority_order_tasks);assert.deepEqual(after.partner_transactions,before.partner_transactions);assert.deepEqual(after.kwk_ledger,before.kwk_ledger);assert.deepEqual(after.invoices,before.invoices);
+  assert.equal(after.articles.find((a:any)=>a.id===171).selling_price,'7.00');assert.equal(external,0);
+});
+test('BAC unbooked ACTUAL order.update: UI null article ID and legacy pack text resolve whitespace/NFKC-only exact canonical name; reload persists ID and replays once',async()=>{
+  const p=await seedUnbookedBac();p.items=[{...p.items[0],name:'Bac Wasser3ml',variant:'5x 3ml – 15€',articleId:null}];
+  assert.equal((await caller().update(p as any)).unchanged,false);assert.equal(await stock(171),85);
+  const item=(await pool.query('SELECT * FROM order_items WHERE order_id=$1',[p.orderId])).rows[0];
+  assert.equal(item.id,3265);assert.equal(item.article_id,171);assert.equal(item.name,'Bac Wasser3ml');assert.equal(item.variant,'5x 3ml – 15€');assert.equal(item.quantity,15);assert.equal(item.price,'2.00');
+  const audit=JSON.parse((await pool.query('SELECT reason FROM priority_order_actions WHERE order_id=$1',[p.orderId])).rows[0].reason);assert.equal(audit.afterItems[0].shape.articleId,171);
+  const after=await editSnapshot();assert.equal((await caller().update(await editPayload(p.orderId))).unchanged,true);assert.deepEqual(await editSnapshot(),after);assert.equal(await count('stock_history'),1);assert.equal(await count('priority_stock_returns'),0);assert.equal(external,0);
+});
+test('BAC unbooked ACTUAL order.update: NFKC and Unicode whitespace normalize, but never fuzzy alias/dosage matching',async()=>{
+  const p=await seedUnbookedBac();p.items=[{...p.items[0],name:'ＢＡＣ\u00a0Wasser\t3\u2003ml',articleId:null}];
+  await caller().update(p as any);assert.equal(await stock(171),85);assert.equal((await pool.query('SELECT article_id FROM order_items WHERE id=3265')).rows[0].article_id,171);assert.equal(external,0);
+});
+test('BAC unbooked ACTUAL order.update: missing/inactive/mismatched target and dosage/name changes reject with complete rollback',async()=>{
+  const p=await seedUnbookedBac();
+  for(const patch of [{articleId:999999},{articleId:9003},{name:'BAC Wasser 10 ml'},{name:'BAC Wasser 3 ml (GRATIS)',articleId:null},{name:'BAC Water 3 ml',articleId:null},{articleId:null,name:'BAC Wasser 3.0 ml'}]){
+    const before=await editSnapshot();await assert.rejects(caller().update({...p,items:[{...p.items[0],...patch}]} as any),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);
+  }
+  await pool.query('UPDATE articles SET is_active=0 WHERE id=171');
+  for(const articleId of [171,null]){const before=await editSnapshot();await assert.rejects(caller().update({...p,items:[{...p.items[0],articleId}]} as any),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);}
+  assert.equal(await stock(171),100);assert.equal(external,0);
+});
+test('BAC unbooked ACTUAL order.update: multiple active normalized catalog candidates reject even explicit ID; inactive duplicate is not a candidate',async()=>{
+  const p=await seedUnbookedBac();
+  await pool.query(`INSERT INTO articles(id,sku,name,stock,is_active,category,selling_price) VALUES(172,'LOCAL-DUPLICATE','Bac Wasser3ml',100,1,'Zubehör',2)`);
+  for(const articleId of [171,null]){const before=await editSnapshot();await assert.rejects(caller().update({...p,items:[{...p.items[0],articleId}]} as any),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);}
+  await pool.query('UPDATE articles SET is_active=0 WHERE id=172');await caller().update(p);assert.equal(await stock(171),85);assert.equal(await stock(172),100);assert.equal(external,0);
+});
+test('BAC unbooked ACTUAL order.update: insufficient FULL demand and post-stock item failure roll header/item/stock/audit back; retry books 15 once',async()=>{
+  const p=await seedUnbookedBac();await pool.query('UPDATE articles SET stock=14 WHERE id=171');
+  let before=await editSnapshot();await assert.rejects(caller().update(p),conflict('invalid_stock'));assert.deepEqual(await editSnapshot(),before);
+  await pool.query('UPDATE articles SET stock=100 WHERE id=171');await pool.query(`CREATE OR REPLACE FUNCTION priority_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'LOCAL_INJECTED'; END $$;
+    CREATE TRIGGER priority_fail_item BEFORE UPDATE ON order_items FOR EACH ROW EXECUTE FUNCTION priority_fail()`);
+  before=await editSnapshot();await assert.rejects(caller().update(p),/LOCAL_INJECTED|Failed query/);assert.deepEqual(await editSnapshot(),before);
+  await pool.query('DROP TRIGGER priority_fail_item ON order_items');await caller().update(p);assert.equal(await stock(171),85);assert.equal(await count('stock_history'),1);assert.equal(await count('priority_order_actions'),1);assert.equal(await count('priority_stock_returns'),0);assert.equal(external,0);
+});
+test('BAC unbooked ACTUAL order.update: all old form flags and untracked peptide/mixed positions retain strict review guards',async()=>{
+  const p=await seedUnbookedBac();
+  for(const flag of ['is_nasal_spray','is_nasal_diy_set','is_plug_play']){
+    await pool.query(`UPDATE order_items SET ${flag}=true WHERE id=3265`);const before=await editSnapshot();await assert.rejects(caller().update(p),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);await pool.query(`UPDATE order_items SET ${flag}=false WHERE id=3265`);
+  }
+  await pool.query("UPDATE order_items SET type='peptide' WHERE id=3265");let before=await editSnapshot();await assert.rejects(caller().update(p),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);
+  await pool.query("UPDATE order_items SET type='accessory' WHERE id=3265");
+  await db.insert(orderItems).values({orderId:p.orderId,name:'Untracked peptide',type:'peptide',price:'0',quantity:1});
+  const mixed=await editPayload(p.orderId,{items:[p.items[0],...(await editPayload(p.orderId)).items.filter((i:any)=>i.id!==3265)],subtotal:30,discount:0,shipping:8,total:38});
+  before=await editSnapshot();await assert.rejects(caller().update(mixed),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);assert.equal(await stock(171),100);assert.equal(external,0);
+});
+test('BAC unbooked ACTUAL order.update: mixed new peptide, missing/new explicit invalid ID and empty plan cannot open the accessory branch',async()=>{
+  const p=await seedUnbookedBac();
+  for(const patch of [{items:[{...p.items[0],type:'peptide'}]},{items:[{...p.items[0],articleId:0}]},{items:[{...p.items[0],articleId:-1}]},{items:[{...p.items[0],articleId:1.5}]},{items:[],subtotal:0,total:8}]){
+    const before=await editSnapshot();await assert.rejects(caller().update({...p,...patch} as any));assert.deepEqual(await editSnapshot(),before);
+  }
+  assert.equal(await stock(171),100);assert.equal(external,0);
+});
+test('BAC unbooked ACTUAL order.update: any original history or return mapping prevents the no-history branch without phantom returns',async()=>{
+  const p=await seedUnbookedBac();const original=await movement(p.orderId,171,-2);
+  let before=await editSnapshot();await assert.rejects(caller().update(p),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);
+  const returned=await movement(p.orderId,171,2,'retoure');
+  await pool.query("INSERT INTO priority_stock_returns(order_id,original_movement_id,return_movement_id,reason,actor) VALUES($1,$2,$3,'Local guard fixture','local-admin')",[p.orderId,original,returned]);
+  await pool.query('UPDATE stock_history SET order_id=\'OTHER-LOCAL\' WHERE order_id=$1',[p.orderId]);
+  before=await editSnapshot();await assert.rejects(caller().update(p),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);assert.equal(await stock(171),100);assert.equal(external,0);
+});

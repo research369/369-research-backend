@@ -18,6 +18,30 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
   const sales = unresolved.filter((h:any)=>h.changeType==='verkauf' && h.quantityChange<0);
   if (unresolved.some((h:any)=>h.changeType!=='verkauf' || h.quantityChange>=0 || !Number.isSafeInteger(h.quantityChange) || h.quantityAfter-h.quantityBefore!==h.quantityChange)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
 
+  // Historic plain accessories were not booked by checkout. Only an entirely
+  // untracked, form-free accessory order can bind one exact active catalog name.
+  // There is no original sale to return: book FULL new demand, never its delta.
+  if (history.length===0 && returns.length===0 && oldItems.length>0 && oldItems.every(i=>i.type==='accessory' && i.articleId===null && i.isNasalSpray===false && i.isNasalDiySet===false && i.isPlugPlay===false)) {
+    if (!inputItems.length || inputItems.some(i=>i.type!=='accessory' || (i.articleId!=null && (!Number.isSafeInteger(i.articleId) || i.articleId<=0)) || i.isNasalSpray || i.isNasalDiySet || i.isPlugPlay)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+    const normalizeName=(name:string)=>name.normalize('NFKC').toLowerCase().replace(/\s/g,'');
+    const catalog:any[]=await tx.select().from(articles).where(eq(articles.isActive,1));
+    const resolved=inputItems.map(item=>{
+      const candidates=catalog.filter(article=>normalizeName(article.name)===normalizeName(item.name));
+      if (candidates.length!==1 || (item.articleId!=null && item.articleId!==candidates[0].id)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+      return candidates[0].id;
+    });
+    const demand=new Map<number,number>();
+    inputItems.forEach((item,index)=>demand.set(resolved[index],(demand.get(resolved[index]) || 0)+item.quantity));
+    const ids=[...demand.keys()].sort((a,b)=>a-b);
+    const locked:any[]=await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update');
+    const byId=new Map(locked.map(article=>[article.id,article]));
+    if (locked.length!==ids.length || inputItems.some((item,index)=>{const article=byId.get(resolved[index]);return !article || article.isActive!==1 || normalizeName(article.name)!==normalizeName(item.name);})) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+    for (const article of locked) await applyStockMovement(tx,{articleId:article.id,sku:article.sku,expectedStock:article.stock,change:-demand.get(article.id)!,type:'verkauf',reason:'Admin unbooked accessory order edit',orderId:order.orderId,actor});
+    // The caller persists these IDs and includes them in the same atomic audit.
+    inputItems.forEach((item,index)=>{item.articleId=resolved[index];});
+    return [...demand.values()].reduce((sum,n)=>sum+n,0);
+  }
+
   // Pure additions/increments can be applied independently of unrelated legacy rows.
   const retained = new Set(matches.filter(Boolean).map(i=>i.id));
   const additive = retained.size===oldItems.length && inputItems.every((item,index)=> {
