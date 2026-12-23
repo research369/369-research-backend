@@ -2,13 +2,14 @@ import { eq, inArray, sql } from 'drizzle-orm';
 import { articles, stockHistory } from '../drizzle/schema.js';
 import { resultRows } from './priorityOrderIntegrity.js';
 import { applyStockMovement } from './stockMovementService.js';
-import { returnOrderStock } from './orderStockReturnService.js';
+import { isUnbookedPlainAccessory, returnOrderStock } from './orderStockReturnService.js';
+import { reduceOrderStock, type PackBindingUpdate } from './orderStockReduction.js';
 
 const identity = (i: any) => JSON.stringify({ name:i.name, dosage:i.dosage || '', variant:i.variant || '', type:i.type });
 const shape = (items: any[]) => JSON.stringify(items.map(i => ({ identity:identity(i), quantity:i.quantity, articleId:i.articleId || null })).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))));
 
 /** Caller owns the order lock. Unchanged legacy/DIY rows never need reconstruction. */
-export async function editOrderStock(tx: any, order: any, inputItems: any[], oldItems: any[], matches: any[], actor: string) {
+export async function editOrderStock(tx: any, order: any, inputItems: any[], oldItems: any[], matches: any[], actor: string, bindingUpdates: PackBindingUpdate[]) {
   if (shape(oldItems) === shape(inputItems) && inputItems.every((item,index)=>matches[index] && identity(item)===identity(matches[index]) && (item.articleId||null)===(matches[index].articleId||null))) return 0;
   const history = await tx.select().from(stockHistory).where(eq(stockHistory.orderId,order.orderId));
   const returns = resultRows(await tx.execute(sql`SELECT original_movement_id,return_movement_id FROM priority_stock_returns WHERE order_id=${order.orderId}`));
@@ -21,7 +22,12 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
   // Historic plain accessories were not booked by checkout. Only an entirely
   // untracked, form-free accessory order can bind one exact active catalog name.
   // There is no original sale to return: book FULL new demand, never its delta.
-  if (history.length===0 && returns.length===0 && oldItems.length>0 && oldItems.every(i=>i.type==='accessory' && i.articleId===null && i.isNasalSpray===false && i.isNasalDiySet===false && i.isPlugPlay===false)) {
+  const onlyReductions = inputItems.length > 0 && inputItems.every((item,index) => {
+    const old = matches[index];
+    return old && identity(old)===identity(item) && (old.articleId || null)===(item.articleId || null) && item.quantity<=old.quantity;
+  });
+  if (history.length===0 && returns.length===0 && oldItems.length>0 && oldItems.every(isUnbookedPlainAccessory)) {
+    if (onlyReductions) return 0;
     if (!inputItems.length || inputItems.some(i=>i.type!=='accessory' || (i.articleId!=null && (!Number.isSafeInteger(i.articleId) || i.articleId<=0)) || i.isNasalSpray || i.isNasalDiySet || i.isPlugPlay)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
     const normalizeName=(name:string)=>name.normalize('NFKC').toLowerCase().replace(/\s/g,'');
     const catalog:any[]=await tx.select().from(articles).where(eq(articles.isActive,1));
@@ -40,6 +46,11 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
     // The caller persists these IDs and includes them in the same atomic audit.
     inputItems.forEach((item,index)=>{item.articleId=resolved[index];});
     return [...demand.values()].reduce((sum,n)=>sum+n,0);
+  }
+
+  if (onlyReductions) {
+    const retainedUnits = new Map<number,number>(inputItems.map((item,index) => [matches[index].id,item.quantity]));
+    return reduceOrderStock(tx,order.orderId,oldItems,retainedUnits,sales,actor,bindingUpdates);
   }
 
   // Pure additions/increments can be applied independently of unrelated legacy rows.

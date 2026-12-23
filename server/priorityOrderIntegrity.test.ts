@@ -829,3 +829,68 @@ test('BAC unbooked ACTUAL order.update: any original history or return mapping p
   await pool.query('UPDATE stock_history SET order_id=\'OTHER-LOCAL\' WHERE order_id=$1',[p.orderId]);
   before=await editSnapshot();await assert.rejects(caller().update(p),conflict('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED'));assert.deepEqual(await editSnapshot(),before);assert.equal(await stock(171),100);assert.equal(external,0);
 });
+
+test('actual order.update removes a scanned, booked position from a paid mixed order without touching other positions, scans or invoice',async()=>{
+ const orderId='PAID-MIXED-REMOVAL';
+ await seedOrder(orderId,{status:'bezahlt',paidAt:new Date(),subtotal:'20',total:'38'});
+ await db.insert(orderItems).values([
+   {orderId,name:'Free accessory',type:'accessory',price:'0',quantity:1},
+   {orderId,name:'Booked A',type:'peptide',price:'0',quantity:1,articleId:9001},
+   {orderId,name:'Booked B',type:'accessory',price:'0',quantity:1,articleId:9003},
+ ]);
+ await pool.query("INSERT INTO invoices(invoice_number,order_number,date,date_iso,total_gross,html) VALUES('REMOVAL-INV',$1,'20.11.2026','2026-11-20',38,'unchanged')",[orderId]);
+ await movement(orderId,9001,-1);await movement(orderId,9003,-1);
+ const p=await editPayload(orderId);
+ const a=p.items.find((i:any)=>i.articleId===9001);
+ const b=p.items.find((i:any)=>i.articleId===9003);
+ await pool.query(`INSERT INTO pack_unit_scans(order_id,request_id,line_key,sku,actor) VALUES
+  ($1,'afc8824a-d2d5-4afe-b375-1f12be0ae157',$2,'SYNTHETIC-10MG','admin/1'),
+  ($1,'69a9df44-af2b-4691-a561-4da28749f690',$3,'BAC-10ML','admin/1')`,[orderId,`i/${a.id}/9001/test/1`,`i/${b.id}/9003/test/1`]);
+ const change={...p,items:p.items.filter((item:any)=>item.id!==a.id)};
+ assert.equal((await caller().update(change)).unchanged,false);
+ assert.equal(await stock(9001),10);
+ assert.equal(await stock(9003),9);
+ assert.equal(await count('priority_stock_returns'),1);
+ assert.equal(await count('pack_unit_scans'),1);
+ assert.deepEqual((await editPayload(orderId)).items,change.items);
+ assert.equal((await pool.query('SELECT html FROM invoices WHERE order_number=$1',[orderId])).rows[0].html,'unchanged');
+ assert.equal((await caller().update(change)).unchanged,true);
+ const remaining=await editPayload(orderId);
+ const dropsUnbooked={...remaining,items:remaining.items.filter((i:any)=>i.name!=='Original requested variant'),subtotal:0,total:18};
+ await caller().update(dropsUnbooked);
+ assert.equal(await count('priority_stock_returns'),1);
+ assert.equal(await stock(9003),9);
+ await assert.rejects(caller().delete({orderId}),/ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED/);
+ assert.equal((await caller().cancel({orderId,restock:true,reason:'Synthetic explicit cancellation'})).restoredStock,1);
+ assert.equal(await stock(9003),10);
+ assert.equal(external,0);
+});
+
+test('actual order.update reduces an ID-less checkout position using the original pack binding and retains the binding at the new quantity',async()=>{
+ const p0=input({items:[{...input().items[0],quantity:3}],subtotal:60,total:78});
+ const {orderId}=await caller().create(p0);
+ const p=await editPayload(orderId);
+ assert.equal(p.items[0].articleId,undefined);
+ const changed={...p,items:[{...p.items[0],quantity:2}],subtotal:40,total:58};
+ await caller().update(changed);
+ assert.equal(await stock(9001),8);
+ const binding=(await pool.query(`SELECT m.units,m.source_hash=md5(jsonb_build_array(i.name,i.variant,i.dosage,i.type,i.quantity,i.article_id,i.is_plug_play,i.is_nasal_diy_set,i.is_nasal_spray)::text) AS valid
+ FROM pack_line_articles m JOIN order_items i ON i.id=m.item_id WHERE i.order_id=$1`,[orderId])).rows[0];
+ assert.deepEqual(binding,{units:2,valid:true});
+ assert.equal((await caller().delete({orderId})).restoredStock,2);
+ assert.equal(await stock(9001),10);
+ assert.equal((await caller().delete({orderId})).alreadyDeleted,true);
+ assert.equal(await stock(9001),10);
+});
+
+test('actual deletion of an unbooked plain accessory returns no phantom stock, and missing peptide evidence still blocks it',async()=>{
+ await seedOrder('UNBOOKED-DELETE');
+ await pool.query("UPDATE order_items SET type='accessory' WHERE order_id='UNBOOKED-DELETE'");
+ const preview=await caller().cleanupPreview({orderId:'UNBOOKED-DELETE'});
+ assert.equal(preview.deletion.restockEligible,true);
+ assert.equal((await caller().delete({orderId:'UNBOOKED-DELETE'})).restoredStock,0);
+ assert.equal(await count('stock_history'),0);
+ await seedOrder('MISSING-DELETE');
+ await assert.rejects(caller().delete({orderId:'MISSING-DELETE'}),/ORDER_STOCK_HISTORY_REVIEW_REQUIRED/);
+ assert.equal(await stock(9001),10);
+});

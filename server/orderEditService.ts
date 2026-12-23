@@ -6,6 +6,8 @@ import { editMoneyCents, editBreakdownShape, editItemShape, validateEditAmounts,
 import { orderEditDerivedTerms } from './orderEditPartnerTerms.js';
 import { editOrderStock } from './orderEditStock.js';
 import { resultRows } from './priorityOrderIntegrity.js';
+import { packSourceFingerprint } from './packLineIdentity.js';
+import type { PackBindingUpdate } from './orderStockReduction.js';
 
 export type OrderEditInput = {
   orderId: string;
@@ -37,7 +39,8 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
     const priorEdits=resultRows(await tx.execute(sql`SELECT reason FROM priority_order_actions WHERE order_id=${order.orderId} AND action LIKE 'edit:%' ORDER BY created_at,action`));
     const firstPaidEdit=priorEdits.map(r=>JSON.parse(r.reason)).find(e=>e.kind==='order_terms_edit' && e.paymentMarkers?.paidAt);
     const originalPaidOrderTotalSnapshot=order.paidAt ? firstPaidEdit?.originalPaidOrderTotalSnapshot ?? firstPaidEdit?.before.total ?? amounts(order).total : null;
-    const stockUnits=await editOrderStock(tx,order,input.items,oldItems,itemMatch.matches,actor);
+    const bindingUpdates: PackBindingUpdate[] = [];
+    const stockUnits=await editOrderStock(tx,order,input.items,oldItems,itemMatch.matches,actor,bindingUpdates);
     await tx.update(orders).set({
       ...amounts(input),discountCode:input.discountCode||null,
       ...(input.discountBreakdown!==undefined ? {discountBreakdown:input.discountBreakdown.map(entry=>({...entry,amount:editMoneyCents(entry.amount)/100}))} : {}),
@@ -53,12 +56,30 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
       if(matched) await tx.update(orderItems).set(values).where(and(eq(orderItems.orderId,input.orderId),eq(orderItems.id,matched.id)));
       else await tx.insert(orderItems).values({orderId:input.orderId,...values,isNasalSpray:false,isNasalDiySet:false,isPlugPlay:false});
     }
+    for (const binding of bindingUpdates) {
+      await tx.execute(sql`
+        INSERT INTO pack_line_articles(item_id,article_id,units,source_hash)
+        SELECT i.id,${binding.articleId},${binding.units},${sql.raw(packSourceFingerprint)}
+        FROM order_items i WHERE i.id=${binding.itemId} AND i.order_id=${order.orderId}
+        ON CONFLICT(item_id,article_id) DO UPDATE SET units=excluded.units,source_hash=excluded.source_hash
+      `);
+    }
+    const affectedPackItems = [
+      ...removed.map(item => item.id),
+      ...itemMatch.matches.flatMap((item,index) => item && editItemShape(item,false)!==editItemShape(input.items[index],false) ? [item.id] : []),
+    ];
+    const clearedScans = affectedPackItems.length ? resultRows(await tx.execute(sql`
+      DELETE FROM pack_unit_scans WHERE order_id=${order.orderId} AND split_part(line_key,'/',1)='i'
+      AND split_part(line_key,'/',2) IN (${sql.join(affectedPackItems.map(id => sql`${String(id)}`),sql`,`)})
+      RETURNING request_id
+    `)).length : 0;
     // A terms amendment is NOT a receipt/refund. Preserve original payment markers
     // and the prior amount in durable evidence; never claim the delta was paid.
     const evidence={version:1,kind:'order_terms_edit',before:amounts(order),after:amounts(input),
       paymentMarkers:{status:order.status,paidAt:order.paidAt,bunqPaymentId:order.bunqPaymentId,bunqMatchedAt:order.bunqMatchedAt},
       totalDeltaCents:editMoneyCents(input.total)-editMoneyCents(order.total),paymentOrRefundInitiated:false,
       originalPaidOrderTotalSnapshot,
+      clearedPackScans:clearedScans,
       unconfirmedTermsDeltaCents:originalPaidOrderTotalSnapshot===null ? null : editMoneyCents(input.total)-editMoneyCents(originalPaidOrderTotalSnapshot),
       originalInvoices:invoices.map(i=>({id:i.id,invoiceNumber:i.invoice_number,orderNumber:i.order_number,totalGross:i.total_gross,htmlSha256:createHash('sha256').update(i.html).digest('hex')})),
       beforeItems:oldItems.map(i=>({id:i.id,shape:JSON.parse(editItemShape(i))})),
