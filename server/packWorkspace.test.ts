@@ -23,6 +23,7 @@ test(
     });
     const network = globalThis.fetch;
     let bookings = 0;
+    const references: string[] = [];
     const labelPdf = Buffer.from("%PDF-1.4\nTest label").toString("base64");
     globalThis.fetch = async (url, options) => {
       if (String(url).startsWith("http://127.0.0.1:"))
@@ -30,8 +31,9 @@ test(
       assert.equal(options?.method, "POST");
       assert.match(String(url), /dhl.*orders\?/);
       bookings++;
+      references.push(JSON.parse(String(options?.body)).shipments[0].refNo);
       return Response.json({
-        items: [{ shipmentNo: "TEST-TRACK-1", label: { b64: labelPdf } }],
+        items: [{ shipmentNo: "TEST-TRACK-" + bookings, label: { b64: labelPdf } }],
       });
     };
     const { getPool, closeDb } = await import("./db.js");
@@ -454,6 +456,49 @@ test(
       await call(pack+"/cartridge-label",admin,{requestId:first.requestId},404);
       assert.equal((await pool.query("SELECT stock FROM articles WHERE id=120")).rows[0].stock,20);
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM stock_history WHERE order_id='PACK-PP'")).rows[0].n,0);
+
+      await pool.query(`
+        INSERT INTO orders(order_id,status,paid_at,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
+          VALUES('PARTIAL-TEST','bezahlt',now(),'Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,300,300);
+        INSERT INTO order_items(id,order_id,name,quantity,article_id,price,type)
+          VALUES(43,'PARTIAL-TEST','Testartikel 10 mg',6,120,50,'peptide');
+        UPDATE batches SET remaining_qty=8 WHERE id=200;
+      `);
+      const partialPath = "/orders/PARTIAL-TEST/partial-shipments";
+      const photoData = "data:image/jpeg;base64,/9j/2Q==";
+      const partRequest = (quantity: number) => ({
+        requestId: randomUUID(), lines: [{ itemId: 43, quantity, batchId: 200 }], weightGrams: 250, photoData,
+      });
+      await call(partialPath, a.secret, undefined, 403);
+      await call(partialPath, admin, partRequest(6), 400);
+      const priorLabelCount = bookings;
+      const partOneRequest = partRequest(2);
+      const partOne = await call(partialPath, admin, partOneRequest);
+      assert.equal(partOne.status, "label_ready");
+      assert.equal((await call(partialPath, admin, partOneRequest)).id, partOne.id);
+      assert.equal(bookings, priorLabelCount + 1);
+      assert.equal((await call(partialPath + "/" + partOne.id + "/label", admin)).pdf, labelPdf);
+      assert.equal((await call(partialPath, admin)).lines[0].remaining, 6);
+      await call(partialPath, admin, partRequest(1), 409);
+      assert.equal((await call(partialPath + "/" + partOne.id + "/dispatch", admin, {})).complete, false);
+      assert.equal((await call(partialPath + "/" + partOne.id + "/dispatch", admin, {})).complete, false);
+      assert.equal((await call(partialPath, admin)).lines[0].remaining, 4);
+      assert.equal((await pool.query("SELECT status FROM orders WHERE order_id='PARTIAL-TEST'")).rows[0].status, "bezahlt");
+      const { drizzle } = await import("drizzle-orm/node-postgres");
+      const { partialShipmentProgress } = await import("./orderPartialShipmentState.js");
+      const listed = await partialShipmentProgress(drizzle(pool), ["PARTIAL-TEST"]);
+      assert.deepEqual(listed.get("PARTIAL-TEST"), { sent: 2, remaining: 4 });
+      assert.equal((await pool.query("SELECT remaining_qty FROM batches WHERE id=200")).rows[0].remaining_qty, 6);
+      await call(partialPath, admin, partRequest(5), 409);
+      const partTwo = await call(partialPath, admin, partRequest(4));
+      assert.notEqual(partTwo.tracking_number, partOne.tracking_number);
+      assert.deepEqual(references.slice(-2), ["PARTIAL-TEST-T1", "PARTIAL-TEST-T2"]);
+      assert.equal((await call(partialPath + "/" + partTwo.id + "/dispatch", admin, {})).complete, true);
+      assert.equal((await call(partialPath + "/" + partTwo.id + "/dispatch", admin, {})).complete, true);
+      assert.equal((await call(partialPath, admin)).lines[0].remaining, 0);
+      assert.deepEqual((await pool.query("SELECT status,total FROM orders WHERE order_id='PARTIAL-TEST'")).rows[0], { status: "versendet", total: "300.00" });
+      assert.equal((await pool.query("SELECT remaining_qty FROM batches WHERE id=200")).rows[0].remaining_qty, 2);
+      assert.equal((await pool.query("SELECT quantity FROM order_items WHERE id=43")).rows[0].quantity, 6);
 
       await call("/operators/" + b.id + "/revoke", admin, {});
       await call("/orders", b.secret, undefined, 401);

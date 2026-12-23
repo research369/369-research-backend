@@ -6,6 +6,7 @@ import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./ord
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
 import { packSourceFingerprint } from "./packLineIdentity.js";
 import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically } from './orderStockReturnService.js';
+import { assertNoPartialShipment, partialShipmentProgress } from './orderPartialShipmentState.js';
 import { releaseBookedOrderBatches } from './orderBatchReturns.js';
 import { orderEditError } from './orderEditValidation.js';
 import { updateOrderAtomically } from './orderEditService.js';
@@ -2214,9 +2215,11 @@ export const orderRouter = router({
       // Combine. Die Datenbankabfrage schließt große Labeldaten vollständig aus.
       // Für vorhandene DHL-Labels wird nur eine kurze, geschützte Abrufroute geliefert.
       const integrityIssues = await getOrderIntegrityIssues(db, orderIds);
+      const partialProgress = await partialShipmentProgress(db, orderIds);
       const result = filteredOrders.map(o => ({
         ...o,
         integrityIssues: integrityIssues.get(o.orderId) ?? [],
+        partialShipmentProgress: partialProgress.get(o.orderId),
         dhlLabelLifecycle: dhlLabelLifecycle.get(o.orderId) ?? null,
         // Labels werden ausschließlich über eine kurze, geschützte Abrufroute
         // geliefert. Das gilt für DHL-PDFs und extern hochgeladene Labels gleich.
@@ -2307,6 +2310,7 @@ export const orderRouter = router({
       const db=await getDb(); if(!db) throw Error('Database not available');
       return db.transaction(async tx => {
         const order=await lockOrder(tx,input.orderId);
+        await assertNoPartialShipment(tx, input.orderId);
         const units=input.restock ? await returnOrderStock(tx,order,input.reason,ctx.user?.username || 'Admin') : 0;
         if (input.restock) await releaseBookedOrderBatches(tx,input.orderId);
         await tx.update(orders).set({status:'storniert',cancelledAt:order.cancelledAt || new Date(),updatedAt:new Date()}).where(eq(orders.orderId,input.orderId));

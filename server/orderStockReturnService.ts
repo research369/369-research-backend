@@ -3,6 +3,7 @@ import { articles, orders, orderItems, stockHistory } from '../drizzle/schema.js
 import { applyStockMovement } from './stockMovementService.js';
 import { resultRows } from './priorityOrderIntegrity.js';
 import { releaseBookedOrderBatches } from './orderBatchReturns.js';
+import { assertNoPartialShipment } from './orderPartialShipmentState.js';
 
 export function isUnbookedPlainAccessory(item: any): boolean {
   return item.type === 'accessory' && item.articleId === null &&
@@ -46,6 +47,7 @@ export async function assertOrderFinanciallyEditable(tx: any, order: any, adminA
  * even when entries were subsequently reversed or an order was cancelled.
  */
 export async function assertOrderDeletable(tx: any, order: any) {
+  await assertNoPartialShipment(tx, order.orderId);
   assertUnshipped(order);
   const zeroPaidMarker = order.status === 'bezahlt' && !!order.paidAt && Number(order.total) === 0
     && !order.cancelledAt && !order.partnerSourceId && !order.partnerCodeIdSnapshot && !order.partnerCode && !order.partnerNumber

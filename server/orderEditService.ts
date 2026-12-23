@@ -11,6 +11,7 @@ import type { PackBindingUpdate } from './orderStockReduction.js';
 import { releaseBookedOrderBatches } from './orderBatchReturns.js';
 import type { OrderStockShortage } from './stockMovementService.js';
 import { preserveCartridgeEditScans, resolveOrderCartridgeEdit } from './orderEditCartridge.js';
+import { assertNoPartialShipment } from './orderPartialShipmentState.js';
 
 export type OrderEditInput = {
   orderId: string;
@@ -46,6 +47,7 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
     const sameCode=(order.discountCode||null)===(input.discountCode||null);
     const sameBreakdown=input.discountBreakdown===undefined || editBreakdownShape(order.discountBreakdown)===editBreakdownShape(input.discountBreakdown);
     if (sameAmounts && sameCode && sameBreakdown && itemsUnchanged) return {success:true,unchanged:true};
+    await assertNoPartialShipment(tx, input.orderId);
     const preserveFinancialRecords = await assertOrderFinanciallyEditable(tx,order,adminAmendment);
     if (preserveFinancialRecords) {
       input.discountBreakdown = preserveBookedOrderDiscounts(order,input);

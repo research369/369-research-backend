@@ -9,6 +9,7 @@ import { bookReceipt } from "./purchaseReceipt.js";
 import { getDb } from "./db.js";
 import { lockOrder } from "./orderStockReturnService.js";
 import { releaseBookedOrderBatches } from "./orderBatchReturns.js";
+import { assertNoPartialShipment } from "./orderPartialShipmentState.js";
 import {
   purchaseOrders,
   purchaseOrderItems,
@@ -324,6 +325,7 @@ export const purchaseOrderRouter = router({
 
       return database.transaction(async db => {
         await lockOrder(db,input.orderId);
+        await assertNoPartialShipment(db, input.orderId);
         if (input.orderItemId) {
           const [current] = await db.select().from(orderItems).where(and(
             eq(orderItems.id,input.orderItemId),eq(orderItems.orderId,input.orderId),
