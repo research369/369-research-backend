@@ -320,6 +320,57 @@ test(
       const conflict = (await call('/orders/Q3', admin)).lines;
       assert.equal(conflict.find((l:any)=>l.sourceId===24).sku,null);
       assert.equal(conflict.find((l:any)=>l.sourceId===22).sku,'20AB3CD');
+
+      // Older checkout row with exact dosage but no sale or stored article ID.
+      // A later booking for a different product must not prevent packing it.
+      await pool.query(`
+        INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
+          VALUES('LEGACY-EXACT','bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,240,240);
+        INSERT INTO articles(id,sku,name,shop_product_id,stock,is_active,category,variants) VALUES
+          (351,'74AB20CD','Test-Familie','legacy-exact',0,1,'Vials','[{"sku":"74AB20CD","label":"20 mg","dosage":"20 mg","isActive":true,"inventoryArticleId":351}]'),
+          (352,'74AB10CD','Test-Familie (10 mg)','legacy-exact',0,1,'Vials',NULL);
+        INSERT INTO internal_article_barcodes(article_id,barcode_value,symbology) VALUES (351,'74AB20CD','CODE128'),(352,'74AB10CD','CODE128');
+        INSERT INTO order_items(id,order_id,name,dosage,variant,quantity,article_id,price,type) VALUES
+          (31,'LEGACY-EXACT','Test-Familie (20 mg)','20 mg','20 mg',3,NULL,80,'peptide'),
+          (32,'LEGACY-EXACT','Other product',NULL,NULL,1,109,0,'peptide');
+        INSERT INTO stock_history(article_id,order_id,change_type,quantity_before,quantity_after,quantity_change)
+          VALUES(109,'LEGACY-EXACT','verkauf',1,0,-1);
+        INSERT INTO product_qr_tokens(token,article_id,serial_code) VALUES
+          ('legacypackfive',351,'TEST-0005'),('legacypacksix',351,'TEST-0006'),('legacypackseven',351,'TEST-0007'),
+          ('legacywrongdose',352,'TEST-0010');
+      `);
+      const exactLegacy = "/orders/LEGACY-EXACT";
+      const legacyLine = async () => (await call(exactLegacy, admin)).lines.find((l:any) => l.sourceId===31);
+      assert.equal((await legacyLine()).sku, "74AB20CD");
+      await call(exactLegacy+"/scan", admin, scanQr("legacywrongdose"), 409);
+
+      const distinctMovement = await pool.query(`
+        INSERT INTO stock_history(article_id,order_id,change_type,quantity_before,quantity_after,quantity_change)
+          VALUES(352,'LEGACY-EXACT','verkauf',1,0,-1) RETURNING id
+      `);
+      assert.equal((await legacyLine()).sku, null);
+      await pool.query("DELETE FROM stock_history WHERE id=$1", [distinctMovement.rows[0].id]);
+
+      await pool.query("UPDATE order_items SET is_plug_play=true WHERE id=31");
+      assert.equal((await legacyLine()).sku, null);
+      await pool.query("UPDATE order_items SET is_plug_play=false WHERE id=31");
+      await pool.query("UPDATE articles SET variants=variants::jsonb||variants::jsonb WHERE id=351");
+      assert.equal((await legacyLine()).sku, null);
+      await pool.query("UPDATE articles SET variants=jsonb_build_array(variants::jsonb->0) WHERE id=351");
+
+      const qrFirst = scanQr("legacypackfive");
+      await call(exactLegacy+"/scan", admin, qrFirst);
+      await call(exactLegacy+"/scan", admin, qrFirst);
+      assert.equal((await legacyLine()).scanned, 1);
+      await call(exactLegacy+"/scan", admin, scanQr("legacypacksix"));
+      await call(exactLegacy+"/scan", admin, scanQr("legacypackseven"));
+      assert.equal((await legacyLine()).scanned, 3);
+      const beyond = await call(exactLegacy+"/scan", admin, {sku:"74AB20CD",requestId:randomUUID()}, 409);
+      assert.match(beyond.error, /Sollmenge bereits erreicht/);
+      assert.equal((await pool.query("SELECT stock FROM articles WHERE id=351")).rows[0].stock, 0);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM stock_history WHERE order_id='LEGACY-EXACT'")).rows[0].n, 1);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM pack_line_articles WHERE item_id=31")).rows[0].n, 0);
+
       await call("/operators/" + b.id + "/revoke", admin, {});
       await call("/orders", b.secret, undefined, 401);
     } finally {
