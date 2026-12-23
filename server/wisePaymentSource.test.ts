@@ -11,6 +11,20 @@ test('complete unique reference accepts separated name suffix and rejects ambigu
   for (const ref of ['369-11408 extra', ' 369-11408', '369-11408 ', '369-11408 Müller-Lüdenscheidt', '369 11408 O’Connor']) assert.equal(normalizeWiseOrderReference(ref),'369-11408',ref);
   for (const ref of ['11408','Pakko 369-11408','369--11408','369  11403','369-11408 369-11403','369-001','369\n11403','369-11408\n','369-11408x']) assert.equal(normalizeWiseOrderReference(ref),null,ref);
 });
+test('one known bank suffix is accepted without loosening the complete reference match', () => {
+  const reference = '369-11408/MOB.356.UE.POS00012345';
+  assert.equal(normalizeWiseOrderReference(reference), '369-11408');
+  assert.equal(wiseTransferReviewReason({ ...transfer, details: { reference } }, account, at), null);
+  for (const invalid of [
+    reference + ' 369-11409',
+    '369-11408/369-11409',
+    '369-11408/MOB.356.UE.POS12345',
+    '369-11408/MOB.356.UE.POS000123456',
+    '369-11408/MOB.356.XX.POS00012345',
+    '369-11408/MOBX356XUEXPOS00012345',
+    'Other ' + reference,
+  ]) assert.equal(normalizeWiseOrderReference(invalid), null, invalid);
+});
 test('integer EUR cents reject precision, negative, scientific notation and malformed money',() => {
   assert.equal(euroCents('160.15'),16015);assert.equal(euroCents(78),7800);assert.equal(euroCents('203.0'),20300);
   for (const n of ['78.001',-1,'1e2',' 78','78,00',null,Infinity,NaN,'00078']) assert.equal(euroCents(n),null);
