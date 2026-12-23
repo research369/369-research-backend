@@ -66,6 +66,8 @@ export function orderEditError(error: unknown): never {
     ORDER_NOT_FOUND: 'Bestellung nicht gefunden.',
     ORDER_EDIT_AMOUNTS_INVALID: 'Ungültige Beträge: Artikelpreise, Zwischensumme, Rabatt, Versand und Gesamtbetrag müssen endlich, nicht negativ und centgenau übereinstimmen.',
     ORDER_ITEM_ID_CONFLICT: 'Die Artikelpositionen sind veraltet oder enthalten doppelte/fremde IDs. Bestellung neu laden und erneut prüfen.',
+    ORDER_PACK_CARTRIDGE_VIAL_REQUIRED: 'Für Plug & Play bitte die passende Vial-Variante aus der Artikelsuche auswählen.',
+    ORDER_PACK_CARTRIDGE_ADMIN_REQUIRED: 'Die Packform kann nur durch einen Admin geändert werden.',
     ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED: 'Bestellung ist mit Partner-/KWK-Buchungen verknüpft. Diese bestehenden Buchungen benötigen eine gemeinsame Korrektur; die Zahlung allein verhindert keine Bearbeitung.',
     ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED: 'Finanzielle Änderung benötigt eine Guthabenprüfung: gespeicherter Guthabeneinsatz ist nicht eindeutig als ungebuchte Absicht nachgewiesen. Einlösung und Rabatt müssen gemeinsam korrigiert werden.',
     ORDER_PARTNER_TERMS_EDIT_REVIEW_REQUIRED: 'Finanzielle Änderung benötigt eine Partnerprüfung: historische Provisions-/Rabattbedingungen sind nicht vollständig oder ein manueller Guthaben-Override besteht. Verifizierte Partner-Korrektur erforderlich.',
@@ -78,6 +80,7 @@ export function orderEditError(error: unknown): never {
     stock_conflict: 'Bestand wurde zwischenzeitlich geändert. Bestellung und Bestand neu laden.',
     invalid_stock: 'Artikeländerung würde einen ungültigen oder negativen Bestand erzeugen. Verfügbaren Bestand prüfen.',
   };
-  if (messages[key]) throw new TRPCError({ code: key === 'ORDER_NOT_FOUND' ? 'NOT_FOUND' : key === 'ORDER_EDIT_AMOUNTS_INVALID' ? 'BAD_REQUEST' : 'CONFLICT', message: `${messages[key]} (${key})`, cause: error });
+  if (messages[key]) throw new TRPCError({ code: key === 'ORDER_NOT_FOUND' ? 'NOT_FOUND' : key === 'ORDER_EDIT_AMOUNTS_INVALID' ? 'BAD_REQUEST'
+    : key === 'ORDER_PACK_CARTRIDGE_ADMIN_REQUIRED' ? 'FORBIDDEN' : 'CONFLICT', message: `${messages[key]} (${key})`, cause: error });
   throw error;
 }

@@ -219,6 +219,7 @@ test(
       );
       const lotToken = "abcdef0123456789abcd" + "0".repeat(28);
       await pool.query(`
+        UPDATE articles SET name='QR Test (5 mg)' WHERE id=120;
         INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
           SELECT id,'bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,30,30 FROM unnest(ARRAY['Q1','Q2']) id;
         INSERT INTO articles(id,sku,name,stock) VALUES(120,'23AB5CD','QR Test',20);
@@ -379,7 +380,7 @@ test(
         INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
           VALUES('PACK-PP','bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,280,280);
         INSERT INTO order_items(id,order_id,name,dosage,quantity,article_id,price,type,is_plug_play)
-          VALUES(41,'PACK-PP','Test P&P','5 mg',4,120,70,'peptide',true);
+          VALUES(41,'PACK-PP','Test P&P','5 mg',4,120,70,'peptide',false);
         INSERT INTO batches(id,article_id,article_name,batch_number) VALUES(201,120,'QR Test','TEST-LOT-B');
         INSERT INTO product_qr_tokens(token,article_id,serial_code,batch_id) VALUES
           ('cartridge0001',120,'PP-0001',200),('cartridge0002',120,'PP-0002',200),('cartridge0003',120,'PP-0003',201);
@@ -390,7 +391,19 @@ test(
       const second = scanQr("cartridge0002");
       const third = scanQr("cartridge0003");
       await call(pack+"/cartridge-label", admin, {requestId:first.requestId}, 404);
-      assert.deepEqual((await call(pack+"/scan", admin, first)).cartridgeScans, [{
+      assert.deepEqual((await call(pack+"/scan", admin, first)).cartridgeScans, []);
+      const { orderRouter } = await import("./orderRouter.js");
+      const editor = orderRouter.createCaller({req:{headers:{}},res:{},user:{id:10,username:"test",role:"admin"}} as any);
+      const preparation = {
+        orderId:"PACK-PP", items:[{id:41, name:"Test P&P", dosage:"5 mg", quantity:4, articleId:120, price:70, type:"peptide", packAsCartridge:true}],
+        subtotal:280, discount:0, shipping:0, total:280,
+      };
+      await assert.rejects(editor.update(preparation), /ORDER_PACK_CARTRIDGE_ADMIN_REQUIRED/);
+      assert.equal((await editor.update({...preparation, adminAmendment:true})).unchanged, false);
+      assert.equal((await editor.update({...preparation, adminAmendment:true})).unchanged, true);
+      const afterEdit = await call(pack, admin);
+      assert.equal(afterEdit.lines[0].scanned, 1);
+      assert.deepEqual(afterEdit.cartridgeScans, [{
         requestId:first.requestId,productName:"Test P&P",dosage:"5 mg",batchNumber:"TEST-LOT",labelAvailable:true,
       }]);
       await call(pack+"/scan", admin, first);

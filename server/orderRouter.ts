@@ -2686,6 +2686,7 @@ export const orderRouter = router({
         quantity: z.number().int().positive(),
         type: z.string(),
         articleId: z.number().int().positive().nullable().optional().transform(value => value ?? undefined),
+        packAsCartridge: z.boolean().optional(),
       })),
       subtotal: z.number().finite().nonnegative(),
       discount: z.number().finite().nonnegative(),
