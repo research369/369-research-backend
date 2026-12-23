@@ -3,7 +3,7 @@ import { articles } from '../drizzle/schema.js';
 import { packSourceFingerprint } from './packLineIdentity.js';
 import { resultRows } from './priorityOrderIntegrity.js';
 import { returnStockMovements } from './orderStockReturnService.js';
-import { applyStockMovement } from './stockMovementService.js';
+import { applyStockMovement, type AdminOrderStockOptions } from './stockMovementService.js';
 
 type Part = { articleId: number; units: number };
 type Item = { id: number; name: string; dosage?: string | null; articleId?: number | null; quantity: number; isNasalSpray?: boolean; isNasalDiySet?: boolean; isPlugPlay?: boolean };
@@ -30,6 +30,7 @@ export async function reduceOrderStock(
   bindingUpdates: PackBindingUpdate[],
   additions: Part[],
   increasedFreeWater: ReadonlySet<number>,
+  stockOptions: AdminOrderStockOptions,
 ) {
   const currentBindings = resultRows(await tx.execute(sql`
     SELECT i.id, m.article_id, m.units FROM order_items i
@@ -108,7 +109,7 @@ export async function reduceOrderStock(
   for (const article of locked) {
     const added = newDemand.get(article.id) ?? 0;
     if (added && article.isActive !== 1) requireReview();
-    if (article.stock + (returned.get(article.id) ?? 0) < added) throw Error('invalid_stock');
+    if (added && !stockOptions.orderShortages && article.stock + (returned.get(article.id) ?? 0) < added) throw Error('invalid_stock');
   }
   const selected = sales.filter(sale => returned.has(sale.articleId));
   await returnStockMovements(tx, orderId, selected, 'Admin order item reduction', actor);
@@ -119,6 +120,7 @@ export async function reduceOrderStock(
     if (!remaining) continue;
     const [article] = await tx.select().from(articles).where(eq(articles.id, articleId));
     await applyStockMovement(tx, {
+      ...stockOptions,
       articleId, sku: article.sku, expectedStock: article.stock, change: -remaining,
       type: 'verkauf', reason: 'Required units after admin order item edit', orderId, actor,
     });
