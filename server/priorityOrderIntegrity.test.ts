@@ -975,3 +975,50 @@ test('WaWi article search resolves the configured inventory ID for a variant wit
   assert.equal(variant?.inventoryArticleActive,true);
   assert.equal(variant?.stock,10);
 });
+
+test('exchange returns only the edited position’s booked batch and clears its scan; QR trace alone never adds to batch stock',async()=>{
+  const orderId='MIXED-EXCHANGE-BATCH';
+  const {p,old,replacement}=await paidOrderWithSubstitution(orderId);
+  await pool.query(`
+    INSERT INTO batches(id,batch_number,article_id,article_name,quantity,remaining_qty) VALUES
+      (701,'BOOKED-A',9001,'Synthetic',10,3),
+      (702,'SCAN-ONLY',9002,'Actual replacement',8,8),
+      (703,'UNCHANGED',9003,'BAC',6,3);
+  `);
+  await pool.query(`
+    INSERT INTO order_item_batches(order_id,order_item_id,article_id,article_name,batch_id,batch_number,quantity)
+      VALUES($1,$2,9001,'Synthetic',701,'BOOKED-A',7),($1,$3,9003,'BAC',703,'UNCHANGED',3);
+  `,[orderId,old.id,p.items[1].id]);
+  await pool.query(`
+    INSERT INTO pack_unit_scans(order_id,request_id,line_key,sku,actor,batch_id)
+      VALUES($1,'99b329cb-3a02-4abf-bda3-e86481ad4bbe',$2,'SUBSTITUTED-5MG','admin/1',702);
+  `,[orderId,`i/${old.id}/9002/old/1`]);
+  const change={...p,items:[p.items[1],replacement]};
+  const remaining=async()=> (await pool.query("SELECT remaining_qty FROM batches WHERE id IN (701,702,703) ORDER BY id")).rows.map((row:any)=>row.remaining_qty);
+  await caller().update(change);
+  assert.deepEqual(await remaining(),[10,8,3]);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM pack_unit_scans WHERE order_id=$1',[orderId])).rows[0].n,0);
+  assert.deepEqual((await pool.query('SELECT batch_id FROM order_item_batches WHERE order_id=$1',[orderId])).rows,[{batch_id:703}]);
+  await caller().update(change);
+  assert.deepEqual(await remaining(),[10,8,3]);
+  await caller().cancel({orderId,restock:true,reason:'Synthetic exchange batch cancellation'});
+  await caller().cancel({orderId,restock:true,reason:'Synthetic exchange batch cancellation'});
+  assert.deepEqual(await remaining(),[10,8,6]);
+});
+
+test('exchanging a position rolls stock, lines and lot assignments back when a batch return is inconsistent',async()=>{
+  const orderId='MIXED-EXCHANGE-BATCH-CONFLICT';
+  const {p,old,replacement}=await paidOrderWithSubstitution(orderId);
+  await pool.query(`
+    INSERT INTO batches(id,batch_number,article_id,article_name,quantity,remaining_qty) VALUES (710,'INCONSISTENT',9001,'Synthetic',10,10);
+  `);
+  await pool.query(`
+    INSERT INTO order_item_batches(order_id,order_item_id,article_id,article_name,batch_id,batch_number,quantity)
+      VALUES($1,$2,9001,'Synthetic',710,'INCONSISTENT',7);
+  `,[orderId,old.id]);
+  const before=await editSnapshot();
+  await assert.rejects(caller().update({...p,items:[p.items[1],replacement]}),conflict('ORDER_BATCH_RETURN_REVIEW_REQUIRED'));
+  assert.deepEqual(await editSnapshot(),before);
+  assert.equal((await pool.query('SELECT remaining_qty FROM batches WHERE id=710')).rows[0].remaining_qty,10);
+  assert.equal((await pool.query('SELECT count(*)::int AS n FROM order_item_batches WHERE order_id=$1',[orderId])).rows[0].n,1);
+});

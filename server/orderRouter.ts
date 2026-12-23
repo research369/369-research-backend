@@ -6,6 +6,7 @@ import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./ord
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
 import { packSourceFingerprint } from "./packLineIdentity.js";
 import { lockOrder, returnOrderStock, recordOrderAction, deleteOrderAtomically } from './orderStockReturnService.js';
+import { releaseBookedOrderBatches } from './orderBatchReturns.js';
 import { orderEditError } from './orderEditValidation.js';
 import { updateOrderAtomically } from './orderEditService.js';
 import { orderCleanupPreview, orderCleanupError } from './orderCleanupPreview.js';
@@ -2307,6 +2308,7 @@ export const orderRouter = router({
       return db.transaction(async tx => {
         const order=await lockOrder(tx,input.orderId);
         const units=input.restock ? await returnOrderStock(tx,order,input.reason,ctx.user?.username || 'Admin') : 0;
+        if (input.restock) await releaseBookedOrderBatches(tx,input.orderId);
         await tx.update(orders).set({status:'storniert',cancelledAt:order.cancelledAt || new Date(),updatedAt:new Date()}).where(eq(orders.orderId,input.orderId));
         const finances=await reverseOrderFinancesInTransaction(tx,input.orderId);
         await recordOrderAction(tx,input.orderId,input.restock ? 'cancel_restock' : 'cancel_no_restock',input.reason,ctx.user?.username || 'Admin',units);

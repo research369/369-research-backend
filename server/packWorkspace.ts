@@ -418,7 +418,23 @@ async function detail(
       })),
     };
   }
-  return { recipient, lines, photoReady: await hasPackPhoto(db, id, lines) };
+  const recordedBatches = await db.query(
+    `SELECT s.line_key,b.batch_number,count(*)::int AS quantity
+       FROM pack_unit_scans s JOIN batches b ON b.id=s.batch_id
+      WHERE s.order_id=$1 GROUP BY s.line_key,b.batch_number ORDER BY b.batch_number`,
+    [id],
+  );
+  const byLine = new Map<string,{batchNumber:string;quantity:number}[]>();
+  for (const row of recordedBatches.rows) {
+    const entries = byLine.get(row.line_key) ?? [];
+    entries.push({batchNumber:row.batch_number,quantity:row.quantity});
+    byLine.set(row.line_key,entries);
+  }
+  return {
+    recipient,
+    lines:lines.map(line => ({...line,scannedBatches:byLine.get(line.key)})),
+    photoReady:await hasPackPhoto(db,id,lines),
+  };
 }
 route("/orders/:id", "get", (req, db, actor) => detail(req, db, actor, false));
 route("/orders/:id/scan", "post", (req, db, actor) =>

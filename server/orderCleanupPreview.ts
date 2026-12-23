@@ -14,6 +14,7 @@ export function orderCleanupError(error: unknown): never {
     ORDER_RETURN_MANUAL_REVIEW_REQUIRED:'Versand oder Auslieferung vorhanden. Manuelle Prüfung erforderlich.',
     ORDER_SHIPPING_REVIEW_REQUIRED:'Versandlabel oder Tracking-Beleg vorhanden. Manuelle Prüfung erforderlich.',
     ORDER_STOCK_HISTORY_REVIEW_REQUIRED:'Originale Bestandsbewegungen sind nicht eindeutig nachgewiesen. Keine automatische Löschung/Rückbuchung.',
+    ORDER_BATCH_RETURN_REVIEW_REQUIRED:'Die vorhandene Chargenbuchung lässt sich nicht eindeutig zurückgeben.',
     ORDER_GOODIE_RETURN_REVIEW_REQUIRED:'Goodie-Zuordnung erfordert eine geprüfte Bestandskorrektur.',
     ORDER_INTEGRITY_REVIEW_REQUIRED:'Unerledigte Integritäts-/Reparaturaufgaben vorhanden. Vor dem Löschen prüfen.',
     ORDER_ZERO_TOTAL_REVIEW_REQUIRED:'Null-Euro-Gesamtbetrag stimmt nicht sicher mit den gespeicherten Artikeln und Beträgen überein.',

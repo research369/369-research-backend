@@ -7,6 +7,8 @@ import { eq, desc, and, sql } from "drizzle-orm";
 import { router, adminProcedure } from "./trpc.js";
 import { bookReceipt } from "./purchaseReceipt.js";
 import { getDb } from "./db.js";
+import { lockOrder } from "./orderStockReturnService.js";
+import { releaseBookedOrderBatches } from "./orderBatchReturns.js";
 import {
   purchaseOrders,
   purchaseOrderItems,
@@ -317,81 +319,83 @@ export const purchaseOrderRouter = router({
       assignedBy: z.string().optional(),
     }))
     .mutation(async ({ input }) => {
-      const db = await getDb();
-      if (!db) throw new Error("DB not available");
+      const database = await getDb();
+      if (!database) throw new Error("DB not available");
 
-      // Eine identische Wiederholung darf niemals erneut von der Charge abziehen.
-      // Bei einer bewussten Neuzuordnung wird die alte Menge zuerst zurückgebucht.
-      if (input.orderItemId) {
-        const [existingAssignment] = await db.select().from(orderItemBatches)
-          .where(and(
-            eq(orderItemBatches.orderId, input.orderId),
-            eq(orderItemBatches.orderItemId, input.orderItemId)
-          ))
-          .limit(1);
-        if (existingAssignment) {
-          const identical = existingAssignment.batchId === (input.batchId ?? null)
-            && existingAssignment.batchNumber === input.batchNumber
-            && existingAssignment.articleId === (input.articleId ?? null)
-            && existingAssignment.quantity === input.quantity;
-          if (identical) return { success: true, idempotent: true };
-          if (existingAssignment.batchId) {
-            await db.update(batches).set({
-              remainingQty: sql`${batches.remainingQty} + ${existingAssignment.quantity}`,
-              updatedAt: new Date(),
-            }).where(eq(batches.id, existingAssignment.batchId));
-          }
-          await db.delete(orderItemBatches)
+      return database.transaction(async db => {
+        await lockOrder(db,input.orderId);
+        if (input.orderItemId) {
+          const [current] = await db.select().from(orderItems).where(and(
+            eq(orderItems.id,input.orderItemId),eq(orderItems.orderId,input.orderId),
+          ));
+          if (!current || (current.articleId && current.articleId!==input.articleId) || input.quantity>current.quantity)
+            throw Error("Die Packposition wurde geändert. Bitte den Auftrag neu öffnen.");
+        }
+
+
+        // Eine identische Wiederholung darf niemals erneut von der Charge abziehen.
+        // Bei einer bewussten Neuzuordnung wird die alte Menge zuerst zurückgebucht.
+        if (input.orderItemId) {
+          const [existingAssignment] = await db.select().from(orderItemBatches)
             .where(and(
               eq(orderItemBatches.orderId, input.orderId),
               eq(orderItemBatches.orderItemId, input.orderItemId)
-            ));
+            ))
+            .limit(1);
+          if (existingAssignment) {
+            const identical = existingAssignment.batchId === (input.batchId ?? null)
+              && existingAssignment.batchNumber === input.batchNumber
+              && existingAssignment.articleId === (input.articleId ?? null)
+              && existingAssignment.quantity === input.quantity;
+            if (identical) return { success: true, idempotent: true };
+            await releaseBookedOrderBatches(db,input.orderId,[input.orderItemId]);
+          }
         }
-      }
 
-      // Insert new assignment
-      await db.insert(orderItemBatches).values({
-        orderId: input.orderId,
-        orderItemId: input.orderItemId ?? null,
-        articleId: input.articleId ?? null,
-        articleName: input.articleName,
-        batchId: input.batchId ?? null,
-        batchNumber: input.batchNumber,
-        quantity: input.quantity,
-        assignedBy: input.assignedBy ?? "admin",
-        assignedAt: new Date(),
+        // Insert new assignment
+        await db.insert(orderItemBatches).values({
+          orderId: input.orderId,
+          orderItemId: input.orderItemId ?? null,
+          articleId: input.articleId ?? null,
+          articleName: input.articleName,
+          batchId: input.batchId ?? null,
+          batchNumber: input.batchNumber,
+          quantity: input.quantity,
+          assignedBy: input.assignedBy ?? "admin",
+          assignedAt: new Date(),
+        });
+
+        // Decrement batch remaining qty
+        if (input.batchId) {
+          await db.update(batches).set({
+            remainingQty: sql`${batches.remainingQty} - ${input.quantity}`,
+            updatedAt: new Date(),
+          }).where(eq(batches.id, input.batchId));
+        }
+
+        // Store batch info in order's internal note (append, never overwrite)
+        const [order] = await db.select({ note: orders.internalNote }).from(orders).where(eq(orders.orderId, input.orderId));
+        if (order) {
+          const batchLine = `[BATCH] ${input.articleName}: ${input.batchNumber}`;
+          const existingNote = order.note ?? "";
+          // Replace existing batch line for this article if present
+          const lines = existingNote.split("\n").filter(l => !l.startsWith(`[BATCH] ${input.articleName}:`));
+          lines.push(batchLine);
+          await db.update(orders).set({ internalNote: lines.join("\n") }).where(eq(orders.orderId, input.orderId));
+        }
+
+        // Also store in customer's last order note
+        const [orderRow] = await db.select({ customerId: orders.customerId }).from(orders).where(eq(orders.orderId, input.orderId));
+        if (orderRow?.customerId) {
+          const batchSummary = `Batch ${input.batchNumber} (${input.articleName})`;
+          await db.update(customers).set({
+            notes: sql`CASE WHEN notes IS NULL THEN ${batchSummary} ELSE notes || E'\n' || ${batchSummary} END`,
+            updatedAt: new Date(),
+          }).where(eq(customers.id, orderRow.customerId));
+        }
+
+        return { success: true };
       });
-
-      // Decrement batch remaining qty
-      if (input.batchId) {
-        await db.update(batches).set({
-          remainingQty: sql`${batches.remainingQty} - ${input.quantity}`,
-          updatedAt: new Date(),
-        }).where(eq(batches.id, input.batchId));
-      }
-
-      // Store batch info in order's internal note (append, never overwrite)
-      const [order] = await db.select({ note: orders.internalNote }).from(orders).where(eq(orders.orderId, input.orderId));
-      if (order) {
-        const batchLine = `[BATCH] ${input.articleName}: ${input.batchNumber}`;
-        const existingNote = order.note ?? "";
-        // Replace existing batch line for this article if present
-        const lines = existingNote.split("\n").filter(l => !l.startsWith(`[BATCH] ${input.articleName}:`));
-        lines.push(batchLine);
-        await db.update(orders).set({ internalNote: lines.join("\n") }).where(eq(orders.orderId, input.orderId));
-      }
-
-      // Also store in customer's last order note
-      const [orderRow] = await db.select({ customerId: orders.customerId }).from(orders).where(eq(orders.orderId, input.orderId));
-      if (orderRow?.customerId) {
-        const batchSummary = `Batch ${input.batchNumber} (${input.articleName})`;
-        await db.update(customers).set({
-          notes: sql`CASE WHEN notes IS NULL THEN ${batchSummary} ELSE notes || E'\n' || ${batchSummary} END`,
-          updatedAt: new Date(),
-        }).where(eq(customers.id, orderRow.customerId));
-      }
-
-      return { success: true };
     }),
 
   // ── GET batch assignments for an order (INTERNAL ONLY) ───────────────

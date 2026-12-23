@@ -248,6 +248,10 @@ test(
       assert.deepEqual((await call("/orders/Q1/scan", a.secret, scanQr(lotToken))).lines, qrLine(3));
       await call("/orders/Q1/scan", admin, scanQr(lotToken),409);
       assert.equal((await pool.query("SELECT COUNT(*)::int AS n FROM pack_unit_scans WHERE batch_id=200 AND order_id='Q1'")).rows[0].n,3);
+      const internalScans = await call("/orders/Q1",admin);
+      const batchNumber = (await pool.query("SELECT batch_number FROM batches WHERE id=200")).rows[0].batch_number;
+      assert.deepEqual(internalScans.lines[0].scannedBatches,[{batchNumber,quantity:3}]);
+      assert.equal((await call("/orders/Q1",a.secret)).lines[0].scannedBatches,undefined);
       assert.equal((await pool.query("SELECT stock FROM articles WHERE id=120")).rows[0].stock,20);
       // Existing scan, checkout gift and paid water must stay distinct across roles.
       await pool.query(`

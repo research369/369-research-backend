@@ -2,6 +2,7 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { articles, orders, orderItems, stockHistory } from '../drizzle/schema.js';
 import { applyStockMovement } from './stockMovementService.js';
 import { resultRows } from './priorityOrderIntegrity.js';
+import { releaseBookedOrderBatches } from './orderBatchReturns.js';
 
 export function isUnbookedPlainAccessory(item: any): boolean {
   return item.type === 'accessory' && item.articleId === null &&
@@ -153,6 +154,7 @@ export async function deleteOrderAtomically(db: any, orderId: string, restock: b
       || (expected?.expectedVersion !== undefined && new Date(order.updatedAt).toISOString()!==expected.expectedVersion)) throw Error('ORDER_DELETE_SNAPSHOT_CONFLICT');
     await assertOrderDeletable(tx, order);
     const units = restock ? await returnOrderStock(tx,order,'Explicit order deletion',actor) : 0;
+    if (restock) await releaseBookedOrderBatches(tx,orderId);
     const reason=order.status==='bezahlt' && order.paidAt && Number(order.total)===0
       ? JSON.stringify({reason:'Explicit zero-total order deletion; historical paid marker retained',version:1,subtotal:order.subtotal,discount:order.discount,shipping:order.shipping,total:order.total,status:order.status,paidAt:new Date(order.paidAt).toISOString(),updatedAt:new Date(order.updatedAt).toISOString()})
       : 'Explicit order deletion';
