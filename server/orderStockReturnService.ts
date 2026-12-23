@@ -2,6 +2,15 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { articles, orders, orderItems, stockHistory } from '../drizzle/schema.js';
 import { applyStockMovement } from './stockMovementService.js';
 import { resultRows } from './priorityOrderIntegrity.js';
+
+export function isUnbookedPlainAccessory(item: any): boolean {
+  return item.type === 'accessory' && item.articleId === null &&
+    item.isNasalSpray === false && item.isNasalDiySet === false && item.isPlugPlay === false;
+}
+
+function hasNoReturnableStock(history: any[], mappings: any[], items: any[]): boolean {
+  return items.length === 0 || (history.length === 0 && mappings.length === 0 && items.every(isUnbookedPlainAccessory));
+}
 export async function lockOrder(tx: any, orderId: string) {
   const [order] = await tx.select().from(orders).where(eq(orders.orderId, orderId)).for('update');
   if (!order) throw Error('ORDER_NOT_FOUND');
@@ -83,8 +92,8 @@ export async function readOrderReturnPlan(tx:any,orderId:string) {
   const reasons:string[]=[];
   const [goodie]=resultRows(await tx.execute(sql`SELECT id FROM goodie_assignments WHERE order_id=${orderId} LIMIT 1`));
   if(goodie)reasons.push('ORDER_GOODIE_RETURN_REVIEW_REQUIRED');
-  const [positions]=resultRows(await tx.execute(sql`SELECT count(*)::int AS count FROM order_items WHERE order_id=${orderId}`));
-  if ((!originals.length && Number(positions?.count)>0)
+  const items = originals.length ? [] : await tx.select().from(orderItems).where(eq(orderItems.orderId,orderId));
+  if ((!originals.length && !hasNoReturnableStock(history,mappings,items))
     || history.some((h:any)=>h.quantityChange>0 && ['retoure','korrektur'].includes(h.changeType) && !returnIds.has(h.id))
     || originals.some((h:any)=>!byId.has(h.articleId) || !Number.isSafeInteger(h.quantityChange) || h.quantityAfter-h.quantityBefore!==h.quantityChange)) reasons.push('ORDER_STOCK_HISTORY_REVIEW_REQUIRED');
   const movements=originals.map((h:any)=>{const a:any=byId.get(h.articleId);return {movementId:h.id,articleId:h.articleId,sku:a?.sku ?? null,currentStock:a?.stock ?? null,quantityBefore:h.quantityBefore,quantityChange:h.quantityChange,quantityAfter:h.quantityAfter,alreadyReturned:returned.has(h.id),returnUnits:returned.has(h.id)?0:-h.quantityChange};});
@@ -104,11 +113,16 @@ export async function returnOrderStock(tx: any, order: any, reason: string, acto
   // Positive historical returns/corrections are NOT sale evidence and cannot be double-returned.
   if (history.some((h: any) => h.quantityChange > 0 && ['retoure','korrektur'].includes(h.changeType) && !returned.has(h.id))) throw Error('ORDER_STOCK_HISTORY_REVIEW_REQUIRED');
   if (!originals.length) {
-    const items = await tx.select({ id: orderItems.id }).from(orderItems).where(eq(orderItems.orderId, order.orderId));
-    if (items.length) throw Error('ORDER_STOCK_HISTORY_REVIEW_REQUIRED');
+    const items = await tx.select().from(orderItems).where(eq(orderItems.orderId, order.orderId));
+    if (!hasNoReturnableStock(history,mapped,items)) throw Error('ORDER_STOCK_HISTORY_REVIEW_REQUIRED');
     return 0;
   }
   const remaining = originals.filter((h: any) => !done.has(h.id));
+  return returnStockMovements(tx, order.orderId, remaining, reason, actor);
+}
+
+/** Caller holds the order lock and has selected the original, unreversed sales. */
+export async function returnStockMovements(tx: any, orderId: string, remaining: any[], reason: string, actor: string) {
   const ids: number[] = [...new Set<number>(remaining.map((h: any) => h.articleId))].sort((a,b) => a-b);
   const locked = ids.length ? await tx.select().from(articles).where(inArray(articles.id, ids)).orderBy(articles.id).for('update') : [];
   const catalog = new Map<number, any>(locked.map((a: any) => [a.id,a]));
@@ -116,8 +130,8 @@ export async function returnOrderStock(tx: any, order: any, reason: string, acto
   for (const h of remaining) {
     const a = catalog.get(h.articleId);
     if (!a || !Number.isSafeInteger(h.quantityChange) || h.quantityAfter - h.quantityBefore !== h.quantityChange) throw Error('ORDER_STOCK_HISTORY_REVIEW_REQUIRED');
-    const movement = await applyStockMovement(tx, { articleId:a.id,sku:a.sku,expectedStock:a.stock,change:-h.quantityChange,type:'retoure',reason:`Original movement ${h.id}: ${reason}`,orderId:order.orderId,actor });
-    await tx.execute(sql`INSERT INTO priority_stock_returns(original_movement_id,return_movement_id,order_id,reason,actor) VALUES(${h.id},${movement.movementId},${order.orderId},${reason},${actor})`);
+    const movement = await applyStockMovement(tx, { articleId:a.id,sku:a.sku,expectedStock:a.stock,change:-h.quantityChange,type:'retoure',reason:`Original movement ${h.id}: ${reason}`,orderId,actor });
+    await tx.execute(sql`INSERT INTO priority_stock_returns(original_movement_id,return_movement_id,order_id,reason,actor) VALUES(${h.id},${movement.movementId},${orderId},${reason},${actor})`);
     a.stock = movement.after;
     units -= h.quantityChange;
   }
