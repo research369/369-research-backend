@@ -95,7 +95,7 @@ const hasPackLabel = `(b.barcode_value=a.sku AND b.symbology='CODE128' OR
 export async function packLines(db: PoolClient, id: string, articleId: number | null = null) {
   const { rows } = await db.query(
     `WITH items AS (
-    SELECT 'i' AS origin,i.id::text AS source_id,coalesce(m.article_id,i.article_id,legacy.article_id) AS article_id,
+    SELECT 'i' AS origin,i.id::text AS source_id,coalesce(m.article_id,i.article_id,legacy.article_id,configured.article_id) AS article_id,
       coalesce(m.units,i.quantity) AS quantity,${packSourceFingerprint} AS version
     FROM order_items i LEFT JOIN pack_line_articles m ON m.item_id=i.id AND m.source_hash=${packSourceFingerprint}
     LEFT JOIN LATERAL (
@@ -127,6 +127,31 @@ export async function packLines(db: PoolClient, id: string, articleId: number | 
         AND NOT EXISTS (SELECT 1 FROM stock_history h2 WHERE h2.order_id=h.order_id AND h2.id<>h.id)
         AND NOT EXISTS (SELECT 1 FROM order_items i2 WHERE i2.order_id=i.order_id AND i2.type='peptide' AND i2.id<>i.id)
     ) legacy ON m.article_id IS NULL AND i.article_id IS NULL
+    LEFT JOIN LATERAL (
+      -- Some older orders saved the exact variant but no inventory ID or sale.
+      -- Resolve only a stand-alone vial with an exact name and dosage and a
+      -- unique catalog definition pointing to the same current ID and SKU.
+      SELECT min(target.id) AS article_id
+      FROM articles family
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(family.variants::jsonb)='array' THEN family.variants::jsonb ELSE '[]'::jsonb END
+      ) v
+      JOIN articles target ON target.id::text=v->>'inventoryArticleId' AND target.sku=v->>'sku'
+        AND target.shop_product_id=family.shop_product_id AND target.is_active=1
+      WHERE family.is_active=1 AND nullif(family.shop_product_id,'') IS NOT NULL
+        AND i.type='peptide' AND i.price>0 AND NOT (i.is_plug_play OR i.is_nasal_diy_set OR i.is_nasal_spray)
+        AND i.dosage ~* '^[0-9]+([.,][0-9]+)?[[:space:]]*(mg|mcg|iu)$'
+        AND i.dosage=coalesce(v->>'dosage',v->>'label')
+        AND i.name IN (family.name, concat(family.name,' (',i.dosage,')'))
+        AND coalesce(i.variant,'') IN ('',i.dosage)
+        AND coalesce(v->>'isActive','true') NOT IN ('false','0') AND coalesce(v->>'hidden','false')<>'true'
+        AND NOT EXISTS (
+          SELECT 1 FROM stock_history h JOIN articles booked ON booked.id=h.article_id
+          WHERE h.order_id=i.order_id AND h.change_type='verkauf' AND h.quantity_change<0
+            AND booked.shop_product_id=target.shop_product_id AND booked.id<>target.id
+        )
+      HAVING count(*)=1
+    ) configured ON m.article_id IS NULL AND i.article_id IS NULL AND legacy.article_id IS NULL
     WHERE i.order_id=$1
     UNION ALL SELECT 'g',g.id::text,g.article_id,g.quantity,g.quantity::text FROM goodie_assignments g
       WHERE g.order_id=$1 AND g.reversed_at IS NULL
