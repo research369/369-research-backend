@@ -44,3 +44,39 @@ export async function buildCartridgeLabel(
   const { token } = await getOrCreateProductLotLabel(db, scan.article_id, scan.batch_id, actor);
   return { ...cartridgeScanSummary(scan), ...(await compactProductLotLabelAsset(db, token)) };
 }
+
+export async function buildCartridgeLabelFromBatch(
+  db: PoolClient, orderId: string, itemId: number, batchId: number,
+  lines: Array<PackLineIdentity & { origin: string; sourceId: number; quantity: number }>, actor: string,
+) {
+  const itemLines = lines.filter(line => line.origin === "i" && line.sourceId === itemId);
+  const [line] = itemLines;
+  if (itemLines.length !== 1 || !line.sku) {
+    throw new PackError(409, "Für diese Position zuerst den Vial-QR scannen.");
+  }
+
+  const { rows } = await db.query<{
+    article_id: number; batch_id: number; batch_number: string; product_name: string; dosage: string | null;
+  }>(`
+    SELECT a.id AS article_id, b.id AS batch_id, b.batch_number, i.name AS product_name, i.dosage
+    FROM order_items i JOIN articles a ON a.sku=$3 AND a.is_active=1
+    JOIN batches b ON b.article_id=a.id AND b.is_active=1
+    WHERE i.order_id=$1 AND i.id=$2 AND i.quantity=$4
+      AND i.is_plug_play AND NOT (i.is_nasal_spray OR i.is_nasal_diy_set)
+    ORDER BY b.id LIMIT 2
+  `, [orderId, itemId, line.sku, line.quantity]);
+  const [batch] = rows;
+  if (rows.length !== 1 || batch.batch_id !== batchId || !batch.batch_number) {
+    throw new PackError(409, "Für das Etikett muss genau eine aktive Charge zur Position passen. Bitte den Vial-QR scannen.");
+  }
+
+  const conflictingScans = await db.query(`
+    SELECT 1 FROM pack_unit_scans WHERE order_id=$1 AND line_key=$2 AND batch_id<>$3 LIMIT 1
+  `, [orderId, line.key, batchId]);
+  if (conflictingScans.rowCount) throw new PackError(409, "Zu dieser Position wurde bereits eine andere Charge gescannt.");
+  const { token } = await getOrCreateProductLotLabel(db, batch.article_id, batch.batch_id, actor);
+  return {
+    productName: batch.product_name, dosage: batch.dosage, batchNumber: batch.batch_number,
+    ...(await compactProductLotLabelAsset(db, token)),
+  };
+}

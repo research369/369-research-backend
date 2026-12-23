@@ -426,6 +426,24 @@ test(
       assert.equal((await resolveProductQr(pool, bToken))?.batchId, 201);
       assert.equal((await call(pack+"/cartridge-label",admin,{requestId:third.requestId})).dynamicUrl,b1.dynamicUrl);
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM product_qr_tokens WHERE article_id=120 AND is_lot_label")).rows[0].n,2);
+      await pool.query(`
+        INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
+          VALUES('PACK-PP-MANUAL','bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,70,70);
+        INSERT INTO order_items(id,order_id,name,dosage,quantity,article_id,price,type,is_plug_play)
+          VALUES(42,'PACK-PP-MANUAL','Test P&P','5 mg',1,120,70,'peptide',true);
+      `);
+      const manualPack = "/orders/PACK-PP-MANUAL";
+      const chosenBatch = {itemId:42,batchId:200};
+      await call(manualPack+"/cartridge-label", a.secret, chosenBatch, 403);
+      await call(manualPack+"/cartridge-label", admin, chosenBatch, 409);
+      await pool.query("UPDATE batches SET is_active=0 WHERE id=201");
+      await call(manualPack+"/cartridge-label", admin, {...chosenBatch,batchId:201}, 409);
+      const manualLabel = await call(manualPack+"/cartridge-label", admin, chosenBatch);
+      assert.equal(manualLabel.dynamicUrl, a1.dynamicUrl);
+      assert.equal(manualLabel.batchNumber, "TEST-LOT");
+      assert.equal((await call(manualPack,admin)).lines[0].scanned,0);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM stock_history WHERE order_id='PACK-PP-MANUAL'")).rows[0].n,0);
+      await pool.query("UPDATE batches SET is_active=1 WHERE id=201");
       const unbatched = {sku:"23AB5CD",requestId:randomUUID()};
       const complete = await call(pack+"/scan", admin, unbatched);
       assert.equal(complete.lines[0].scanned,4);

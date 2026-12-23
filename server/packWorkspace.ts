@@ -8,7 +8,7 @@ import {
 import { FREE_BAC_WATER_PRODUCT_ID, FREE_BAC_WATER_THRESHOLD, isVialForm, isCampaignExcludedForm } from "./freeBacWaterService.js";
 import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
 import { packSourceFingerprint } from "./packLineIdentity.js";
-import { buildCartridgeLabel, cartridgeScanSummary, packCartridgeScans } from "./packCartridgeLabels.js";
+import { buildCartridgeLabel, buildCartridgeLabelFromBatch, cartridgeScanSummary, packCartridgeScans } from "./packCartridgeLabels.js";
 import { createHash, randomBytes } from "node:crypto";
 import { Router, type Request } from "express";
 import type { PoolClient } from "pg";
@@ -444,9 +444,15 @@ route("/orders/:id/scan", "post", (req, db, actor) =>
 );
 route("/orders/:id/cartridge-label", "post", async (req, db, actor) => {
   const id = String(req.params.id);
-  const { requestId } = z.object({ requestId: z.string().uuid() }).parse(req.body);
+  const source = z.union([
+    z.object({ requestId: z.string().uuid() }).strict(),
+    z.object({ itemId: z.number().int().positive(), batchId: z.number().int().positive() }).strict(),
+  ]).parse(req.body);
   await openOrder(db, actor, id);
-  return buildCartridgeLabel(db, id, requestId, await packLines(db, id), `pack/${actor.id}`);
+  const lines = await packLines(db, id);
+  return "requestId" in source
+    ? buildCartridgeLabel(db, id, source.requestId, lines, `pack/${actor.id}`)
+    : buildCartridgeLabelFromBatch(db, id, source.itemId, source.batchId, lines, `pack/${actor.id}`);
 }, true);
 
 type PackLines = Awaited<ReturnType<typeof packLines>>;
