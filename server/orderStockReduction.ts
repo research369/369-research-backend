@@ -113,6 +113,7 @@ export async function reduceOrderStock(
   }
   const selected = sales.filter(sale => returned.has(sale.articleId));
   await returnStockMovements(tx, orderId, selected, 'Admin order item reduction', actor);
+  const startingStock = new Map(locked.map(article => [article.id, article.stock]));
   for (const articleId of articleIds) {
     const releasedUnits = returned.get(articleId);
     const remaining = (releasedUnits === undefined ? 0 : sold.get(articleId)! - releasedUnits)
@@ -121,6 +122,7 @@ export async function reduceOrderStock(
     const [article] = await tx.select().from(articles).where(eq(articles.id, articleId));
     await applyStockMovement(tx, {
       ...stockOptions,
+      stockBeforeOrderReturns: startingStock.get(articleId),
       articleId, sku: article.sku, expectedStock: article.stock, change: -remaining,
       type: 'verkauf', reason: 'Required units after admin order item edit', orderId, actor,
     });

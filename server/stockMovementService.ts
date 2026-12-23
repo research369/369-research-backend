@@ -15,6 +15,7 @@ export async function applyStockMovement(db: any, input: AdminOrderStockOptions 
     actor: string;
     orderId?: string;
     expectedPrice?: number;
+    stockBeforeOrderReturns?: number;
 }) {
     if (!Number.isSafeInteger(input.change) || !Number.isSafeInteger(input.expectedStock))
         throw Error('invalid_stock');
@@ -30,7 +31,7 @@ export async function applyStockMovement(db: any, input: AdminOrderStockOptions 
         throw Error('invalid_stock');
     await db.update(articles).set({ stock: sql `${articles.stock}+${input.change}`, updatedAt: new Date() }).where(eq(articles.id, a.id));
     const [movement] = await db.insert(stockHistory).values({ articleId: a.id, quantityBefore: a.stock, quantityChange: input.change, quantityAfter: after, changeType: input.type, reason: input.reason, orderId: input.orderId ?? null, userName: input.actor }).returning();
-    const addedShortage = Math.max(0, -after) - Math.max(0, -a.stock);
+    const addedShortage = Math.max(0, -after) - Math.max(0, -(input.stockBeforeOrderReturns ?? a.stock));
     if (mayReserve && addedShortage > 0) input.orderShortages?.push({ sku: a.sku, quantity: addedShortage });
     return { before: a.stock, after, movementId: movement.id };
 }

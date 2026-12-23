@@ -28,8 +28,12 @@ export async function assertOrderFinanciallyEditable(tx: any, order: any, adminA
   const [links] = resultRows(await tx.execute(sql`SELECT
     EXISTS(SELECT 1 FROM partner_transactions WHERE order_id=${order.orderId}) OR
     EXISTS(SELECT 1 FROM kwk_ledger WHERE order_id=${order.orderId}) OR
-    EXISTS(SELECT 1 FROM kwk_referrals WHERE order_id=${order.orderId}) AS linked`));
-  if (links?.linked && !adminAmendment) throw Error('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED');
+    EXISTS(SELECT 1 FROM kwk_referrals WHERE order_id=${order.orderId}) AS linked,
+    EXISTS(SELECT 1 FROM kwk_ledger WHERE order_id=${order.orderId} AND status='pending') OR
+    EXISTS(SELECT 1 FROM kwk_referrals WHERE order_id=${order.orderId} AND status='pending') AS pending`));
+  // Only preserve settled history. Saving new terms while an award is still
+  // pending would let the payment pipeline release a stale amount later.
+  if (links?.linked && (!adminAmendment || !order.paidAt || links.pending)) throw Error('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED');
   // Used credit is normally debited during checkout, not at payment. Missing
   // ledger evidence with a positive used header is a repair case, not permission.
   if (![order.creditUsed,order.kwkCreditUsed,order.kwkCreditRequested].every(v => Number.isFinite(Number(v ?? 0)) && Number(v ?? 0) >= 0)
