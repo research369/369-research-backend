@@ -2697,7 +2697,7 @@ export const orderRouter = router({
     .mutation(async ({ input, ctx }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
-      try { return await updateOrderAtomically(db,input,ctx.user.username || 'Admin', input.adminAmendment === true && ctx.user.role === 'admin' && !ctx.externalAgent); }
+      try { return await updateOrderAtomically(db,input,ctx.user.username || 'Admin', input.adminAmendment === true && ctx.user.role === 'admin'); }
       catch (error) { orderEditError(error); }
     }),
 
