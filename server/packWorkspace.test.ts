@@ -375,6 +375,55 @@ test(
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM stock_history WHERE order_id='LEGACY-EXACT'")).rows[0].n, 1);
       assert.equal((await pool.query("SELECT count(*)::int AS n FROM pack_line_articles WHERE item_id=31")).rows[0].n, 0);
 
+      await pool.query(`
+        INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
+          VALUES('PACK-PP','bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,280,280);
+        INSERT INTO order_items(id,order_id,name,dosage,quantity,article_id,price,type,is_plug_play)
+          VALUES(41,'PACK-PP','Test P&P','5 mg',4,120,70,'peptide',true);
+        INSERT INTO batches(id,article_id,article_name,batch_number) VALUES(201,120,'QR Test','TEST-LOT-B');
+        INSERT INTO product_qr_tokens(token,article_id,serial_code,batch_id) VALUES
+          ('cartridge0001',120,'PP-0001',200),('cartridge0002',120,'PP-0002',200),('cartridge0003',120,'PP-0003',201);
+        INSERT INTO internal_article_barcodes(article_id,barcode_value,symbology) VALUES(120,'23AB5CD','CODE128');
+      `);
+      const pack = "/orders/PACK-PP";
+      const first = scanQr("cartridge0001");
+      const second = scanQr("cartridge0002");
+      const third = scanQr("cartridge0003");
+      await call(pack+"/cartridge-label", admin, {requestId:first.requestId}, 404);
+      assert.deepEqual((await call(pack+"/scan", admin, first)).cartridgeScans, [{
+        requestId:first.requestId,productName:"Test P&P",dosage:"5 mg",batchNumber:"TEST-LOT",labelAvailable:true,
+      }]);
+      await call(pack+"/scan", admin, first);
+      await call(pack+"/scan", admin, second);
+      await call(pack+"/scan", admin, third);
+      assert.equal((await call(pack, a.secret)).cartridgeScans, undefined);
+      assert.equal((await call(pack, staff)).cartridgeScans, undefined);
+      await call(pack+"/cartridge-label", a.secret, {requestId:first.requestId}, 403);
+      await call(pack+"/cartridge-label", staff, {requestId:first.requestId}, 403);
+      const a1 = await call(pack+"/cartridge-label", admin, {requestId:first.requestId});
+      const a2 = await call(pack+"/cartridge-label", admin, {requestId:second.requestId});
+      const b1 = await call(pack+"/cartridge-label", admin, {requestId:third.requestId});
+      assert.equal(a1.dynamicUrl, "HTTPS://Q.369RESEARCH.EU/L/ABCDEF0123456789ABCD");
+      assert.equal(a1.dynamicUrl, a2.dynamicUrl);
+      assert.notEqual(a1.dynamicUrl, b1.dynamicUrl);
+      assert.match(b1.pngDataUrl, /^data:image\/png;base64,/);
+      const { scannedProductToken, resolveProductQr } = await import("./productQrScan.js");
+      const bToken = await scannedProductToken(pool, b1.dynamicUrl);
+      assert.ok(bToken);
+      assert.equal((await resolveProductQr(pool, bToken))?.batchId, 201);
+      assert.equal((await call(pack+"/cartridge-label",admin,{requestId:third.requestId})).dynamicUrl,b1.dynamicUrl);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM product_qr_tokens WHERE article_id=120 AND is_lot_label")).rows[0].n,2);
+      const unbatched = {sku:"23AB5CD",requestId:randomUUID()};
+      const complete = await call(pack+"/scan", admin, unbatched);
+      assert.equal(complete.lines[0].scanned,4);
+      assert.equal(complete.cartridgeScans.find((row:any)=>row.requestId===unbatched.requestId).labelAvailable,false);
+      await call(pack+"/cartridge-label",admin,{requestId:unbatched.requestId},409);
+      await call("/orders/Q1/cartridge-label",admin,{requestId:single.requestId},404);
+      await pool.query("UPDATE order_items SET quantity=5 WHERE id=41");
+      await call(pack+"/cartridge-label",admin,{requestId:first.requestId},404);
+      assert.equal((await pool.query("SELECT stock FROM articles WHERE id=120")).rows[0].stock,20);
+      assert.equal((await pool.query("SELECT count(*)::int AS n FROM stock_history WHERE order_id='PACK-PP'")).rows[0].n,0);
+
       await call("/operators/" + b.id + "/revoke", admin, {});
       await call("/orders", b.secret, undefined, 401);
     } finally {

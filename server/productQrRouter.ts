@@ -1,4 +1,4 @@
-import { compactLotUrl, lotTokenFromCode } from "./compactLotQr.js";
+import { lotTokenFromCode } from "./compactLotQr.js";
 import { qrMedia, isQrShort } from "./productQrMedia.js";
 import { channelId, channelLinks } from "./productQrChannels.js";
 import { resolveProductQr, scannedProductToken } from "./productQrScan.js";
@@ -16,7 +16,8 @@ import { adminProcedure, productManagerProcedure, router } from "./trpc.js";
 import { qrLotProcedures } from "./productQrLotRouter.js";
 import { lotDirectoryProcedures } from "./lotDirectory.js";
 import { getPool } from "./db.js";
-import { createOpaqueToken, QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
+import { QR_PUBLIC_BASE_URL } from "./qrCampaignService.js";
+import { compactProductLotLabelAsset, getOrCreateProductLotLabel } from "./productLotLabel.js";
 import { deleteProductQrDocument, getProductQrDocument, MAX_DOCUMENT_BYTES, putProductQrDocument } from "./productQrDocumentStore.js";
 
 const tokenSchema = z.string().regex(/^[A-Za-z0-9_-]{8,80}$/);
@@ -520,24 +521,9 @@ export const productQrAdminRouter = router({
       const client = await pool.connect();
       try {
         await client.query("BEGIN");
-        const identity = [input.articleId, input.batchId];
-        const batch = await client.query(
-          `SELECT b.id FROM batches b JOIN articles a ON a.id = b.article_id
-            WHERE a.id = $1 AND b.id = $2 AND a.is_active = 1 AND b.is_active = 1
-            FOR UPDATE OF b FOR SHARE OF a`, identity);
-        if (!batch.rowCount) throw new Error("Charge und aktive Artikelvariante passen nicht zusammen.");
-        const existing = await client.query(
-          "SELECT token, is_active FROM product_qr_tokens WHERE article_id = $1 AND batch_id = $2 AND is_lot_label", identity);
-        let token = existing.rows[0]?.token;
-        if (token && !existing.rows[0].is_active) throw new Error("Der Chargen-QR ist deaktiviert.");
-        if (!token) {
-          token = createOpaqueToken();
-          await client.query(
-            `INSERT INTO product_qr_tokens (article_id, batch_id, token, updated_by, is_lot_label)
-             VALUES ($1, $2, $3, $4, TRUE)`, [...identity, token, ctx.user.username || "admin"]);
-        }
+        const { token, created } = await getOrCreateProductLotLabel(client, input.articleId, input.batchId, ctx.user.username || "admin");
         await client.query("COMMIT");
-        return { count: existing.rowCount ? 0 : 1, urls: [`${QR_PUBLIC_BASE_URL}/i/${token}`] };
+        return { count: created ? 1 : 0, urls: [`${QR_PUBLIC_BASE_URL}/i/${token}`] };
       } catch (error) {
         await client.query("ROLLBACK");
         throw error;
@@ -677,12 +663,7 @@ export const productQrAdminRouter = router({
       const result = await pool.query("SELECT token FROM product_qr_tokens WHERE token = $1 AND is_active = TRUE LIMIT 1", [input.token]);
       if (result.rows.length === 0) throw new Error("QR-Token nicht gefunden");
       if (input.compactLot) {
-        const dynamicUrl = compactLotUrl(input.token);
-        if (await scannedProductToken(pool, dynamicUrl) !== input.token)
-          throw new Error("Chargen-QR nicht eindeutig oder inaktiv");
-        const pngDataUrl = await QRCode.toDataURL([{ data: dynamicUrl, mode: "alphanumeric" }],
-          { version: 2, errorCorrectionLevel: "L", margin: 4, scale: 4 });
-        return { dynamicUrl, pngDataUrl };
+        return compactProductLotLabelAsset(pool, input.token);
       }
       const dynamicUrl = `${QR_PUBLIC_BASE_URL}/i/${result.rows[0].token}`;
       const pngDataUrl = await QRCode.toDataURL(dynamicUrl, { width: 900, margin: 2, errorCorrectionLevel: "M" });
