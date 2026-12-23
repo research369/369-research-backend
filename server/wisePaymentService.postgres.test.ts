@@ -456,7 +456,7 @@ test('manual candidates require exact normalized reference, never select equal-a
  records.push(transfer(811,'Synthetic Owner'));await s.cycle();const noGuess=await s.reviewPreview({transferId:811});assert.deepEqual(noGuess.candidates,[]);assert.equal(noGuess.selectedOrder,null);
  await decide(s,'reassign','369-11409');assert.equal((await state('369-11409')).status,'bezahlt');assert.equal((await state()).status,'offen');assert.equal(network,0);
 });
-test('manual confirmation commits immutable evidence, canonical payment and receipt once; normal worker alone drains tasks',async()=>{
+test('manual confirmation commits immutable evidence, canonical payment and receipt once; periodic worker can drain tasks',async()=>{
  const s=await manualFixture(),before=(await ledger())[0];const {result,input}=await decide(s);
  assert.equal(result.replayed,false);assert.equal((await state()).status,'bezahlt');assert.equal(sends.length,0);
  assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'pending'},{task:'payment_receipt',state:'pending'}]);
@@ -467,6 +467,34 @@ test('manual confirmation commits immutable evidence, canonical payment and rece
  await assert.rejects(pool.query("UPDATE wise_payment_review_resolutions SET reason='changed'"),/WISE_REVIEW_AUDIT_IMMUTABLE/);
  await assert.rejects(pool.query('DELETE FROM wise_payment_review_resolutions'),/WISE_REVIEW_AUDIT_IMMUTABLE/);
  assert.equal((await pool.query('SELECT stock FROM articles WHERE id=9001')).rows[0].stock,9);assert.equal(network,0);
+});
+test('immediate dispatch drains only the committed review and does not need another Wise connection', async () => {
+ const s = await manualFixture();
+ await order('369-11409');
+ records.push(transfer(811, 'another unclear reference'));
+ await s.cycle();
+ const preview = await s.reviewPreview({ transferId: 811, orderId: '369-11409' });
+ await s.reviewDecide({
+  transferId: 811, action: 'confirm', orderId: '369-11409', expectedFingerprint: preview.fingerprint,
+  idempotencyKey: randomUUID(), reason: 'Synthetic second review',
+ }, 'admin');
+ const { result, input } = await decide(s);
+ assert.ok(result.orderId);
+ sourceFailure = true;
+ await s.dispatchReviewTasks(result.orderId);
+ assert.equal(sends.length, 1);
+ assert.deepEqual((await pool.query(
+  'SELECT task,state FROM priority_order_tasks WHERE order_id=$1 ORDER BY task', [result.orderId],
+ )).rows, [
+  { task: 'financial_status_bezahlt', state: 'done' },
+  { task: 'payment_receipt', state: 'done' },
+ ]);
+ assert.equal((await pool.query(
+  "SELECT count(*)::int AS pending FROM priority_order_tasks WHERE order_id='369-11409' AND state='pending'",
+ )).rows[0].pending, 2);
+ assert.equal((await s.reviewDecide(input, 'admin')).replayed, true);
+ await s.dispatchReviewTasks(result.orderId);
+ assert.equal(sends.length, 1);
 });
 test('manual explicit selection cannot bypass exact amount, even though the real order is shown',async()=>{
  const s=await manualFixture('unclear',{targetValue:79,sourceValue:79});const p=await s.reviewPreview({transferId:810,orderId:'369-11408'});

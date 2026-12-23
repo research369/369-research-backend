@@ -19,12 +19,14 @@ export function euroCents(value: unknown): number | null {
   const cents = Number(whole) * 100 + Number(fraction.padEnd(2, '0'));
   return Number.isSafeInteger(cents) ? cents : null;
 }
-/** One complete order number, optionally labelled VZ and followed by a separated human name.
- * Never infer from a name, embedded substring, numeric suffix or second number. */
+/** One complete order number, with a known optional reference suffix.
+ * Never infer from a name, an embedded substring, or a second order number. */
 export function normalizeWiseOrderReference(value: unknown): string | null {
   if (typeof value !== 'string' || value.length > 256 || /[\p{Cc}\p{Cf}]/u.test(value)) return null;
   const reference = value.trim();
-  const match = /^(?:[Vv][Zz]:? +)?369(?:-| )([1-9]\d{0,12})(?: +[\p{L}\p{M}][\p{L}\p{M} .’'\-]*)?$/u.exec(reference);
+  const match = /^(?:[Vv][Zz]:? +)?369(?:-| )([1-9]\d{0,12})(?: +[\p{L}\p{M}][\p{L}\p{M} .’'\-]*)?$/u.exec(reference)
+    // Wise returned this exact bank suffix shape on a confirmed incoming transfer.
+    ?? /^369-([1-9]\d{0,12})\/MOB\.\d{3}\.UE\.POS\d{8}$/.exec(reference);
   return match ? `369-${match[1]}` : null;
 }
 /** Wise's legacy timestamp is UTC, not server-local time. Reject normalized dates. */

@@ -295,17 +295,31 @@ export function createWisePaymentService(options: {
       await client.query('INSERT INTO wise_payment_journal_consumption(body_sha256,transfer_id,decision) VALUES($1,NULL,$2) ON CONFLICT DO NOTHING',[event.body_sha256,decision]);
     }
   }
-  async function recoverTasks(client: PoolClient, pool: Pool) {
+  async function recoverTasks(client: PoolClient, pool: Pool, orderId: string | null = null) {
     // Session lock guarantees no other Wise worker still owns these finance tasks.
     // Financial services are idempotent: safe to reclaim an interrupted finance task.
     // NEVER reclaim running/unknown communication tasks.
-    await client.query(`UPDATE priority_order_tasks t SET state='pending',updated_at=now() FROM wise_payment_ledger l WHERE l.decision='applied' AND l.order_id=t.order_id AND t.task='financial_status_bezahlt' AND t.state='running'`);
-    const tasks = (await client.query(`SELECT t.order_id,t.task,l.receipt_snapshot FROM priority_order_tasks t JOIN wise_payment_ledger l ON l.order_id=t.order_id AND l.decision='applied' WHERE t.state='pending' AND t.task IN ('financial_status_bezahlt','payment_receipt') ORDER BY t.updated_at,t.order_id,t.task LIMIT $1`,[MAX_TASKS])).rows;
+    await client.query(`UPDATE priority_order_tasks t SET state='pending',updated_at=now() FROM wise_payment_ledger l
+      WHERE l.decision='applied' AND l.order_id=t.order_id AND ($1::varchar IS NULL OR t.order_id=$1)
+        AND t.task='financial_status_bezahlt' AND t.state='running'`, [orderId]);
+    const tasks = (await client.query(`SELECT t.order_id,t.task,l.receipt_snapshot FROM priority_order_tasks t
+      JOIN wise_payment_ledger l ON l.order_id=t.order_id AND l.decision='applied'
+      WHERE ($1::varchar IS NULL OR t.order_id=$1)
+        AND t.state='pending' AND t.task IN ('financial_status_bezahlt','payment_receipt')
+      ORDER BY t.updated_at,t.order_id,t.task LIMIT $2`, [orderId, MAX_TASKS])).rows;
     const db = drizzle(pool);
     for (const task of tasks) {
       if (task.task === 'financial_status_bezahlt') await runOrderStatusFinancialTask(db,task.order_id,'bezahlt');
       else await runOrderTask(db,task.order_id,'payment_receipt',() => (options.sendReceipt ?? sendPaymentReceiptEmail)(task.receipt_snapshot),true);
     }
+  }
+  async function dispatchReviewTasks(orderId: string) {
+    return withSession(async (client, pool) => {
+      const { enabled, baseline_complete } = (await client.query(
+        'SELECT enabled,baseline_complete FROM wise_payment_control WHERE singleton=true',
+      )).rows[0];
+      if (enabled && baseline_complete) await recoverTasks(client, pool, orderId);
+    });
   }
   async function cycle() {
     return withSession(async (client,pool) => {
@@ -366,7 +380,7 @@ export function createWisePaymentService(options: {
     } finally { client.release(); }
   }
   const reviews = createWisePaymentReview({withSession,withReadSession,source:options.source,now});
-  return { install,setEnabled,status,cycle,reconcileOpenWiseOrdersWithoutReceipt,...reviews };
+  return { install,setEnabled,status,cycle,reconcileOpenWiseOrdersWithoutReceipt,dispatchReviewTasks,...reviews };
 }
 
 // Separate small native pool: no Wise network wait consumes a business pool slot.
@@ -397,7 +411,18 @@ export const runWisePaymentCycle = () => service.cycle();
 export const listWisePaymentReviews = (input: {offset?:number;limit?:number;resolved?:boolean}) => service.reviewList(input);
 export const listWisePaymentReviewOrders = (input: WiseReviewOrdersInput) => service.reviewOrders(input);
 export const previewWisePaymentReview = (input: {transferId:number;orderId?:string}) => service.reviewPreview(input);
-export const decideWisePaymentReview = (input: WiseReviewDecideInput, actor: string) => service.reviewDecide(input,actor);
+export async function decideWisePaymentReview(input: WiseReviewDecideInput, actor: string) {
+  const result = await service.reviewDecide(input, actor);
+  if (result.orderId && !result.replayed) {
+    // The decision is durable. Start the existing jobs without delaying the
+    // response or depending on another Wise fetch. The periodic worker can
+    // collect anything left pending if another instance owns the worker lock.
+    void service.dispatchReviewTasks(result.orderId).catch(error => {
+      if (errorCode(error) !== 'wise_busy') console.warn(`[Wise] review dispatch deferred: ${errorCode(error)}`);
+    });
+  }
+  return result;
+}
 export const reconcileOpenWiseOrdersWithoutReceipt = (matches: WiseOpenCatchupMatch[]) => service.reconcileOpenWiseOrdersWithoutReceipt(matches);
 /** Native Railway process scheduling only. Startup never enables reconciliation.
  * The caller starts this AFTER existing readiness; errors do not affect readiness. */
