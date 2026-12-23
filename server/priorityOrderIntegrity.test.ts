@@ -78,6 +78,32 @@ test('packing manifest uses the booked physical stock ID and quantity',async()=>
    JOIN order_items i ON i.id=m.item_id WHERE i.order_id=$1`,[order.orderId]);
  assert.deepEqual(result.rows,[{article_id:9001,units:1}]);
 });
+test('admin can add a cartridge preparation for an exact vial without a separate stock deduction', async () => {
+  const { orderId } = await caller().create(input());
+  const [existing] = (await pool.query('SELECT id,name,dosage,variant,type,article_id,price,quantity FROM order_items WHERE order_id=$1', [orderId])).rows;
+  const edit = {
+    orderId, adminAmendment: true, subtotal: 30, discount: 0, shipping: 18, total: 48,
+    items: [
+      { ...existing, variant: existing.variant ?? undefined, price: Number(existing.price), articleId: existing.article_id },
+      { name: 'Actual replacement (5 mg)', dosage: '5 mg', type: 'peptide', price: 10, quantity: 1, articleId: 9002, packAsCartridge: true },
+    ],
+  };
+  await assert.rejects(caller().update({
+    ...edit, items: [edit.items[0], { ...edit.items[1], name: 'Actual BAC', articleId: 9003 }],
+  }), /ORDER_PACK_CARTRIDGE_VIAL_REQUIRED/);
+  await assert.rejects(caller().update({
+    ...edit, items: [edit.items[0], { ...edit.items[1], dosage: '30 mg' }],
+  }), /ORDER_PACK_CARTRIDGE_VIAL_REQUIRED/);
+  assert.equal(await stock(9003), 10);
+  await caller().update(edit);
+  assert.equal(await stock(9001), 9);
+  assert.equal(await stock(9002), 3);
+  assert.deepEqual((await pool.query(
+    'SELECT article_id,quantity,is_plug_play FROM order_items WHERE order_id=$1 AND article_id=9002', [orderId],
+  )).rows, [{article_id:9002, quantity:1, is_plug_play:true}]);
+  assert.equal(await count('stock_history'), 2);
+  assert.equal(external, 0);
+});
 test('actual router: identical-key concurrent requests commit one receipt/order/stock movement',async()=>{
  const [a,b]=await Promise.all([caller().create(input()),caller().create(input())]);
  assert.equal(a.orderId,b.orderId);assert.equal(await count('orders'),1);assert.equal(await count('priority_checkout_receipts'),1);assert.equal(await count('stock_history'),1);assert.equal(await stock(),9);assert.equal(external,0);

@@ -10,10 +10,11 @@ import { packSourceFingerprint } from './packLineIdentity.js';
 import type { PackBindingUpdate } from './orderStockReduction.js';
 import { releaseBookedOrderBatches } from './orderBatchReturns.js';
 import type { OrderStockShortage } from './stockMovementService.js';
+import { preserveCartridgeEditScans, resolveOrderCartridgeEdit } from './orderEditCartridge.js';
 
 export type OrderEditInput = {
   orderId: string;
-  items: {id?:number;name:string;dosage?:string;variant?:string;price:number;quantity:number;type:string;articleId?:number}[];
+  items: {id?:number;name:string;dosage?:string;variant?:string;price:number;quantity:number;type:string;articleId?:number;packAsCartridge?:boolean}[];
   subtotal:number;discount:number;shipping:number;total:number;discountCode?:string|null;
   discountBreakdown?: {source:string;label:string;amount:number;percentage?:number;code?:string}[];
 };
@@ -24,6 +25,7 @@ const amounts = (o:any) => Object.fromEntries(['subtotal','discount','shipping',
  */
 export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:string, adminAmendment = false) {
   if (!actor?.trim()) throw Error('ORDER_EDIT_ACTOR_REQUIRED');
+  if (!adminAmendment && input.items.some(item => item.packAsCartridge !== undefined)) throw Error('ORDER_PACK_CARTRIDGE_ADMIN_REQUIRED');
   return db.transaction(async(tx:any)=>{
     const order=await lockOrder(tx,input.orderId);
     validateEditAmounts(input);
@@ -37,16 +39,23 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
       }) };
     }
     const itemMatch=matchEditItems(input.items,oldItems);
+    const formChanged = input.items.some((item, index) => item.packAsCartridge !== undefined
+      && item.packAsCartridge !== (itemMatch.matches[index]?.isPlugPlay === true));
+    const itemsUnchanged = itemMatch.unchanged && !formChanged;
     const sameAmounts=['subtotal','discount','shipping','total'].every(key=>editMoneyCents(order[key])===editMoneyCents((input as any)[key]));
     const sameCode=(order.discountCode||null)===(input.discountCode||null);
     const sameBreakdown=input.discountBreakdown===undefined || editBreakdownShape(order.discountBreakdown)===editBreakdownShape(input.discountBreakdown);
-    if (sameAmounts && sameCode && sameBreakdown && itemMatch.unchanged) return {success:true,unchanged:true};
+    if (sameAmounts && sameCode && sameBreakdown && itemsUnchanged) return {success:true,unchanged:true};
     const preserveFinancialRecords = await assertOrderFinanciallyEditable(tx,order,adminAmendment);
     if (preserveFinancialRecords) {
       input.discountBreakdown = preserveBookedOrderDiscounts(order,input);
-      if (sameAmounts && sameCode && itemMatch.unchanged && editBreakdownShape(order.discountBreakdown) === editBreakdownShape(input.discountBreakdown)) {
+      if (sameAmounts && sameCode && itemsUnchanged && editBreakdownShape(order.discountBreakdown) === editBreakdownShape(input.discountBreakdown)) {
         return {success:true,unchanged:true};
       }
+    }
+    const cartridgeEdits: Awaited<ReturnType<typeof resolveOrderCartridgeEdit>>[] = [];
+    for (const [index, item] of input.items.entries()) {
+      cartridgeEdits.push(await resolveOrderCartridgeEdit(tx, item, itemMatch.matches[index]));
     }
     const derivedTerms = preserveFinancialRecords ? {} : await orderEditDerivedTerms(tx,order,input);
     // Existing issued invoices remain immutable original artifacts; no rewrite,
@@ -69,10 +78,16 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
     if (removed.length) await tx.delete(orderItems).where(and(eq(orderItems.orderId,input.orderId),inArray(orderItems.id,removed.map(old=>old.id))));
     for(const [index,item] of input.items.entries()){
       const matched=itemMatch.matches[index];
-      if (matched && editItemShape(matched)===editItemShape(item)) continue; // unchanged legacy rows: not even UPDATE
+      const cartridgeEdit = cartridgeEdits[index];
+      if (matched && !cartridgeEdit && editItemShape(matched)===editItemShape(item)) continue; // unchanged legacy rows: not even UPDATE
       const values={name:item.name,dosage:item.dosage||null,variant:item.variant||null,type:item.type,price:(editMoneyCents(item.price)/100).toFixed(2),quantity:item.quantity,articleId:item.articleId||null};
-      if(matched) await tx.update(orderItems).set(values).where(and(eq(orderItems.orderId,input.orderId),eq(orderItems.id,matched.id)));
-      else await tx.insert(orderItems).values({orderId:input.orderId,...values,isNasalSpray:false,isNasalDiySet:false,isPlugPlay:false});
+      if (matched) {
+        await tx.update(orderItems).set({ ...values, ...(cartridgeEdit ? { isPlugPlay: cartridgeEdit.enabled } : {}) })
+          .where(and(eq(orderItems.orderId,input.orderId),eq(orderItems.id,matched.id)));
+        if (cartridgeEdit?.unchangedVial) await preserveCartridgeEditScans(tx, matched, cartridgeEdit.unchangedVial);
+      } else {
+        await tx.insert(orderItems).values({orderId:input.orderId,...values,isNasalSpray:false,isNasalDiySet:false,isPlugPlay:cartridgeEdit?.enabled ?? false});
+      }
     }
     for (const binding of bindingUpdates) {
       await tx.execute(sql`
@@ -104,8 +119,10 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
       returnedBatchUnits,
       unconfirmedTermsDeltaCents:originalPaidOrderTotalSnapshot===null ? null : editMoneyCents(input.total)-editMoneyCents(originalPaidOrderTotalSnapshot),
       originalInvoices:invoices.map(i=>({id:i.id,invoiceNumber:i.invoice_number,orderNumber:i.order_number,totalGross:i.total_gross,htmlSha256:createHash('sha256').update(i.html).digest('hex')})),
-      beforeItems:oldItems.map(i=>({id:i.id,shape:JSON.parse(editItemShape(i))})),
-      afterItems:input.items.map((i,index)=>({id:itemMatch.matches[index]?.id ?? null,shape:JSON.parse(editItemShape(i))})),
+      beforeItems:oldItems.map(i=>({id:i.id,shape:{...JSON.parse(editItemShape(i)),isPlugPlay:i.isPlugPlay===true}})),
+      afterItems:input.items.map((i,index)=>({id:itemMatch.matches[index]?.id ?? null,shape:{
+        ...JSON.parse(editItemShape(i)),isPlugPlay:cartridgeEdits[index]?.enabled ?? (itemMatch.matches[index]?.isPlugPlay===true),
+      }})),
       beforeDiscountCode:order.discountCode||null,afterDiscountCode:input.discountCode||null,
       beforeDerivedTerms:{partnerCommission:order.partnerCommission,partnerCommissionBaseSnapshot:order.partnerCommissionBaseSnapshot},afterDerivedTerms:derivedTerms,
       beforeDiscountBreakdown:order.discountBreakdown||[],afterDiscountBreakdown:input.discountBreakdown??order.discountBreakdown??[]};
