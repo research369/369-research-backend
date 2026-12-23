@@ -6,15 +6,16 @@ import { calculateCommissionAmount, calculateCommissionBase } from './partnerCre
 const recordedDiscountSources = new Set(['partner_self_discount','partner_credit','kwk_credit','kwk_referral']);
 
 export function preserveBookedOrderDiscounts(order: any, input: any) {
-  if (input.discountBreakdown === undefined || editBreakdownShape(input.discountBreakdown) === editBreakdownShape(order.discountBreakdown)) {
+  const discount = editMoneyCents(input.discount);
+  if (discount === editMoneyCents(order.discount) && (input.discountBreakdown === undefined ||
+      editBreakdownShape(input.discountBreakdown) === editBreakdownShape(order.discountBreakdown))) {
     return input.discountBreakdown;
   }
-  const discount = editMoneyCents(input.discount);
   const recorded = (order.discountBreakdown || []).filter((entry: any) => recordedDiscountSources.has(entry.source));
   const recordedAmount = recorded.reduce((total: number, entry: any) => total + editMoneyCents(entry.amount), 0);
   const retained = recordedAmount <= discount ? recorded : [];
   const available = discount - (retained.length ? recordedAmount : 0);
-  const ordinary = input.discountBreakdown.filter((entry: any) => !recordedDiscountSources.has(entry.source));
+  const ordinary = (input.discountBreakdown ?? []).filter((entry: any) => !recordedDiscountSources.has(entry.source));
   const ordinaryAmount = ordinary.reduce((total: number, entry: any) => total + editMoneyCents(entry.amount), 0);
   if (ordinaryAmount === available) return [...retained, ...ordinary];
   return [...retained, ...(available > 0 ? [{ source: 'manual_global_amount', label: 'Manueller Gesamtrabatt', amount: available / 100 }] : [])];

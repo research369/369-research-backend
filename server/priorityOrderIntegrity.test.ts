@@ -489,6 +489,9 @@ test('interactive admin saves the pen and physical vial increases with a shortag
     await applyStockMovement(tx,{articleId:9001,sku:'SYNTHETIC-10MG',expectedStock:-1,change:1,type:'wareneingang',reason:'Receive pending unit',actor:'fixture'});
   });
   assert.equal(await stock(9001),0);
+  await caller().update({ ...edited, adminAmendment:true, discount:171.8,total:267.2,discountBreakdown:undefined });
+  assert.deepEqual((await editPayload(orderId)).discountBreakdown.map((row:any)=>[row.source,row.amount]),
+    [['kwk_referral',28.8],['manual_global_amount',143]]);
   assert.equal(external,0);
 });
 test('ACTUAL order.update: concurrent note-only addNote and paid no-op never overwrite notes or financials; auth precedes no-op',async()=>{
