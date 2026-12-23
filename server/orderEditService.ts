@@ -8,6 +8,7 @@ import { editOrderStock } from './orderEditStock.js';
 import { resultRows } from './priorityOrderIntegrity.js';
 import { packSourceFingerprint } from './packLineIdentity.js';
 import type { PackBindingUpdate } from './orderStockReduction.js';
+import { releaseBookedOrderBatches } from './orderBatchReturns.js';
 
 export type OrderEditInput = {
   orderId: string;
@@ -73,6 +74,7 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
       AND split_part(line_key,'/',2) IN (${sql.join(affectedPackItems.map(id => sql`${String(id)}`),sql`,`)})
       RETURNING request_id
     `)).length : 0;
+    const returnedBatchUnits = await releaseBookedOrderBatches(tx,order.orderId,affectedPackItems);
     // A terms amendment is NOT a receipt/refund. Preserve original payment markers
     // and the prior amount in durable evidence; never claim the delta was paid.
     const evidence={version:1,kind:'order_terms_edit',before:amounts(order),after:amounts(input),
@@ -80,6 +82,7 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
       totalDeltaCents:editMoneyCents(input.total)-editMoneyCents(order.total),paymentOrRefundInitiated:false,
       originalPaidOrderTotalSnapshot,
       clearedPackScans:clearedScans,
+      returnedBatchUnits,
       unconfirmedTermsDeltaCents:originalPaidOrderTotalSnapshot===null ? null : editMoneyCents(input.total)-editMoneyCents(originalPaidOrderTotalSnapshot),
       originalInvoices:invoices.map(i=>({id:i.id,invoiceNumber:i.invoice_number,orderNumber:i.order_number,totalGross:i.total_gross,htmlSha256:createHash('sha256').update(i.html).digest('hex')})),
       beforeItems:oldItems.map(i=>({id:i.id,shape:JSON.parse(editItemShape(i))})),

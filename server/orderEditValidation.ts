@@ -72,6 +72,7 @@ export function orderEditError(error: unknown): never {
     ORDER_CANCELLED_EDIT_REVIEW_REQUIRED: 'Stornierte Bestellung: finanzielle Änderung erfordert eine geprüfte Korrektur; keine automatische Wiederherstellung.',
     ORDER_RETURN_MANUAL_REVIEW_REQUIRED: 'Bereits versendete oder ausgelieferte Bestellung: finanzielle Änderung erfordert eine manuelle Korrektur.',
     ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED: 'Artikeländerung nicht sicher rekonstruierbar. Originale Bestandsbewegungen und eindeutige Artikel-IDs prüfen; manuelle Korrektur erforderlich.',
+    ORDER_BATCH_RETURN_REVIEW_REQUIRED: 'Die vorhandene Chargenbuchung lässt sich nicht eindeutig zurückgeben.',
     ORDER_STOCK_HISTORY_REVIEW_REQUIRED: 'Bestandshistorie nicht eindeutig. Originale Verkäufe und Rückgaben prüfen; manuelle Korrektur erforderlich.',
     ORDER_GOODIE_RETURN_REVIEW_REQUIRED: 'Goodie-Zuordnung benötigt eine geprüfte Bestandskorrektur vor der Artikeländerung.',
     stock_conflict: 'Bestand wurde zwischenzeitlich geändert. Bestellung und Bestand neu laden.',
