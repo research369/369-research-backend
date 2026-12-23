@@ -22,9 +22,11 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
   // Historic plain accessories were not booked by checkout. Only an entirely
   // untracked, form-free accessory order can bind one exact active catalog name.
   // There is no original sale to return: book FULL new demand, never its delta.
+  const samePosition = (item: any, old: any) =>
+    old && identity(old)===identity(item) && (old.articleId || null)===(item.articleId || null);
   const onlyReductions = inputItems.length > 0 && inputItems.every((item,index) => {
     const old = matches[index];
-    return old && identity(old)===identity(item) && (old.articleId || null)===(item.articleId || null) && item.quantity<=old.quantity;
+    return samePosition(item,old) && item.quantity<=old.quantity;
   });
   if (history.length===0 && returns.length===0 && oldItems.length>0 && oldItems.every(isUnbookedPlainAccessory)) {
     if (onlyReductions) return 0;
@@ -48,9 +50,24 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
     return [...demand.values()].reduce((sum,n)=>sum+n,0);
   }
 
-  if (onlyReductions) {
-    const retainedUnits = new Map<number,number>(inputItems.map((item,index) => [matches[index].id,item.quantity]));
-    return reduceOrderStock(tx,order.orderId,oldItems,retainedUnits,sales,actor,bindingUpdates);
+  const retainedUnits = new Map<number,number>();
+  const additions: { articleId: number; units: number }[] = [];
+  const explicitReplacement = inputItems.length > 0 && inputItems.every((item,index) => {
+    const old = matches[index];
+    if (samePosition(item,old)) {
+      retainedUnits.set(old.id,item.quantity);
+    } else {
+      if (!Number.isSafeInteger(item.articleId) || item.articleId<=0 || old?.articleId===item.articleId) return false;
+      additions.push({articleId:item.articleId,units:item.quantity});
+    }
+    return true;
+  });
+  const reducedItems = oldItems.filter(item => (retainedUnits.get(item.id) ?? 0)<item.quantity);
+  // Keep the existing complete-ledger path for replacements involving old DIY
+  // rows. A partial exchange cannot establish their accessory allocation.
+  const needsCompletePlan = additions.length > 0 && reducedItems.some(item => item.isNasalSpray || item.isNasalDiySet);
+  if (explicitReplacement && reducedItems.length > 0 && !needsCompletePlan) {
+    return reduceOrderStock(tx,order.orderId,oldItems,retainedUnits,sales,actor,bindingUpdates,additions);
   }
 
   // Pure additions/increments can be applied independently of unrelated legacy rows.

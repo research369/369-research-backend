@@ -894,3 +894,84 @@ test('actual deletion of an unbooked plain accessory returns no phantom stock, a
  await assert.rejects(caller().delete({orderId:'MISSING-DELETE'}),/ORDER_STOCK_HISTORY_REVIEW_REQUIRED/);
  assert.equal(await stock(9001),10);
 });
+
+async function paidOrderWithSubstitution(orderId: string) {
+  await seedOrder(orderId,{status:'bezahlt',paidAt:new Date(),subtotal:'90',shipping:'0',total:'90'});
+  await pool.query(`
+    UPDATE order_items SET name='Replacement family (30 mg)',dosage='30 mg',variant='30 mg',quantity=3,price=30 WHERE order_id=$1;
+  `,[orderId]);
+  await db.insert(orderItems).values({orderId,name:'BAC gift',variant:'3 ml',type:'accessory',price:'0.00',quantity:3});
+  const p=await editPayload(orderId);
+  const old=p.items[0];
+  await pool.query(`
+    INSERT INTO pack_line_articles(item_id,article_id,units,source_hash)
+    SELECT i.id,c.id,c.units,md5(jsonb_build_array(i.name,i.variant,i.dosage,i.type,i.quantity,i.article_id,i.is_plug_play,i.is_nasal_diy_set,i.is_nasal_spray)::text)
+    FROM order_items i CROSS JOIN (VALUES(9001,7),(9002,1),(9003,1)) c(id,units) WHERE i.id=$1
+  `,[old.id]);
+  await movement(orderId,9001,-7);await movement(orderId,9002,-1);await movement(orderId,9003,-1);
+  await pool.query("INSERT INTO invoices(invoice_number,order_number,date,date_iso,total_gross,html) VALUES($1,$2,'20.11.2026','2026-11-20',90,'original invoice')",[`INV-${orderId}`,orderId]);
+  const replacement={articleId:9001,name:'Replacement family (10 mg)',dosage:'10 mg',variant:'10 mg',type:'peptide',price:9,quantity:10};
+  return { p, old, replacement };
+}
+
+test('replacing a 3×30 mg order line whose stock was booked as 7+1+1 with 10×10 mg commits once and preserves the unmapped gift and invoice',async()=>{
+  const orderId='MIXED-EXCHANGE';
+  const {p,replacement}=await paidOrderWithSubstitution(orderId);
+  const change={...p,items:[p.items[1],replacement]};
+  const unchangedGift=(await pool.query('SELECT * FROM order_items WHERE id=$1',[p.items[1].id])).rows[0];
+  const results=await Promise.all([caller().update(change),caller().update(change)]);
+  assert.equal(results.filter(r=>r.unchanged).length,1);
+  assert.equal(await stock(9001),0);
+  assert.equal(await stock(9002),4);
+  assert.equal(await stock(9003),10);
+  assert.equal(await count('priority_stock_returns'),3);
+  assert.equal(await count('stock_history'),7);
+  assert.equal(await count('pack_line_articles'),0);
+  const after=(await editPayload(orderId)).items;
+  assert.equal(after.length,2);
+  assert.equal(after[1].articleId,9001);
+  assert.equal(after[1].quantity,10);
+  assert.deepEqual((await pool.query('SELECT * FROM order_items WHERE id=$1',[p.items[1].id])).rows[0],unchangedGift);
+  assert.equal((await pool.query('SELECT html FROM invoices WHERE order_number=$1',[orderId])).rows[0].html,'original invoice');
+  assert.equal((await caller().cancel({orderId,restock:true,reason:'Synthetic exchange cancellation'})).restoredStock,10);
+  assert.equal(await stock(9001),10);
+  assert.equal(await stock(9002),4);
+  assert.equal(await stock(9003),10);
+  assert.equal(external,0);
+});
+
+test('exchanging an existing position in place uses the original binding and rolls back fully with insufficient net stock',async()=>{
+  const orderId='MIXED-EXCHANGE-IN-PLACE';
+  const {p,old,replacement}=await paidOrderWithSubstitution(orderId);
+  const change={...p,items:[{...replacement,id:old.id},p.items[1]]};
+  await pool.query("UPDATE articles SET stock=2 WHERE id=9001");
+  const baseline=await editSnapshot();
+  await assert.rejects(caller().update(change),conflict('invalid_stock'));
+  assert.deepEqual(await editSnapshot(),baseline);
+  assert.equal(await count('pack_line_articles'),3);
+  await pool.query("UPDATE articles SET stock=3 WHERE id=9001");
+  await caller().update(change);
+  const after=(await editPayload(orderId)).items;
+  assert.equal(after[0].id,old.id);
+  assert.equal(after[0].articleId,9001);
+  assert.equal(after[0].quantity,10);
+  assert.equal(await stock(9001),0);
+  assert.equal(await stock(9002),4);
+  assert.equal(await stock(9003),10);
+  assert.equal((await caller().update(change)).unchanged,true);
+});
+
+test('WaWi article search resolves the configured inventory ID for a variant with a neutral SKU and no dosage in its stock name',async()=>{
+  const {articleRouter}=await import('./articleRouter.js');
+  const articleCaller=articleRouter.createCaller({req:{headers:{}},res:{},user:{id:1,username:'local-admin',role:'admin'}} as any);
+  await pool.query(`
+    UPDATE articles SET sku='23AB10CD',name='Neutral stock article',shop_product_id='neutral-family' WHERE id=9001;
+    UPDATE articles SET name='Neutral family (30 mg)',shop_product_id='neutral-family',
+      variants='[{"dosage":"10 mg","sku":"23AB10CD","inventoryArticleId":9001,"price":20}]' WHERE id=9002;
+  `);
+  const result=await articleCaller.list({search:'Neutral family',onlyActive:true});
+  const variant=result.find(article=>article.id===9002)?.variants.find(v=>v.label==='10 mg');
+  assert.equal(variant?.inventoryArticleId,9001);
+  assert.equal(variant?.inventoryArticleActive,true);
+  assert.equal(variant?.stock,10);
+});

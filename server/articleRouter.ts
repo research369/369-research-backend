@@ -137,16 +137,20 @@ function getManualArticleVariants(
     const configuredInventoryArticleId = Number.isInteger(parsedInventoryArticleId) && parsedInventoryArticleId > 0
       ? parsedInventoryArticleId
       : null;
-    const matchingArticle = article.shopProductId
+    // A configured inventory ID and SKU remain valid after switching to a
+    // neutral SKU or dropping dosage text from the inventory article's name.
+    const matchingArticle = configuredInventoryArticleId
+      ? allArticles.find(candidate => {
+        if (candidate.id !== configuredInventoryArticleId ||
+            (candidate.id !== article.id && (!article.shopProductId || candidate.shopProductId !== article.shopProductId))) return false;
+        const dosage = extractArticleDosage(candidate.name) ?? extractArticleDosage(candidate.sku);
+        return dosage && /^\d/.test(dosage) ? dosage === dosageKey : !configuredSku || candidate.sku === configuredSku;
+      })
+      : article.shopProductId
       ? allArticles
         .filter((candidate) => candidate.shopProductId === article.shopProductId
-          && (extractArticleDosage(candidate.name) ?? extractArticleDosage(candidate.sku)) === dosageKey
-          && (!configuredInventoryArticleId || candidate.id === configuredInventoryArticleId))
+          && (extractArticleDosage(candidate.name) ?? extractArticleDosage(candidate.sku)) === dosageKey)
         .sort((a, b) => {
-          // Eine explizit gespeicherte Lagerartikel-ID ist immer führend.
-          const aIdMatch = configuredInventoryArticleId && a.id === configuredInventoryArticleId ? 1 : 0;
-          const bIdMatch = configuredInventoryArticleId && b.id === configuredInventoryArticleId ? 1 : 0;
-          if (aIdMatch !== bIdMatch) return bIdMatch - aIdMatch;
           // Für alte, noch nicht migrierte Varianten bleibt die bisherige aktive Auswahl erhalten.
           const activeDifference = Number(b.isActive === 1) - Number(a.isActive === 1);
           if (activeDifference !== 0) return activeDifference;
@@ -170,13 +174,14 @@ function getManualArticleVariants(
     return [{
       label: typeof labelSource === "string" ? labelSource.trim().replace(/(\d)\s*(mg|iu|ml|mcg)\b/gi, "$1 $2") : dosageKey,
       price: hasConfiguredPrice ? configuredPrice : hasCandidatePrice ? candidatePrice : hasBasePrice ? basePrice : null,
-      sku: configuredSku ?? matchingArticle?.sku ?? null,
+      sku: matchingArticle?.sku ?? configuredSku ?? null,
       // Der operative Artikelbestand hat Vorrang vor einer möglicherweise
       // veralteten Kopie im variants-JSON.
       stock: matchingArticle?.stock ?? (Number.isFinite(rawStock) ? rawStock : article.stock),
       isActive: variant.isActive !== false && variant.isActive !== 0,
       inventoryArticleId: matchingArticle?.id ?? article.id,
-      inventoryArticleActive: matchingArticle ? matchingArticle.isActive === 1 : true,
+      inventoryArticleActive: matchingArticle ? matchingArticle.isActive === 1 :
+        !configuredInventoryArticleId && (!configuredSku || configuredSku === article.sku),
       ...(!hasConfiguredPrice ? { priceFallbackUsed: true } : {}),
     }];
   });
