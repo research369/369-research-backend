@@ -914,6 +914,35 @@ async function paidOrderWithSubstitution(orderId: string) {
   return { p, old, replacement };
 }
 
+test('exchanging booked items and increasing the original free water from 3 to 10 saves in the same edit',async()=>{
+  const orderId='MIXED-EXCHANGE-FREE-WATER';
+  const {p,replacement}=await paidOrderWithSubstitution(orderId);
+  const giftId=p.items[1].id;
+  await pool.query("UPDATE order_items SET name='BAC Wasser 3ml (GRATIS)',variant='3ml' WHERE id=$1",[giftId]);
+  await pool.query("UPDATE articles SET stock=100 WHERE id=9001");
+  await db.insert(articles).values({id:171,sku:'SYNTHETIC-BAC-3ML',name:'BAC Wasser 3ml',shopProductId:'bac-wasser-3ml',stock:20,isActive:1,sellingPrice:'4.00'});
+  const baseline=await editPayload(orderId);
+  const gift={...baseline.items[1],quantity:10};
+  const change={...baseline,items:[gift,{...replacement,price:70}],subtotal:700,discount:349,total:351,
+    discountBreakdown:[{source:'manual_global_amount',label:'Manueller Gesamtrabatt',amount:349}]};
+  const before=await editSnapshot();
+  await assert.rejects(caller().update({...change,items:[{...gift,price:1},change.items[1]],subtotal:710,total:361}),/ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED/);
+  assert.deepEqual(await editSnapshot(),before);
+  const results=await Promise.all([caller().update(change),caller().update(change)]);
+  assert.equal(results.filter(result=>result.unchanged).length,1);
+  const updated=await editPayload(orderId);
+  assert.equal(updated.total,351);
+  assert.deepEqual(updated.items.map((row:any)=>[row.articleId??null,row.quantity]),[[null,10],[9001,10]]);
+  assert.equal(updated.items[0].id,giftId);
+  assert.equal(await stock(9001),97);
+  assert.equal(await stock(9002),4);
+  assert.equal(await stock(9003),10);
+  assert.equal(await stock(171),20);
+  assert.equal(await count('priority_stock_returns'),3);
+  assert.equal((await pool.query('SELECT html FROM invoices WHERE order_number=$1',[orderId])).rows[0].html,'original invoice');
+  assert.equal(external,0);
+});
+
 test('replacing a 3×30 mg order line whose stock was booked as 7+1+1 with 10×10 mg commits once and preserves the unmapped gift and invoice',async()=>{
   const orderId='MIXED-EXCHANGE';
   const {p,replacement}=await paidOrderWithSubstitution(orderId);

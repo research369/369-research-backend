@@ -29,6 +29,7 @@ export async function reduceOrderStock(
   actor: string,
   bindingUpdates: PackBindingUpdate[],
   additions: Part[],
+  increasedFreeWater: ReadonlySet<number>,
 ) {
   const currentBindings = resultRows(await tx.execute(sql`
     SELECT i.id, m.article_id, m.units FROM order_items i
@@ -69,6 +70,9 @@ export async function reduceOrderStock(
     if (remaining === item.quantity) continue;
     if (ambiguous.has(item.id) || item.isNasalSpray || item.isNasalDiySet) requireReview();
     const parts = booked.get(item.id) ?? [];
+    // Checkout's free water is a packing position without a stock sale.
+    // Keep an edit to that position independent of the reconciled stock exchange.
+    if (increasedFreeWater.has(item.id) && !parts.length && everySaleExplained) continue;
     if (!parts.length || parts.some(part => !sold.has(part.articleId))) {
       // When the journal is fully accounted for by other positions, removing an
       // unbooked position must not manufacture a stock return.

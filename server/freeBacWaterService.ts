@@ -2,6 +2,22 @@ import type { ActiveGlobalAutomaticDiscount } from "./globalAutomaticDiscountCon
 
 export const FREE_BAC_WATER_THRESHOLD = 50;
 export const FREE_BAC_WATER_PRODUCT_ID = "bac-wasser-3ml";
+const FREE_BAC_WATER_NAME = "BAC Wasser 3ml (GRATIS)";
+
+export function isStoredFreeBacWater(item: {
+  type: string;
+  name: string;
+  price: string | number;
+  dosage?: string | null;
+  variant?: string | null;
+  isNasalSpray?: boolean;
+  isNasalDiySet?: boolean;
+  isPlugPlay?: boolean;
+}): boolean {
+  return item.type === "accessory" && item.name === FREE_BAC_WATER_NAME &&
+    item.variant === "3ml" && !item.dosage && Number(item.price) === 0 &&
+    !item.isNasalSpray && !item.isNasalDiySet && !item.isPlugPlay;
+}
 
 const NON_VIAL_CATEGORIES = new Set([
   "Nasensprays",
@@ -116,7 +132,7 @@ export function reconcileFreeBacWaterForShopOrder(
   return [
     ...normalItems,
     {
-      name: "BAC Wasser 3ml (GRATIS)",
+      name: FREE_BAC_WATER_NAME,
       dosage: "",
       variant: "3ml",
       price: 0,

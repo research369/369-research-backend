@@ -4,6 +4,7 @@ import { resultRows } from './priorityOrderIntegrity.js';
 import { applyStockMovement } from './stockMovementService.js';
 import { isUnbookedPlainAccessory, returnOrderStock } from './orderStockReturnService.js';
 import { reduceOrderStock, type PackBindingUpdate } from './orderStockReduction.js';
+import { isStoredFreeBacWater } from './freeBacWaterService.js';
 
 const identity = (i: any) => JSON.stringify({ name:i.name, dosage:i.dosage || '', variant:i.variant || '', type:i.type });
 const shape = (items: any[]) => JSON.stringify(items.map(i => ({ identity:identity(i), quantity:i.quantity, articleId:i.articleId || null })).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))));
@@ -51,11 +52,15 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
   }
 
   const retainedUnits = new Map<number,number>();
+  const increasedFreeWater = new Set<number>();
   const additions: { articleId: number; units: number }[] = [];
   const explicitReplacement = inputItems.length > 0 && inputItems.every((item,index) => {
     const old = matches[index];
     if (samePosition(item,old)) {
       retainedUnits.set(old.id,item.quantity);
+      if (item.quantity > old.quantity && !old.articleId && isStoredFreeBacWater(old) && isStoredFreeBacWater(item)) {
+        increasedFreeWater.add(old.id);
+      }
     } else {
       if (!Number.isSafeInteger(item.articleId) || item.articleId<=0 || old?.articleId===item.articleId) return false;
       additions.push({articleId:item.articleId,units:item.quantity});
@@ -66,8 +71,8 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
   // Keep the existing complete-ledger path for replacements involving old DIY
   // rows. A partial exchange cannot establish their accessory allocation.
   const needsCompletePlan = additions.length > 0 && reducedItems.some(item => item.isNasalSpray || item.isNasalDiySet);
-  if (explicitReplacement && reducedItems.length > 0 && !needsCompletePlan) {
-    return reduceOrderStock(tx,order.orderId,oldItems,retainedUnits,sales,actor,bindingUpdates,additions);
+  if (explicitReplacement && (reducedItems.length > 0 || increasedFreeWater.size > 0) && !needsCompletePlan) {
+    return reduceOrderStock(tx,order.orderId,oldItems,retainedUnits,sales,actor,bindingUpdates,additions,increasedFreeWater);
   }
 
   // Pure additions/increments can be applied independently of unrelated legacy rows.
