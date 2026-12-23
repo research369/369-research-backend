@@ -48,7 +48,7 @@ const defaults: ExternalAgentRouterDependencies = {
     const { appRouter } = await import("./routers.js");
     // Principal comes only from the key service. Never merge input into context,
     // never synthesize authentication headers or forward input.req/input.user.
-    const caller = appRouter.createCaller({ req, res, user: principal.user, externalAgent: true });
+    const caller = appRouter.createCaller({ req, res, user: principal.user });
     return operation.invoke(caller, input);
   },
   diagnoseDhlReturns: async () => new (await import("./dhlReturnsService.js")).DhlReturnsApi().checkAccess(),

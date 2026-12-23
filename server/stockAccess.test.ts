@@ -44,7 +44,7 @@ test("real stock route validates integer changes and expected stock before acces
   const caller = articleRouter.createCaller(context("product_manager"));
   for (const input of [
     { id: 42, change: 1.5, type: "korrektur" as const },
-    { id: 42, change: 20, type: "korrektur" as const, expectedStock: -1 },
+    { id: 42, change: 20, type: "korrektur" as const, expectedStock: -2147483649 },
     { id: 42, change: 20, type: "korrektur" as const, expectedStock: 1.5 },
     { id: 42, change: 20, type: "korrektur" as const, expectedStock: 2147483648 },
   ]) {
@@ -92,4 +92,12 @@ test("negative and overflowing inventory remain forbidden", async () => {
     await assert.rejects(applyStockMovement(db, { ...movement, change }), /invalid_stock/);
     assert.equal(writes.length, 0);
   }
+});
+
+test("restocking can reduce an existing shortage, while an ordinary sale cannot increase it", async () => {
+  const { db, writes } = fakeTransaction(-3);
+  await assert.rejects(applyStockMovement(db, { ...movement, expectedStock: -3, change: -1, type: "verkauf" }), /invalid_stock/);
+  assert.equal(writes.length, 0);
+  assert.equal((await applyStockMovement(db, { ...movement, expectedStock: -3, change: 1, type: "wareneingang" })).after, -2);
+  assert.equal(writes.length, 2);
 });

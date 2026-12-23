@@ -460,8 +460,10 @@ test('interactive admin saves the pen and physical vial increases with a shortag
     subtotal:432,discount:172.8,total:266.2,
     discountBreakdown:[{source:'manual_global_amount',label:'Manueller Gesamtrabatt',amount:172.8}]};
   await assert.rejects(caller().update({...amendment,adminAmendment:false}),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
-  const agent = orderRouter.createCaller({req:{headers:{}},res:{},externalAgent:true,user:{id:1,username:'local-agent',role:'admin'}} as any);
-  await assert.rejects(agent.update(amendment),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
+  const { getExternalAgentRegistry } = await import('./externalAgentRegistry.js');
+  const agentUpdate = (await getExternalAgentRegistry()).get('order.update');
+  assert.ok(agentUpdate);
+  await assert.rejects(agentUpdate.invoke({ order: caller() } as any, amendment),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
   const ledger=(await pool.query('SELECT * FROM kwk_ledger WHERE order_id=$1 ORDER BY id',[orderId])).rows;
   const ref=(await pool.query('SELECT * FROM kwk_referrals WHERE order_id=$1',[orderId])).rows;
   const invoice=(await pool.query('SELECT * FROM invoices WHERE order_number=$1',[orderId])).rows;
