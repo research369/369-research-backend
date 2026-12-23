@@ -16,7 +16,7 @@ import { z } from "zod";
 import { storeFirstPackingPhoto } from "./storeFirstPackingPhoto.js";
 import { getUserFromRequest } from "./auth.js";
 import { getPool } from "./db.js";
-import { ensureOrderPartialShipmentSchema } from "./orderPartialShipmentSchema.js";
+import { ensureOrderPartialShipmentSchema, isOrderPartialShipmentSchemaReady } from "./orderPartialShipmentSchema.js";
 import {
   createPartialShipmentLabel, dispatchPartialShipment, partialShipmentDocument, readPartialShipments,
 } from "./orderPartialShipment.js";
@@ -79,15 +79,17 @@ async function authenticate(req: Request, db: PoolClient): Promise<Actor> {
   throw new PackError(401, "Zugang nicht gültig.");
 }
 // Use current order state so previously paid orders and new payments enter the same queue.
-const shippingQueue = `status='bezahlt' AND shipped_at IS NULL AND delivered_at IS NULL AND cancelled_at IS NULL
-  AND concat_ws(' ',internal_note,payment_method::text,shipping_country,country,delivery_type) !~* 'abholung|pickup|selbstabholer'
-  AND NOT EXISTS (
+function shippingQueue() {
+  const normal = `status='bezahlt' AND shipped_at IS NULL AND delivered_at IS NULL AND cancelled_at IS NULL
+    AND concat_ws(' ',internal_note,payment_method::text,shipping_country,country,delivery_type) !~* 'abholung|pickup|selbstabholer'`;
+  return isOrderPartialShipmentSchemaReady() ? normal + ` AND NOT EXISTS (
     SELECT 1 FROM order_partial_shipments p WHERE p.order_id=orders.order_id AND p.status<>'rejected'
-  )`;
+  )` : normal;
+}
 async function openOrder(db: PoolClient, actor: Actor, id: string) {
   const { rows } = await db.query(
     `SELECT order_id,first_name,last_name,company,street,house_number,zip,city,country,delivery_type,dhl_post_number
-    FROM orders WHERE order_id=$1 AND ${actor.kind === "external" ? shippingQueue : "status IN ('offen','bezahlt')"} FOR UPDATE`,
+    FROM orders WHERE order_id=$1 AND ${actor.kind === "external" ? shippingQueue() : "status IN ('offen','bezahlt')"} FOR UPDATE`,
     [id],
   );
   if (!rows.length) throw new PackError(404, "Packauftrag nicht verfügbar.");
@@ -386,7 +388,7 @@ route(
   async (_req, db) =>
     (
       await db.query(
-        `SELECT order_id FROM orders WHERE ${shippingQueue} ORDER BY order_date,order_id`,
+        `SELECT order_id FROM orders WHERE ${shippingQueue()} ORDER BY order_date,order_id`,
       )
     ).rows,
 );
@@ -497,7 +499,7 @@ async function hasPackPhoto(db: PoolClient, id: string, lines: PackLines) {
 }
 async function requireReady(db: PoolClient, id: string) {
   const access = await db.query(
-    `SELECT tracking_carrier,tracking_number,shipping_label_url FROM orders WHERE order_id=$1 AND ${shippingQueue}`,
+    `SELECT tracking_carrier,tracking_number,shipping_label_url FROM orders WHERE order_id=$1 AND ${shippingQueue()}`,
     [id],
   );
   if (!access.rowCount)
@@ -510,7 +512,7 @@ route("/orders/:id/complete", "post", async (req, db, actor) => {
   const id = String(req.params.id);
   await openOrder(db, actor, id);
   const eligible = await db.query(
-    `SELECT 1 FROM orders WHERE order_id=$1 AND ${shippingQueue}`,
+    `SELECT 1 FROM orders WHERE order_id=$1 AND ${shippingQueue()}`,
     [id],
   );
   if (!eligible.rowCount)

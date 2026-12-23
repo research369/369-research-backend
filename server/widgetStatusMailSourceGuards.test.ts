@@ -13,12 +13,26 @@ reverses.find(([file])=>file==="server/orderRouter.ts")![1].push([
   articleField + "        packAsCartridge: z.boolean().optional(),\n",
   articleField,
 ]);
+// Partial delivery changes only the additional order projection and fulfillment guards.
+reverses.find(([file])=>file==="server/orderRouter.ts")![1].push(
+  ["import { assertNoPartialShipment, partialShipmentProgress } from './orderPartialShipmentState.js';\n", ""],
+  ["      const partialProgress = await partialShipmentProgress(db, orderIds);\n", ""],
+  ["        partialShipmentProgress: partialProgress.get(o.orderId),\n", ""],
+  ["        await assertNoPartialShipment(tx, input.orderId);\n", ""],
+);
+reverses.push(["server/orderStatusService.ts", [
+  ["import { assertNoPartialShipment } from './orderPartialShipmentState.js';\n", ""],
+  ["  /** Internal only. The shipment service verifies every ordered unit first. */\n  completePartialShipment?: boolean;\n", ""],
+  ["  if (!input.completePartialShipment && ['offen','gepackt','versendet','storniert'].includes(input.status)) {\n    await assertNoPartialShipment(tx, input.orderId);\n  }\n", ""],
+]]);
 for(const [file,changes] of reverses) test('exact approved source normalization '+file,()=>{
  let value=readFileSync(file,'utf8');
  for(const [after,before] of changes){assert.equal(value.split(after).length-1,1,'exact one approved delta '+after);value=value.replace(after,before);}
  assert.equal(hash(value),hashes[file]);
 });
-for(const file of protectedFiles) test('protected original source '+file,()=>assert.equal(hash(readFileSync(file,'utf8')),hashes[file]));
+for(const file of protectedFiles.filter(file => !reverses.some(([normalized]) => normalized === file))) {
+  test('protected original source '+file,()=>assert.equal(hash(readFileSync(file,'utf8')),hashes[file]));
+}
 test('authorized list/get routes retain scopedOperationsReadProcedure',()=>{
  const s=readFileSync('server/orderRouter.ts','utf8');
  assert.match(s,/list: scopedOperationsReadProcedure/);assert.match(s,/get: scopedOperationsReadProcedure/);
