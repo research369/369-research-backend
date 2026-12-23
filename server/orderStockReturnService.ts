@@ -20,7 +20,7 @@ export async function lockOrder(tx: any, orderId: string) {
 export function assertUnshipped(order: any) {
   if (order.shippedAt || order.deliveredAt || ['versendet','zugestellt','abgeholt'].includes(order.status)) throw Error('ORDER_RETURN_MANUAL_REVIEW_REQUIRED');
 }
-export async function assertOrderFinanciallyEditable(tx: any, order: any) {
+export async function assertOrderFinanciallyEditable(tx: any, order: any, adminAmendment = false): Promise<boolean> {
   assertUnshipped(order);
   if (order.status === 'storniert' || order.cancelledAt) throw Error('ORDER_CANCELLED_EDIT_REVIEW_REQUIRED');
   // Payment markers are historical evidence, not a lock on the order's terms.
@@ -28,12 +28,18 @@ export async function assertOrderFinanciallyEditable(tx: any, order: any) {
   const [links] = resultRows(await tx.execute(sql`SELECT
     EXISTS(SELECT 1 FROM partner_transactions WHERE order_id=${order.orderId}) OR
     EXISTS(SELECT 1 FROM kwk_ledger WHERE order_id=${order.orderId}) OR
-    EXISTS(SELECT 1 FROM kwk_referrals WHERE order_id=${order.orderId}) AS linked`));
-  if (links?.linked) throw Error('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED');
+    EXISTS(SELECT 1 FROM kwk_referrals WHERE order_id=${order.orderId}) AS linked,
+    EXISTS(SELECT 1 FROM kwk_ledger WHERE order_id=${order.orderId} AND status='pending') OR
+    EXISTS(SELECT 1 FROM kwk_referrals WHERE order_id=${order.orderId} AND status='pending') AS pending`));
+  // Only preserve settled history. Saving new terms while an award is still
+  // pending would let the payment pipeline release a stale amount later.
+  if (links?.linked && (!adminAmendment || !order.paidAt || links.pending)) throw Error('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED');
   // Used credit is normally debited during checkout, not at payment. Missing
   // ledger evidence with a positive used header is a repair case, not permission.
   if (![order.creditUsed,order.kwkCreditUsed,order.kwkCreditRequested].every(v => Number.isFinite(Number(v ?? 0)) && Number(v ?? 0) >= 0)
     || Number(order.creditUsed) > 0 || Number(order.kwkCreditUsed) > 0) throw Error('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED');
+  if (links?.linked && Number(order.kwkCreditRequested) > 0) throw Error('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED');
+  return links?.linked === true;
 }
 /** Caller owns the row lock. Metadata/discount/credit intent is NOT a booking.
  * The EDIT guard separately checks credit consistency. Never delete booked evidence,

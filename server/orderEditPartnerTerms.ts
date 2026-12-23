@@ -3,14 +3,30 @@ import { resultRows } from './priorityOrderIntegrity.js';
 import { editMoneyCents, editBreakdownShape } from './orderEditValidation.js';
 import { calculateCommissionAmount, calculateCommissionBase } from './partnerCreditService.js';
 
+const recordedDiscountSources = new Set(['partner_self_discount','partner_credit','kwk_credit','kwk_referral']);
+
+export function preserveBookedOrderDiscounts(order: any, input: any) {
+  if (input.discountBreakdown === undefined || editBreakdownShape(input.discountBreakdown) === editBreakdownShape(order.discountBreakdown)) {
+    return input.discountBreakdown;
+  }
+  const discount = editMoneyCents(input.discount);
+  const recorded = (order.discountBreakdown || []).filter((entry: any) => recordedDiscountSources.has(entry.source));
+  const recordedAmount = recorded.reduce((total: number, entry: any) => total + editMoneyCents(entry.amount), 0);
+  const retained = recordedAmount <= discount ? recorded : [];
+  const available = discount - (retained.length ? recordedAmount : 0);
+  const ordinary = input.discountBreakdown.filter((entry: any) => !recordedDiscountSources.has(entry.source));
+  const ordinaryAmount = ordinary.reduce((total: number, entry: any) => total + editMoneyCents(entry.amount), 0);
+  if (ordinaryAmount === available) return [...retained, ...ordinary];
+  return [...retained, ...(available > 0 ? [{ source: 'manual_global_amount', label: 'Manueller Gesamtrabatt', amount: available / 100 }] : [])];
+}
+
 /** Never re-resolve historical terms from today's mutable partner/code catalog. */
 export async function orderEditDerivedTerms(tx: any, order: any, input: any) {
   const beforeBase = editMoneyCents(order.subtotal) - editMoneyCents(order.discount);
   const afterBase = editMoneyCents(input.subtotal) - editMoneyCents(input.discount);
   const discountChanged = editMoneyCents(order.discount) !== editMoneyCents(input.discount);
   const codeChanged = (order.discountCode || null) !== (input.discountCode || null);
-  const protectedSources=new Set(['partner_self_discount','partner_credit','kwk_credit','kwk_referral']);
-  if (input.discountBreakdown !== undefined && editBreakdownShape((order.discountBreakdown || []).filter((e:any)=>protectedSources.has(e.source))) !== editBreakdownShape(input.discountBreakdown.filter((e:any)=>protectedSources.has(e.source)))) throw Error('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED');
+  if (input.discountBreakdown !== undefined && editBreakdownShape((order.discountBreakdown || []).filter((e:any)=>recordedDiscountSources.has(e.source))) !== editBreakdownShape(input.discountBreakdown.filter((e:any)=>recordedDiscountSources.has(e.source)))) throw Error('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED');
   if (Number(order.kwkCreditRequested) > 0 && (beforeBase !== afterBase || discountChanged)) throw Error('ORDER_CREDIT_INTENT_EDIT_REVIEW_REQUIRED');
   const attributed = order.partnerSourceId || order.partnerCodeIdSnapshot || order.partnerCode || order.partnerNumber || Number(order.partnerCommission) > 0 || Number(order.partnerDiscount) > 0;
   if (!attributed) return {};

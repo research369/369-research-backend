@@ -434,6 +434,61 @@ test('ACTUAL order.update: successful ordinary monetary edit keeps item IDs and 
  await assert.rejects(caller().update({...p,items:[{...p.items[0],articleId:9001,quantity:2}],subtotal:40,total:58}),/LOCAL_INJECTED|Failed query/);
  assert.deepEqual(await editSnapshot(),before);assert.equal(external,0);
 });
+
+test('interactive admin saves the pen and physical vial increases with a shortage and keeps booked KWK and invoice history',async()=>{
+  const orderId='ADMIN-AMENDMENT';
+  await seedOrder(orderId,{status:'bezahlt',paidAt:new Date(),subtotal:'288',discount:'28.80',shipping:'7',total:'266.20',
+    discountBreakdown:[{source:'kwk_referral',label:'Neukundenrabatt',amount:28.8,percentage:10}]});
+  await db.insert(articles).values({id:180,sku:'TEST-PEN',name:'Peptidpen mit Case',shopProductId:'forscherpen',stock:158,isActive:1,sellingPrice:'49'});
+  await pool.query(`
+    UPDATE articles SET stock=2 WHERE id=9001;
+    UPDATE order_items SET name='Synthetic P&P option',dosage='20 mg',quantity=2,price=95,is_plug_play=true WHERE order_id='ADMIN-AMENDMENT';
+    INSERT INTO order_items(order_id,name,type,price,quantity) VALUES('ADMIN-AMENDMENT','Peptidpen mit Case dazu','accessory',49,2);
+    INSERT INTO pack_line_articles(item_id,article_id,units,source_hash)
+    SELECT i.id,9001,2,md5(jsonb_build_array(i.name,i.variant,i.dosage,i.type,i.quantity,i.article_id,i.is_plug_play,i.is_nasal_diy_set,i.is_nasal_spray)::text)
+    FROM order_items i WHERE i.order_id='ADMIN-AMENDMENT' AND i.is_plug_play;
+    INSERT INTO kwk_referrals(kwk_id,order_id,commission_amount,status) VALUES(1,'ADMIN-AMENDMENT',25.92,'confirmed');
+    INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES
+    (1,'ADMIN-AMENDMENT','pending_credit',25.92,'confirmed'),(1,'ADMIN-AMENDMENT','credit_released',25.92,'confirmed');
+    INSERT INTO invoices(invoice_number,order_number,date,date_iso,total_gross,html)
+    VALUES('ADMIN-AMENDMENT-A','ADMIN-AMENDMENT','20.11.2026','2026-11-20',266.20,'original invoice');
+  `);
+  await movement(orderId,9001,-2);
+  const baseline=await editPayload(orderId);
+  const amendment={...baseline,adminAmendment:true,
+    items:baseline.items.map((row:any)=>({...row,quantity:3})),
+    subtotal:432,discount:172.8,total:266.2,
+    discountBreakdown:[{source:'manual_global_amount',label:'Manueller Gesamtrabatt',amount:172.8}]};
+  await assert.rejects(caller().update({...amendment,adminAmendment:false}),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
+  const agent = orderRouter.createCaller({req:{headers:{}},res:{},externalAgent:true,user:{id:1,username:'local-agent',role:'admin'}} as any);
+  await assert.rejects(agent.update(amendment),conflict('ORDER_FINANCIAL_CORRECTION_REVIEW_REQUIRED'));
+  const ledger=(await pool.query('SELECT * FROM kwk_ledger WHERE order_id=$1 ORDER BY id',[orderId])).rows;
+  const ref=(await pool.query('SELECT * FROM kwk_referrals WHERE order_id=$1',[orderId])).rows;
+  const invoice=(await pool.query('SELECT * FROM invoices WHERE order_number=$1',[orderId])).rows;
+  const results=await Promise.all([caller().update(amendment),caller().update(amendment)]);
+  assert.equal(results.filter(result=>result.unchanged).length,1);
+  assert.deepEqual(results.find(result=>!result.unchanged)?.stockShortages,[{sku:'SYNTHETIC-10MG',quantity:1}]);
+  assert.equal(await stock(9001),-1);
+  assert.equal(await stock(180),155);
+  const edited=await editPayload(orderId);
+  assert.equal(edited.total,266.2);
+  assert.deepEqual(edited.items.map((row:any)=>[row.articleId??null,row.quantity]),[[null,3],[180,3]]);
+  assert.deepEqual(edited.discountBreakdown.map((row:any)=>[row.source,row.amount]),[['kwk_referral',28.8],['manual_global_amount',144]]);
+  assert.equal((await pool.query(`
+    SELECT m.units FROM pack_line_articles m JOIN order_items i ON i.id=m.item_id
+    WHERE i.order_id=$1 AND m.article_id=9001 AND m.source_hash=md5(jsonb_build_array(i.name,i.variant,i.dosage,i.type,i.quantity,i.article_id,i.is_plug_play,i.is_nasal_diy_set,i.is_nasal_spray)::text)
+    `,[orderId])).rows[0].units,3);
+  assert.deepEqual((await pool.query('SELECT * FROM kwk_ledger WHERE order_id=$1 ORDER BY id',[orderId])).rows,ledger);
+  assert.deepEqual((await pool.query('SELECT * FROM kwk_referrals WHERE order_id=$1',[orderId])).rows,ref);
+  assert.deepEqual((await pool.query('SELECT * FROM invoices WHERE order_number=$1',[orderId])).rows,invoice);
+  const { applyStockMovement } = await import('./stockMovementService.js');
+  await db.transaction(async (tx:any) => {
+    await assert.rejects(applyStockMovement(tx,{articleId:9001,sku:'SYNTHETIC-10MG',expectedStock:-1,change:-1,type:'verkauf',reason:'Strict sale',actor:'fixture'}),/invalid_stock/);
+    await applyStockMovement(tx,{articleId:9001,sku:'SYNTHETIC-10MG',expectedStock:-1,change:1,type:'wareneingang',reason:'Receive pending unit',actor:'fixture'});
+  });
+  assert.equal(await stock(9001),0);
+  assert.equal(external,0);
+});
 test('ACTUAL order.update: concurrent note-only addNote and paid no-op never overwrite notes or financials; auth precedes no-op',async()=>{
  await seedOrder('NOTE-RACE',{status:'bezahlt',paidAt:new Date()});const p=await editPayload('NOTE-RACE');
  await Promise.all([caller().addNote({orderId:'NOTE-RACE',note:'Local synthetic note'}),caller().update(p)]);

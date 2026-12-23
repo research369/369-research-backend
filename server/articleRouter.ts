@@ -657,7 +657,7 @@ export const articleRouter = router({
       change: z.number().int(),
       type: z.enum(["wareneingang", "verkauf", "korrektur", "retoure"]),
       reason: z.string().optional(),
-      expectedStock: z.number().int().min(0).max(2147483647).optional(),
+      expectedStock: z.number().int().min(-2147483648).max(2147483647).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       const db = await getDb();
@@ -670,7 +670,7 @@ export const articleRouter = router({
       }
 
       const newStock = article.stock + input.change;
-      if (newStock < 0) throw new Error("Bestand kann nicht negativ werden");
+      if (newStock < 0 && input.change <= 0) throw new Error("Bestand kann nicht weiter ins Minus gebucht werden");
 
       await db.transaction(async tx=>{await applyStockMovement(tx,{articleId:article.id,sku:article.sku,expectedStock:article.stock,change:input.change,type:input.type,reason:input.reason||"WaWi-Bestandsbewegung",actor:ctx.user?.name||ctx.user?.username||"Admin"});});
 

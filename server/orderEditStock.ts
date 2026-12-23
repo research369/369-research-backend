@@ -1,16 +1,17 @@
-import { eq, inArray, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { articles, stockHistory } from '../drizzle/schema.js';
 import { resultRows } from './priorityOrderIntegrity.js';
-import { applyStockMovement } from './stockMovementService.js';
+import { applyStockMovement, type AdminOrderStockOptions } from './stockMovementService.js';
 import { isUnbookedPlainAccessory, returnOrderStock } from './orderStockReturnService.js';
 import { reduceOrderStock, type PackBindingUpdate } from './orderStockReduction.js';
 import { isStoredFreeBacWater } from './freeBacWaterService.js';
+import { packSourceFingerprint } from './packLineIdentity.js';
 
 const identity = (i: any) => JSON.stringify({ name:i.name, dosage:i.dosage || '', variant:i.variant || '', type:i.type });
 const shape = (items: any[]) => JSON.stringify(items.map(i => ({ identity:identity(i), quantity:i.quantity, articleId:i.articleId || null })).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))));
 
 /** Caller owns the order lock. Unchanged legacy/DIY rows never need reconstruction. */
-export async function editOrderStock(tx: any, order: any, inputItems: any[], oldItems: any[], matches: any[], actor: string, bindingUpdates: PackBindingUpdate[]) {
+export async function editOrderStock(tx: any, order: any, inputItems: any[], oldItems: any[], matches: any[], actor: string, bindingUpdates: PackBindingUpdate[], stockOptions: AdminOrderStockOptions = {}) {
   if (shape(oldItems) === shape(inputItems) && inputItems.every((item,index)=>matches[index] && identity(item)===identity(matches[index]) && (item.articleId||null)===(matches[index].articleId||null))) return 0;
   const history = await tx.select().from(stockHistory).where(eq(stockHistory.orderId,order.orderId));
   const returns = resultRows(await tx.execute(sql`SELECT original_movement_id,return_movement_id FROM priority_stock_returns WHERE order_id=${order.orderId}`));
@@ -45,7 +46,7 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
     const locked:any[]=await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update');
     const byId=new Map(locked.map(article=>[article.id,article]));
     if (locked.length!==ids.length || inputItems.some((item,index)=>{const article=byId.get(resolved[index]);return !article || article.isActive!==1 || normalizeName(article.name)!==normalizeName(item.name);})) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
-    for (const article of locked) await applyStockMovement(tx,{articleId:article.id,sku:article.sku,expectedStock:article.stock,change:-demand.get(article.id)!,type:'verkauf',reason:'Admin unbooked accessory order edit',orderId:order.orderId,actor});
+    for (const article of locked) await applyStockMovement(tx,{...stockOptions,articleId:article.id,sku:article.sku,expectedStock:article.stock,change:-demand.get(article.id)!,type:'verkauf',reason:'Admin unbooked accessory order edit',orderId:order.orderId,actor});
     // The caller persists these IDs and includes them in the same atomic audit.
     inputItems.forEach((item,index)=>{item.articleId=resolved[index];});
     return [...demand.values()].reduce((sum,n)=>sum+n,0);
@@ -72,7 +73,7 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
   // rows. A partial exchange cannot establish their accessory allocation.
   const needsCompletePlan = additions.length > 0 && reducedItems.some(item => item.isNasalSpray || item.isNasalDiySet);
   if (explicitReplacement && (reducedItems.length > 0 || increasedFreeWater.size > 0) && !needsCompletePlan) {
-    return reduceOrderStock(tx,order.orderId,oldItems,retainedUnits,sales,actor,bindingUpdates,additions,increasedFreeWater);
+    return reduceOrderStock(tx,order.orderId,oldItems,retainedUnits,sales,actor,bindingUpdates,additions,increasedFreeWater,stockOptions);
   }
 
   // Pure additions/increments can be applied independently of unrelated legacy rows.
@@ -86,9 +87,40 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
     const saleIds:number[]=[...new Set<number>(sales.map((h:any)=>h.articleId))];
     const catalog:any[]=saleIds.length ? await tx.select().from(articles).where(inArray(articles.id,saleIds)) : [];
     const demand=new Map<number,number>();
+    const bindings: PackBindingUpdate[] = stockOptions.orderShortages && changes.some(change => change.old)
+      ? resultRows(await tx.execute(sql`
+          SELECT i.id AS "itemId", m.article_id AS "articleId", m.units FROM order_items i
+          JOIN pack_line_articles m ON m.item_id=i.id AND m.source_hash=${sql.raw(packSourceFingerprint)}
+          WHERE i.order_id=${order.orderId}
+        `))
+      : [];
     for (const {item,old,quantity} of changes) {
       let id=item.articleId;
       if (old) {
+        const parts = bindings.filter(binding => binding.itemId === old.id);
+        const part = parts.length === 1 ? parts[0] : undefined;
+        if (part && part.units === old.quantity && (!id || id === part.articleId) && !old.isNasalSpray && !old.isNasalDiySet) {
+          const sold = sales.filter((movement:any) => movement.articleId === part.articleId)
+            .reduce((sum:number, movement:any) => sum - movement.quantityChange, 0);
+          const boundIds = new Set(bindings.filter(binding => binding.articleId === part.articleId).map(binding => binding.itemId));
+          const accounted = bindings.filter(binding => binding.articleId === part.articleId).reduce((sum, binding) => sum + binding.units, 0)
+            + oldItems.filter(row => row.articleId === part.articleId && !boundIds.has(row.id)).reduce((sum, row) => sum + row.quantity, 0);
+          if (sold !== accounted) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+          demand.set(part.articleId, (demand.get(part.articleId) ?? 0) + quantity);
+          bindingUpdates.push({ ...part, units: item.quantity });
+          continue;
+        }
+        // The legacy shop sold this named accessory without a stock entry.
+        // Its first booking covers the whole position, including the original units.
+        if (stockOptions.orderShortages && isUnbookedPlainAccessory(old) && !parts.length && old.name === 'Peptidpen mit Case dazu') {
+          const candidates = await tx.select().from(articles).where(and(eq(articles.shopProductId, 'forscherpen'), eq(articles.isActive,1)));
+          if (candidates.length !== 1 || sales.some((movement:any) => movement.articleId === candidates[0].id) ||
+              oldItems.some(row => row.id !== old.id && (row.articleId === candidates[0].id || row.name === old.name)) ||
+              bindings.some(binding => binding.articleId === candidates[0].id)) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+          item.articleId = candidates[0].id;
+          demand.set(item.articleId, (demand.get(item.articleId) ?? 0) + item.quantity);
+          continue;
+        }
         // Increasing a compound/DIY row would require its component plan, not one vial.
         if (old.isNasalSpray || old.isNasalDiySet || old.isPlugPlay) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
         if (!id) {
@@ -110,8 +142,8 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
     }
     const ids=[...demand.keys()].sort((a,b)=>a-b);
     const locked:any[]=ids.length ? await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update') : [];
-    if (locked.length!==ids.length) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
-    for (const article of locked) await applyStockMovement(tx,{articleId:article.id,sku:article.sku,expectedStock:article.stock,change:-demand.get(article.id)!,type:'verkauf',reason:'Admin order item increment',orderId:order.orderId,actor});
+    if (locked.length!==ids.length || (stockOptions.orderShortages && locked.some(article => article.isActive !== 1))) throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');
+    for (const article of locked) await applyStockMovement(tx,{...stockOptions,articleId:article.id,sku:article.sku,expectedStock:article.stock,change:-demand.get(article.id)!,type:'verkauf',reason:'Admin order item increment',orderId:order.orderId,actor});
     return [...demand.values()].reduce((sum,n)=>sum+n,0);
   }
 
@@ -125,6 +157,6 @@ export async function editOrderStock(tx: any, order: any, inputItems: any[], old
   const ids=[...new Set([...before.keys(),...after.keys()])].sort((a,b)=>a-b);
   if (ids.length) await tx.select().from(articles).where(inArray(articles.id,ids)).orderBy(articles.id).for('update');
   await returnOrderStock(tx,order,'Admin order item edit',actor);
-  for(const id of ids){const [article]=await tx.select().from(articles).where(eq(articles.id,id));if(!article)throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');const qty=after.get(id)||0;if(qty)await applyStockMovement(tx,{articleId:id,sku:article.sku,expectedStock:article.stock,change:-qty,type:'verkauf',reason:'Admin order item edit',orderId:order.orderId,actor});}
+  for(const id of ids){const [article]=await tx.select().from(articles).where(eq(articles.id,id));if(!article)throw Error('ORDER_ITEM_STOCK_EDIT_REVIEW_REQUIRED');const qty=after.get(id)||0;if(qty)await applyStockMovement(tx,{...stockOptions,articleId:id,sku:article.sku,expectedStock:article.stock,change:-qty,type:'verkauf',reason:'Admin order item edit',orderId:order.orderId,actor});}
   return [...after.values()].reduce((sum,n)=>sum+n,0)-[...before.values()].reduce((sum,n)=>sum+n,0);
 }

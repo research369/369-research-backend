@@ -7,6 +7,8 @@ import superjson from "superjson";
 import type { Request, Response } from "express";
 
 export interface Context {
+  /** Scope-bound agent requests cannot use interactive owner amendment privileges. */
+  externalAgent?: true;
   /** Internal diagnostic principal only. Never accepted in a public request. */
   operationsPreview?: {partnerId?:number;kwkCreditAccountId?:number};
   jarvyOrder?: import('./jarvyOrderContract.js').JarvyOrderContext;

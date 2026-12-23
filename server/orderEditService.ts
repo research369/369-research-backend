@@ -3,12 +3,13 @@ import { and, eq, inArray, sql } from 'drizzle-orm';
 import { orders, orderItems } from '../drizzle/schema.js';
 import { lockOrder, assertOrderFinanciallyEditable, recordOrderAction } from './orderStockReturnService.js';
 import { editMoneyCents, editBreakdownShape, editItemShape, validateEditAmounts, matchEditItems } from './orderEditValidation.js';
-import { orderEditDerivedTerms } from './orderEditPartnerTerms.js';
+import { orderEditDerivedTerms, preserveBookedOrderDiscounts } from './orderEditPartnerTerms.js';
 import { editOrderStock } from './orderEditStock.js';
 import { resultRows } from './priorityOrderIntegrity.js';
 import { packSourceFingerprint } from './packLineIdentity.js';
 import type { PackBindingUpdate } from './orderStockReduction.js';
 import { releaseBookedOrderBatches } from './orderBatchReturns.js';
+import type { OrderStockShortage } from './stockMovementService.js';
 
 export type OrderEditInput = {
   orderId: string;
@@ -21,19 +22,33 @@ const amounts = (o:any) => Object.fromEntries(['subtotal','discount','shipping',
  * The caller must authenticate/authorize before invocation. All order/stock/audit
  * writes share one transaction, including a controlled owner-authorized maintenance call.
  */
-export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:string) {
+export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:string, adminAmendment = false) {
   if (!actor?.trim()) throw Error('ORDER_EDIT_ACTOR_REQUIRED');
   return db.transaction(async(tx:any)=>{
     const order=await lockOrder(tx,input.orderId);
     validateEditAmounts(input);
     const oldItems:any[]=await tx.select().from(orderItems).where(eq(orderItems.orderId,input.orderId));
+    if (adminAmendment) {
+      input = { ...input, items: input.items.map(item => {
+        const old = oldItems.find(row => row.id === item.id);
+        return old?.articleId && !item.articleId && old.name === 'Peptidpen mit Case dazu' && item.name === old.name &&
+          item.type === old.type && (item.variant || null) === old.variant && (item.dosage || null) === old.dosage
+          ? { ...item, articleId: old.articleId } : { ...item };
+      }) };
+    }
     const itemMatch=matchEditItems(input.items,oldItems);
     const sameAmounts=['subtotal','discount','shipping','total'].every(key=>editMoneyCents(order[key])===editMoneyCents((input as any)[key]));
     const sameCode=(order.discountCode||null)===(input.discountCode||null);
     const sameBreakdown=input.discountBreakdown===undefined || editBreakdownShape(order.discountBreakdown)===editBreakdownShape(input.discountBreakdown);
     if (sameAmounts && sameCode && sameBreakdown && itemMatch.unchanged) return {success:true,unchanged:true};
-    await assertOrderFinanciallyEditable(tx,order);
-    const derivedTerms=await orderEditDerivedTerms(tx,order,input);
+    const preserveFinancialRecords = await assertOrderFinanciallyEditable(tx,order,adminAmendment);
+    if (preserveFinancialRecords) {
+      input.discountBreakdown = preserveBookedOrderDiscounts(order,input);
+      if (sameAmounts && sameCode && itemMatch.unchanged && editBreakdownShape(order.discountBreakdown) === editBreakdownShape(input.discountBreakdown)) {
+        return {success:true,unchanged:true};
+      }
+    }
+    const derivedTerms = preserveFinancialRecords ? {} : await orderEditDerivedTerms(tx,order,input);
     // Existing issued invoices remain immutable original artifacts; no rewrite,
     // reissue or send. Audit binds their exact contents to this amendment.
     const invoices=resultRows(await tx.execute(sql`SELECT id,invoice_number,order_number,total_gross,html FROM invoices WHERE order_number=${order.orderId} OR order_number=${order.externalOrderReference ?? null} ORDER BY id FOR UPDATE`));
@@ -41,7 +56,9 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
     const firstPaidEdit=priorEdits.map(r=>JSON.parse(r.reason)).find(e=>e.kind==='order_terms_edit' && e.paymentMarkers?.paidAt);
     const originalPaidOrderTotalSnapshot=order.paidAt ? firstPaidEdit?.originalPaidOrderTotalSnapshot ?? firstPaidEdit?.before.total ?? amounts(order).total : null;
     const bindingUpdates: PackBindingUpdate[] = [];
-    const stockUnits=await editOrderStock(tx,order,input.items,oldItems,itemMatch.matches,actor,bindingUpdates);
+    const stockShortages: OrderStockShortage[] = [];
+    const stockUnits=await editOrderStock(tx,order,input.items,oldItems,itemMatch.matches,actor,bindingUpdates,
+      adminAmendment ? { orderShortages: stockShortages } : {});
     await tx.update(orders).set({
       ...amounts(input),discountCode:input.discountCode||null,
       ...(input.discountBreakdown!==undefined ? {discountBreakdown:input.discountBreakdown.map(entry=>({...entry,amount:editMoneyCents(entry.amount)/100}))} : {}),
@@ -80,6 +97,8 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
     const evidence={version:1,kind:'order_terms_edit',before:amounts(order),after:amounts(input),
       paymentMarkers:{status:order.status,paidAt:order.paidAt,bunqPaymentId:order.bunqPaymentId,bunqMatchedAt:order.bunqMatchedAt},
       totalDeltaCents:editMoneyCents(input.total)-editMoneyCents(order.total),paymentOrRefundInitiated:false,
+      preservedFinancialRecords: preserveFinancialRecords,
+      stockShortages,
       originalPaidOrderTotalSnapshot,
       clearedPackScans:clearedScans,
       returnedBatchUnits,
@@ -92,6 +111,6 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
       beforeDiscountBreakdown:order.discountBreakdown||[],afterDiscountBreakdown:input.discountBreakdown??order.discountBreakdown??[]};
     const key=createHash('sha256').update(JSON.stringify({updatedAt:order.updatedAt,evidence})).digest('hex').slice(0,27);
     await recordOrderAction(tx,input.orderId,`edit:${key}`,JSON.stringify(evidence),actor,stockUnits);
-    return {success:true,unchanged:false};
+    return {success:true,unchanged:false, ...(stockShortages.length ? { stockShortages } : {})};
   });
 }

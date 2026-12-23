@@ -2676,6 +2676,7 @@ export const orderRouter = router({
   update: scopedOrderEditProcedure
     .input(z.object({
       orderId: z.string(),
+      adminAmendment: z.boolean().optional(),
       items: z.array(z.object({
         id: z.number().int().positive().optional(),
         name: z.string(),
@@ -2696,7 +2697,7 @@ export const orderRouter = router({
     .mutation(async ({ input, ctx }) => {
       const db = await getDb();
       if (!db) throw new Error("Database not available");
-      try { return await updateOrderAtomically(db,input,ctx.user.username || 'Admin'); }
+      try { return await updateOrderAtomically(db,input,ctx.user.username || 'Admin', input.adminAmendment === true && ctx.user.role === 'admin' && !ctx.externalAgent); }
       catch (error) { orderEditError(error); }
     }),
 
