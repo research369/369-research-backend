@@ -16,6 +16,10 @@ import { z } from "zod";
 import { storeFirstPackingPhoto } from "./storeFirstPackingPhoto.js";
 import { getUserFromRequest } from "./auth.js";
 import { getPool } from "./db.js";
+import { ensureOrderPartialShipmentSchema, isOrderPartialShipmentSchemaReady } from "./orderPartialShipmentSchema.js";
+import {
+  createPartialShipmentLabel, dispatchPartialShipment, partialShipmentDocument, readPartialShipments,
+} from "./orderPartialShipment.js";
 
 export async function ensurePackWorkspace() {
   const pool = await getPool();
@@ -51,6 +55,7 @@ export async function ensurePackWorkspace() {
       ADD COLUMN IF NOT EXISTS batch_id integer;
     CREATE INDEX IF NOT EXISTS pack_unit_scans_qr_token_idx ON pack_unit_scans(qr_token) WHERE qr_token IS NOT NULL;
   `);
+  await ensureOrderPartialShipmentSchema();
 }
 
 const hash = (value: string) =>
@@ -74,12 +79,17 @@ async function authenticate(req: Request, db: PoolClient): Promise<Actor> {
   throw new PackError(401, "Zugang nicht gültig.");
 }
 // Use current order state so previously paid orders and new payments enter the same queue.
-const shippingQueue = `status='bezahlt' AND shipped_at IS NULL AND delivered_at IS NULL AND cancelled_at IS NULL
-  AND concat_ws(' ',internal_note,payment_method::text,shipping_country,country,delivery_type) !~* 'abholung|pickup|selbstabholer'`;
+function shippingQueue() {
+  const normal = `status='bezahlt' AND shipped_at IS NULL AND delivered_at IS NULL AND cancelled_at IS NULL
+    AND concat_ws(' ',internal_note,payment_method::text,shipping_country,country,delivery_type) !~* 'abholung|pickup|selbstabholer'`;
+  return isOrderPartialShipmentSchemaReady() ? normal + ` AND NOT EXISTS (
+    SELECT 1 FROM order_partial_shipments p WHERE p.order_id=orders.order_id AND p.status<>'rejected'
+  )` : normal;
+}
 async function openOrder(db: PoolClient, actor: Actor, id: string) {
   const { rows } = await db.query(
     `SELECT order_id,first_name,last_name,company,street,house_number,zip,city,country,delivery_type,dhl_post_number
-    FROM orders WHERE order_id=$1 AND ${actor.kind === "external" ? shippingQueue : "status IN ('offen','bezahlt')"} FOR UPDATE`,
+    FROM orders WHERE order_id=$1 AND ${actor.kind === "external" ? shippingQueue() : "status IN ('offen','bezahlt')"} FOR UPDATE`,
     [id],
   );
   if (!rows.length) throw new PackError(404, "Packauftrag nicht verfügbar.");
@@ -175,6 +185,7 @@ export async function packLines(db: PoolClient, id: string, articleId: number | 
     key: String(row.key),
     origin: String(row.origin),
     sourceId: Number(row.source_id),
+    articleId: row.article_id == null ? null : Number(row.article_id),
     sku: barcode.safeParse(row.sku).success ? String(row.sku) : null,
     quantity: Number(row.quantity),
     scanned: Number(row.scanned),
@@ -323,6 +334,19 @@ function route(
     }
   });
 }
+const partialShipmentId = z.string().uuid();
+route("/orders/:id/partial-shipments", "get", (req, db) =>
+  readPartialShipments(db, String(req.params.id)), true);
+route("/orders/:id/partial-shipments", "post", async (req, _db, actor) => () =>
+  createPartialShipmentLabel(String(req.params.id), req.body, "Versand/" + actor.id, async (db, id, itemId) => {
+    const lines = (await packLines(db, id)).filter(line => line.origin === "i" && line.sourceId === itemId);
+    return lines.length === 1 ? lines[0].articleId : null;
+  }), true);
+route("/orders/:id/partial-shipments/:shipmentId/label", "get", (req, db) =>
+  partialShipmentDocument(db, String(req.params.id), partialShipmentId.parse(req.params.shipmentId)), true);
+route("/orders/:id/partial-shipments/:shipmentId/dispatch", "post", (req, db, actor) =>
+  dispatchPartialShipment(db, String(req.params.id), partialShipmentId.parse(req.params.shipmentId), "Versand/" + actor.id), true);
+
 route(
   "/operators",
   "get",
@@ -364,7 +388,7 @@ route(
   async (_req, db) =>
     (
       await db.query(
-        `SELECT order_id FROM orders WHERE ${shippingQueue} ORDER BY order_date,order_id`,
+        `SELECT order_id FROM orders WHERE ${shippingQueue()} ORDER BY order_date,order_id`,
       )
     ).rows,
 );
@@ -475,7 +499,7 @@ async function hasPackPhoto(db: PoolClient, id: string, lines: PackLines) {
 }
 async function requireReady(db: PoolClient, id: string) {
   const access = await db.query(
-    `SELECT tracking_carrier,tracking_number,shipping_label_url FROM orders WHERE order_id=$1 AND ${shippingQueue}`,
+    `SELECT tracking_carrier,tracking_number,shipping_label_url FROM orders WHERE order_id=$1 AND ${shippingQueue()}`,
     [id],
   );
   if (!access.rowCount)
@@ -488,7 +512,7 @@ route("/orders/:id/complete", "post", async (req, db, actor) => {
   const id = String(req.params.id);
   await openOrder(db, actor, id);
   const eligible = await db.query(
-    `SELECT 1 FROM orders WHERE order_id=$1 AND ${shippingQueue}`,
+    `SELECT 1 FROM orders WHERE order_id=$1 AND ${shippingQueue()}`,
     [id],
   );
   if (!eligible.rowCount)

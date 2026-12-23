@@ -7,6 +7,7 @@ import { queueOrderTask, resultRows, runOrderTask } from './priorityOrderIntegri
 import { bookPaidPartnerCommission } from './partnerCreditService.js';
 import { releaseCredit } from './kwkService.js';
 import { clearManualPaidAssertion, lockManualPaidReopen } from './manualPaidReopenService.js';
+import { assertNoPartialShipment } from './orderPartialShipmentState.js';
 
 export interface OrderStatusTransition {
   orderId: string;
@@ -20,12 +21,17 @@ export interface OrderStatusTransition {
   reopenReason?: string;
   /** Internal only: explicit manual-payment correction, not generic status access. */
   correctionOnly?: boolean;
+  /** Internal only. The shipment service verifies every ordered unit first. */
+  completePartialShipment?: boolean;
 }
 /** Extracted from order.updateStatus. Caller supplies its transaction; always uses
  * the canonical order lock shared with editing/cleanup. No stock mutations. */
 export async function transitionOrderStatusInTransaction(tx: any, input: OrderStatusTransition) {
   const wiseInstalled = input.status === 'offen' ? await lockManualPaidReopen(tx) : false;
   const previous = await lockOrder(tx, input.orderId);
+  if (!input.completePartialShipment && ['offen','gepackt','versendet','storniert'].includes(input.status)) {
+    await assertNoPartialShipment(tx, input.orderId);
+  }
   const now = new Date();
   const updateData: Record<string, any> = { status: input.status };
   if (input.status === 'bezahlt') updateData.paidAt = previous.paidAt || input.observedPaidAt || now;

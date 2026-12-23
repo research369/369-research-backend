@@ -5,6 +5,7 @@ import { eq } from "drizzle-orm";
 import { orders } from "../drizzle/schema.js";
 import { getPool } from "./db.js";
 import { DhlLabelError, recipientFromOrder, type LabelGeneration, type LabelOperation, type LabelSession, type LabelStore } from "./dhlRelabelService.js";
+import { assertNoPartialShipment } from "./orderPartialShipmentState.js";
 
 export class PgDhlLabelStore implements LabelStore {
   constructor(private poolProvider: typeof getPool = getPool, private authorizeReservation?: (db: PoolClient) => Promise<void>) {}
@@ -42,6 +43,13 @@ export class PgDhlLabelStore implements LabelStore {
           const index=operations.findIndex(v=>v.id===o.id);if(index<0)operations.push(o);else operations[index]=o;
         },
         async markNormalCreatePending() {
+          try { await assertNoPartialShipment(drizzle(client), orderId); }
+          catch (error) {
+            if (error instanceof Error && error.message === "ORDER_PARTIAL_SHIPMENT_USE_PACKING") {
+              throw new DhlLabelError(409, "LABEL_CONFLICT", "Bitte das DHL-Label unter Teillieferungen erstellen.");
+            }
+            throw error;
+          }
           const updated=await client.query("UPDATE orders SET tracking_carrier='DHL_PENDING' WHERE order_id=$1 AND tracking_number IS NULL AND shipping_label_url IS NULL AND tracking_carrier IS NULL",[orderId]);
           if(updated.rowCount!==1)throw new DhlLabelError(409,"LABEL_CONFLICT","Label-Erstellung bereits gesperrt");
         },
