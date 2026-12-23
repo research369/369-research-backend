@@ -53,7 +53,7 @@ export async function updateOrderAtomically(db:any, input:OrderEditInput, actor:
         return {success:true,unchanged:true};
       }
     }
-    const cartridgeEdits = [];
+    const cartridgeEdits: Awaited<ReturnType<typeof resolveOrderCartridgeEdit>>[] = [];
     for (const [index, item] of input.items.entries()) {
       cartridgeEdits.push(await resolveOrderCartridgeEdit(tx, item, itemMatch.matches[index]));
     }

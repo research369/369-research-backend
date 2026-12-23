@@ -219,7 +219,6 @@ test(
       );
       const lotToken = "abcdef0123456789abcd" + "0".repeat(28);
       await pool.query(`
-        UPDATE articles SET name='QR Test (5 mg)' WHERE id=120;
         INSERT INTO orders(order_id,status,first_name,last_name,email,phone,street,house_number,zip,city,country,shipping_country,payment_method,order_date,shipping,subtotal,total)
           SELECT id,'bezahlt','Test','Person','','','Testweg','1','10115','Berlin','DE','DE','SEPA',now(),0,30,30 FROM unnest(ARRAY['Q1','Q2']) id;
         INSERT INTO articles(id,sku,name,stock) VALUES(120,'23AB5CD','QR Test',20);
@@ -387,6 +386,7 @@ test(
         INSERT INTO internal_article_barcodes(article_id,barcode_value,symbology) VALUES(120,'23AB5CD','CODE128');
       `);
       const pack = "/orders/PACK-PP";
+      await pool.query("UPDATE articles SET name='QR Test (5 mg)' WHERE id=120");
       const first = scanQr("cartridge0001");
       const second = scanQr("cartridge0002");
       const third = scanQr("cartridge0003");
