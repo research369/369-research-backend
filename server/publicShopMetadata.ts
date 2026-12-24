@@ -26,6 +26,23 @@ export function publicDescriptionProjection(value: unknown): Record<string, unkn
     }
     if (Object.keys(projected).length) result.eigenschaften = projected;
   }
+  // ProductModalComparison accepts exactly six complete public text rows.
+  const comparison = source.vergleich;
+  if (Array.isArray(comparison) && comparison.length === 6) {
+    const rows = comparison.flatMap(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return [];
+      const row = item as Record<string, unknown>;
+      if (typeof row.eigenschaft !== 'string' || !row.eigenschaft.trim()
+        || typeof row.klassisch !== 'string' || !row.klassisch.trim()
+        || typeof row.nAcetyl !== 'string' || !row.nAcetyl.trim()) return [];
+      return [{ eigenschaft: row.eigenschaft, klassisch: row.klassisch, nAcetyl: row.nAcetyl }];
+    });
+    if (rows.length === 6) result.vergleich = rows;
+  }
+  if (Array.isArray(source.besonderheiten)) {
+    const features = source.besonderheiten.filter((item): item is string => typeof item === 'string' && !!item.trim());
+    if (features.length) result.besonderheiten = features;
+  }
   // Legacy product FAQs are public text, not arbitrary nested admin objects.
   for (const key of ['faqs', 'faq']) {
     if (!Array.isArray(source[key])) continue;

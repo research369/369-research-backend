@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
-globalThis.fetch=()=>{throw Error('Network blocked in automated tests');};
+import net from 'node:net';
+import http from 'node:http';
+import https from 'node:https';
+import dgram from 'node:dgram';
+const blockNetwork=()=>{throw Error('Network blocked in automated tests');};
+globalThis.fetch=blockNetwork;
+net.Socket.prototype.connect=blockNetwork;
+http.request=http.get=https.request=https.get=dgram.createSocket=blockNetwork;
 const source=fs.readFileSync(new URL('../server/publicShopMetadata.ts',import.meta.url),'utf8');
 const exports={};vm.runInNewContext(ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,{exports});
 const normalize=value=>JSON.parse(JSON.stringify(value));
@@ -62,4 +69,57 @@ test('JSON text projection rejects malformed, scalar, array and multiply encoded
 test('serialized descriptions retain public legacy FAQ rules without exposing nested admin data',()=>{
  const result=normalize(exports.publicDescriptionProjection(JSON.stringify({faq:[{question:'Visible?',answer:'Visible answer'},{question:'Hidden?',answer:'Hidden answer',active:false}],compositionVariants:[{label:'5 mg',operatorNotes:'PRIVATE',draftMeta:{token:'PRIVATE'}}],arbitrary:{summary:'PRIVATE'}})));
  assert.deepEqual(result,{faq:[{question:'Visible?',answer:'Visible answer'}],compositionVariants:[{label:'5 mg'}]});assert.doesNotMatch(JSON.stringify(result),/PRIVATE|Hidden/);
+});
+
+const comparisonRows=()=>Array.from({length:6},(_,i)=>({eigenschaft:`Property ${i+1}`,klassisch:`Classic ${i+1}`,nAcetyl:`N-Acetyl ${i+1}`}));
+test('six complete comparison rows and features survive native and JSON descriptions without changing legacy descriptors',()=>{
+ const legacy={summary:'Stored research',forschung:['Research context'],eigenschaften:{form:'Lyophilized',menge:'10 mg'},dosierung:['Legacy fallback'],compositionVariants:[{label:'10 mg'}],faq:[{question:'Public?',answer:'Public answer'}]};
+ const additions={vergleich:comparisonRows(),besonderheiten:['Feature one','Feature two','Feature three']};
+ const input={...legacy,...additions};const before=JSON.stringify(input);
+ for(const value of [input,before]) assert.deepEqual(normalize(exports.publicDescriptionProjection(value)),{...normalize(exports.publicDescriptionProjection(legacy)),...additions});
+ assert.equal(JSON.stringify(input),before);
+});
+test('comparison projection strips unknown/private row keys and never accepts unknown aliases',()=>{
+ const rows=comparisonRows().map(row=>({...row,operatorNotes:'PRIVATE',draftMeta:{token:'PRIVATE'},purchasePrice:8,unknown:'PRIVATE'}));
+ const result=normalize(exports.publicDescriptionProjection({vergleich:rows,unknownComparison:'PRIVATE'}));
+ assert.deepEqual(result,{vergleich:comparisonRows()});assert.doesNotMatch(JSON.stringify(result),/PRIVATE|operatorNotes|draftMeta|purchasePrice|unknown/);
+ const aliases=comparisonRows();delete aliases[0].nAcetyl;aliases[0].n_acetyl='Wrong key';
+ assert.equal(exports.publicDescriptionProjection({vergleich:aliases}).vergleich,undefined);
+});
+test('comparison is all-or-nothing for incorrect lengths, incomplete rows and malicious non-string values',()=>{
+ const invalid=[undefined,null,'comparison',{},[],comparisonRows().slice(0,5),[...comparisonRows(),comparisonRows()[0]]];
+ for(const value of [null,undefined,{},[],42,true]) {const rows=comparisonRows();rows[2]=value;invalid.push(rows);}
+ for(const key of ['eigenschaft','klassisch','nAcetyl']) {
+  for(const value of [undefined,null,'',' \t\n ',42,true,{token:'PRIVATE'},['PRIVATE']]) {const rows=comparisonRows();rows[3][key]=value;invalid.push(rows);}
+ }
+ for(const vergleich of invalid) {
+  const input={summary:'Public fallback',eigenschaften:{form:'Legacy'},dosierung:'Legacy dosing',vergleich,besonderheiten:['Independent feature']};
+  const expected={summary:'Public fallback',eigenschaften:{form:'Legacy'},dosierung:'Legacy dosing',besonderheiten:['Independent feature']};
+  for(const value of [input,JSON.stringify(input)]) assert.deepEqual(normalize(exports.publicDescriptionProjection(value)),expected);
+ }
+});
+test('features accept only arrays of nonempty strings and impose no new count or text limits',()=>{
+ for(const besonderheiten of [null,undefined,'Feature',{feature:'PRIVATE'},[],['',' \n ',null,42,{token:'PRIVATE'},['PRIVATE']]]) assert.deepEqual(normalize(exports.publicDescriptionProjection({besonderheiten})),{});
+ const valid=[' Untrimmed public text ',...Array.from({length:8},(_,i)=>`Feature ${i}`),'x'.repeat(10000)];
+ assert.deepEqual(normalize(exports.publicDescriptionProjection({besonderheiten:[...valid,'',false,{token:'PRIVATE'}]})),{besonderheiten:valid});
+ const rows=comparisonRows();rows[0].klassisch='x'.repeat(10000);rows[0].nAcetyl='<script>untrusted text</script>';
+ assert.deepEqual(normalize(exports.publicDescriptionProjection({vergleich:rows})),{vergleich:rows});
+ // Strings remain plain data; this projection does not render or execute HTML.
+});
+test('shopArticle and shopArticleTranslations use the same narrow comparison projection',()=>{
+ const router=fs.readFileSync(new URL('../server/articleRouter.ts',import.meta.url),'utf8');
+ const shop=router.slice(router.indexOf('  shopArticle:'),router.indexOf('  shopArticleTranslations:'));
+ const translations=router.slice(router.indexOf('  shopArticleTranslations:'),router.indexOf('  // Check stock availability'));
+ for(const [block,reference] of [[shop,'first'],[translations,'t']]) {
+  const expression=block.match(/description: (publicDescriptionProjection\((?:first|t)\.description\)),/);assert.ok(expression);
+  const input={vergleich:comparisonRows().map(row=>({...row,draftMeta:'PRIVATE'})),besonderheiten:['Public feature',{token:'PRIVATE'}],operatorNotes:'PRIVATE'};
+  for(const description of [input,JSON.stringify(input)]) {
+   const result=vm.runInNewContext(expression[1],{publicDescriptionProjection:exports.publicDescriptionProjection,[reference]:{description}});
+   assert.deepEqual(normalize(result),{vergleich:comparisonRows(),besonderheiten:['Public feature']});
+  }
+  assert.doesNotMatch(block,/\.mutation\(|db\.update\(|db\.insert\(/);
+ }
+});
+test('synthetic projection regression suite blocks fetch, TCP, HTTP, HTTPS and UDP',()=>{
+ for(const action of [()=>fetch('https://example.test'),()=>new net.Socket().connect(1,'127.0.0.1'),()=>http.get('http://example.test'),()=>https.request('https://example.test'),()=>dgram.createSocket('udp4')]) assert.throws(action,/Network blocked/);
 });
