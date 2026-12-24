@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { getPool } from "./db.js";
+import { ensureLotCoaSchema } from "./lotCoaSchema.js";
 import { adminProcedure } from "./trpc.js";
 import { scannedProductToken, resolveProductQr } from "./productQrScan.js";
 
@@ -9,9 +10,20 @@ async function database() {
   return pool;
 }
 
+let coaSchemaReady: Promise<void> | undefined;
+async function coaDatabase() {
+  const pool = await database();
+  coaSchemaReady ??= ensureLotCoaSchema(pool).catch(error => {
+    coaSchemaReady = undefined;
+    throw error;
+  });
+  await coaSchemaReady;
+  return pool;
+}
+
 export const lotDirectoryProcedures = {
   supplierLotCoas: adminProcedure.query(async () => {
-    const pool = await database();
+    const pool = await coaDatabase();
     const result = await pool.query(`
       SELECT supplier, supplier_lot AS "supplierLot", variant, supplier_order AS "supplierOrder",
              drive_file_id AS "fileId", title
@@ -22,7 +34,7 @@ export const lotDirectoryProcedures = {
   batchCoas: adminProcedure
     .input(z.object({ batchId: z.number().int().positive() }))
     .query(async ({ input }) => {
-      const pool = await database();
+      const pool = await coaDatabase();
       const result = await pool.query<{ fileId: string; title: string }>(
         `SELECT DISTINCT ON ("fileId") "fileId", title FROM (
            SELECT drive_file_id AS "fileId", title, 0 AS priority FROM wawi_batch_coa_links WHERE batch_id=$1
@@ -45,7 +57,7 @@ export const lotDirectoryProcedures = {
       title: z.string().trim().min(1).max(240),
     }))
     .mutation(async ({ input, ctx }) => {
-      const pool = await database();
+      const pool = await coaDatabase();
       const result = await pool.query(
         `INSERT INTO wawi_batch_coa_links (batch_id, drive_file_id, title, created_by)
          SELECT id, $2, $3, $4 FROM batches WHERE id=$1

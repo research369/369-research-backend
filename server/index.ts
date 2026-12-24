@@ -42,7 +42,6 @@ import { ensureAddressValidationSchema } from "./addressValidationSchema.js";
 import { ensureCustomerDossierSchema } from "./customerDossierSchema.js";
 import { ensureQrCampaignSchema } from "./qrCampaignSchema.js";
 import { ensureProductQrSchema } from "./productQrSchema.js";
-import { ensureLotCoaSchema } from "./lotCoaSchema.js";
 import { ensurePackWorkspace, packWorkspace } from "./packWorkspace.js";
 import { ensureInternalBarcodeSchema } from "./internalBarcodeSchema.js";
 import { ensureDiscountProvenanceSchema } from "./discountProvenanceSchema.js";
@@ -710,7 +709,6 @@ async function start() {
         CREATE INDEX IF NOT EXISTS idx_order_item_batches_article_id ON order_item_batches(article_id);
       `);
       console.log("[Server] Batch tracking tables ready");
-      await ensureLotCoaSchema(pool);
     }
   } catch (err) {
     console.warn("[Server] Failed to create batch tracking tables:", err);
