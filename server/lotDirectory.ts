@@ -22,6 +22,25 @@ async function coaDatabase() {
 }
 
 export const lotDirectoryProcedures = {
+  batchMeasurement: adminProcedure.input(z.object({ batchId: z.number().int().positive() })).query(async ({ input }) => {
+    const pool = await database();
+    const result = await pool.query('SELECT mean_mg::text AS value FROM product_qr_batch_measurements WHERE batch_id=$1', [input.batchId]);
+    return { value: result.rows[0]?.value ?? null };
+  }),
+  saveBatchMeasurement: adminProcedure.input(z.object({
+    batchId: z.number().int().positive(),
+    meanMg: z.number().finite().positive().max(99999999).nullable(),
+  })).mutation(async ({ input }) => {
+    const pool = await database();
+    if (input.meanMg === null) {
+      await pool.query('DELETE FROM product_qr_batch_measurements WHERE batch_id=$1', [input.batchId]);
+    } else {
+      const result = await pool.query(`INSERT INTO product_qr_batch_measurements(batch_id,mean_mg)
+        SELECT id,$2 FROM batches WHERE id=$1 ON CONFLICT(batch_id) DO UPDATE SET mean_mg=excluded.mean_mg, updated_at=NOW()`, [input.batchId, input.meanMg]);
+      if (!result.rowCount) throw new Error('Charge nicht gefunden.');
+    }
+    return { success: true };
+  }),
   supplierLotCoas: adminProcedure.query(async () => {
     const pool = await coaDatabase();
     const result = await pool.query(`

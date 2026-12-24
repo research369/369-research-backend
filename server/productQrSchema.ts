@@ -9,6 +9,11 @@ export async function ensureProductQrSchema(): Promise<void> {
   if (!pool) throw new Error("Database not available");
 
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS product_qr_batch_measurements (
+      batch_id INTEGER PRIMARY KEY,
+      mean_mg NUMERIC(12,4) NOT NULL CHECK (mean_mg > 0),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
     CREATE TABLE IF NOT EXISTS product_qr_pages (
       article_id INTEGER PRIMARY KEY,
       display_name TEXT,

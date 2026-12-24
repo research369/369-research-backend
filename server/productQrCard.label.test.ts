@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { cardLabels, fieldsSchema, labCard, selectCard } from "./productQrCard.js";
 
+test("batch measurement appears only on its batch card", () => {
+  assert.match(labCard("Test", "30 mg", "C-TEST", {}, "/i/assets", false, "34 mg"), /Labor-Mittelwert <strong>34 mg<\/strong>/);
+  assert.doesNotMatch(labCard("Test", "30 mg", "C-TEST", {}, "/i/assets"), /Labor-Mittelwert/);
+  assert.doesNotMatch(labCard("Test", "30 mg", "", {}, "/i/assets", false, "34 mg"), /Labor-Mittelwert/);
+});
+
 test("the shared card and editor label is Protokoll without changing the stored key", () => {
   assert.equal(cardLabels.concentration, "Protokoll");
   assert.ok(Object.hasOwn(cardLabels, "concentration"));
