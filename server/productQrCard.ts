@@ -58,7 +58,7 @@ function icon(key: string) {
   return symbols[key] ? `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${symbols[key]}</svg>` : "";
 }
 
-export function labCard(name: string, strength: string, batch: string, fields: Fields, assetRoot: string, template = false) {
+export function labCard(name: string, strength: string, batch: string, fields: Fields, assetRoot: string, template = false, batchMeasurement = "") {
   const root = escapeHtml(assetRoot);
   const row = (key: Key) => {
     const value = fields[key] || "";
@@ -75,7 +75,7 @@ export function labCard(name: string, strength: string, batch: string, fields: F
   return `<article class="card"><header class="hero"><img class="helix" alt="" src="${root}/helix.svg"><img class="brand" alt="369 Research" src="${root}/brand.png">
     ${template || ruo ? `<p class="eyebrow" data-ruo${ruo ? "" : " hidden"}>RESEARCH COMPOUND &nbsp; | &nbsp; RUO</p>` : ""}
     <h1 class="product-name">${escapeHtml(name)}</h1>${strength ? `<p class="strength">${escapeHtml(strength)}</p>` : ""}
-    <p class="batch" data-batch${batch ? "" : " hidden"}>Batch <strong>${escapeHtml(batch)}</strong></p></header>
+    <p class="batch" data-batch${batch ? "" : " hidden"}>Batch <strong>${escapeHtml(batch)}</strong></p>${batch && batchMeasurement ? `<p class="batch-measurement">Labor-Mittelwert <strong>${escapeHtml(batchMeasurement)}</strong></p>` : ""}</header>
     ${group(0, 3, "Protokoll")}${group(3, 6, "")}
     ${template || ruo ? `<footer data-ruo${ruo ? "" : " hidden"}><strong>RUO</strong> <span>Not for human use</span></footer>` : ""}</article>`;
 }

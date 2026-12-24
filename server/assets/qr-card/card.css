@@ -13,6 +13,8 @@ main { width: min(100%, 460px); margin: auto; }
 .strength,.batch { display: inline-block; margin: 7px 5px 0 0; border-radius: 30px; padding: 3px 14px; }
 .strength { color: white; font-weight: 700; font-size: 21px; background: linear-gradient(125deg,#07509c,#039bd3); }
 .batch { color: #224e70; background: #e6f4fb; font-size: 13px; overflow-wrap: anywhere; }
+.batch-measurement { margin: 14px 0 0; color: #224e70; font-size: 14px; }
+.batch-measurement strong { display: block; color: #07509c; font-size: 24px; }
 .panel { margin: 0 12px; border: 1px solid #b5cddf; border-radius: 12px; overflow: hidden; background: #ffffffd9; box-shadow: 0 5px 12px #163b7120; }
 .panel h2 { margin: 0; padding: 9px 13px; color: #fff; background: linear-gradient(109deg,#074ca1,#0779bb 77%,#08abd7); text-transform: uppercase; font-size: 14px; letter-spacing: .1em; }
 .row { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1.35fr); gap: 8px; padding: 10px 12px; border-top: 1px solid #ccdfeb; font-size: 13px; line-height: 1.45; }

@@ -108,6 +108,7 @@ function renderProductCard(input: {
   strength?: string | null;
   fields: z.infer<typeof fieldsSchema>;
   batchNumber?: string | null;
+  batchMeasurement?: string | null;
   protocolText?: string | null;
   productNote?: string | null;
   videos?: Array<{ title: string; url: string }>;
@@ -148,7 +149,7 @@ function renderProductCard(input: {
   <style>${cardCss}</style>
 </head>
 <body><main>
-  ${labCard(input.articleName, strength, batch, input.fields, "/i/assets")}
+  ${labCard(input.articleName, strength, batch, input.fields, "/i/assets", false, input.batchMeasurement ?? "")}
   ${channelLinks(input.hiddenChannels)}
   <div class="content">${detail}${note}${videos}${documents}${recommendationsHtml}</div>
 </main></body></html>`;
@@ -235,11 +236,13 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
               p.video_entries,
               p.recommended_shop_product_ids,
               t.batch_id,
-              CASE WHEN b.article_id = t.article_id THEN b.batch_number ELSE NULL END AS batch_number
+              CASE WHEN b.article_id = t.article_id THEN b.batch_number ELSE NULL END AS batch_number,
+              CASE WHEN measurement.mean_mg IS NOT NULL THEN round(measurement.mean_mg)::text || ' mg' END AS batch_measurement
          FROM product_qr_tokens t
          JOIN articles a ON a.id = t.article_id AND a.is_active = 1
          LEFT JOIN product_qr_pages p ON p.article_id = t.article_id
          LEFT JOIN batches b ON b.id = t.batch_id AND b.article_id = t.article_id AND b.is_active = 1
+         LEFT JOIN product_qr_batch_measurements measurement ON measurement.batch_id = b.id
         WHERE t.token = $1 AND t.is_active = TRUE
         LIMIT 1`,
       [token.data],
@@ -282,6 +285,7 @@ productQrPublicRouter.get("/i/:token", async (req, res) => {
       articleName: wawiIdentity(row.article_name, row.display_name, row.strength_label).displayName,
       strength: wawiIdentity(row.article_name, row.display_name, row.strength_label).strength,
       batchNumber: row.batch_number,
+      batchMeasurement: row.batch_measurement ?? "",
       hiddenChannels: row.hidden_channels ?? [],
       protocolText: selected.showOriginal ? row.protocol_text : "",
       productNote: selected.showOriginal ? row.product_note : "",
