@@ -10,6 +10,7 @@ test("directory resolves adjacent supplier labels, keeps stock stable and restri
   const { getPool, closeDb } = await import("./db.js");
   const { productQrAdminRouter } = await import("./productQrRouter.js");
   const { ensureProductQrSchema } = await import("./productQrSchema.js");
+  const { ensureLotCoaSchema } = await import("./lotCoaSchema.js");
   const { ensureInternalBarcodeSchema } = await import(
     "./internalBarcodeSchema.js"
   );
@@ -21,6 +22,7 @@ test("directory resolves adjacent supplier labels, keeps stock stable and restri
   await ensureAdminChangeLogSchema();
   const pool = (await getPool())!;
   t.after(closeDb);
+  await ensureLotCoaSchema(pool);
   const context = {
     user: { id: 1, username: "test", role: "admin", name: null, email: null },
     req: {} as Request,
@@ -44,6 +46,21 @@ test("directory resolves adjacent supplier labels, keeps stock stable and restri
     lot: "B",
     supplier: "Yurong Chemical",
   });
+  const internal = { fileId: "fixture_drive_coa_file", title: "Interner Laborbericht" };
+  await pool.query(
+    `INSERT INTO wawi_supplier_lot_coas (article_id, supplier, supplier_lot, variant, drive_file_id, title)
+     VALUES ($1,'qsc','a','Glow Stack 70mg',$2,$3)`,
+    [articleId, internal.fileId, internal.title],
+  );
+  assert.deepEqual(await admin.batchCoas({ batchId: a.id }), [internal]);
+  assert.deepEqual(await admin.batchCoas({ batchId: b.id }), []);
+  assert.equal((await admin.supplierLotCoas())[0].fileId, internal.fileId);
+  assert.equal((await admin.page({ articleId })).documents.length, 0);
+  assert.deepEqual(await admin.addBatchCoa({ batchId: a.id, ...internal }), { added: true });
+  assert.deepEqual(await admin.addBatchCoa({ batchId: a.id, ...internal }), { added: false });
+  assert.deepEqual(await admin.batchCoas({ batchId: a.id }), [internal]);
+  const visitor = productQrAdminRouter.createCaller({ ...context, user: null });
+  await assert.rejects(visitor.supplierLotCoas(), /Bitte anmelden/);
   await pool.query(
     "INSERT INTO product_qr_tokens(token,article_id,serial_code) SELECT 'glowtest'||i,8710,'GLOW-'||lpad(i::text,4,'0') FROM generate_series(32,35)i",
   );
@@ -123,6 +140,9 @@ test("directory resolves adjacent supplier labels, keeps stock stable and restri
     () => pack.supplierDirectory(),
     () => pack.scanLotCode({ scan: "39AB70CD" }),
     () => pack.saveSupplier(profile),
+    () => pack.supplierLotCoas(),
+    () => pack.batchCoas({ batchId: a.id }),
+    () => pack.addBatchCoa({ batchId: a.id, ...internal }),
   ]) {
     await assert.rejects(call, /Keine Berechtigung/);
   }

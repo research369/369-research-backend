@@ -10,6 +10,57 @@ async function database() {
 }
 
 export const lotDirectoryProcedures = {
+  supplierLotCoas: adminProcedure.query(async () => {
+    const pool = await database();
+    const result = await pool.query(`
+      SELECT supplier, supplier_lot AS "supplierLot", variant, supplier_order AS "supplierOrder",
+             drive_file_id AS "fileId", title
+      FROM wawi_supplier_lot_coas
+      ORDER BY supplier, variant, supplier_lot, title, drive_file_id`);
+    return result.rows;
+  }),
+  batchCoas: adminProcedure
+    .input(z.object({ batchId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const pool = await database();
+      const result = await pool.query<{ fileId: string; title: string }>(
+        `SELECT DISTINCT ON ("fileId") "fileId", title FROM (
+           SELECT drive_file_id AS "fileId", title, 0 AS priority FROM wawi_batch_coa_links WHERE batch_id=$1
+           UNION ALL
+           SELECT c.drive_file_id, c.title, 1 FROM batches b
+           JOIN product_lot_origins o ON o.batch_id=b.id
+           JOIN wawi_supplier_lot_coas c ON c.article_id=b.article_id
+             AND lower(btrim(c.supplier))=lower(btrim(b.supplier_name))
+             AND upper(btrim(c.supplier_lot))=upper(btrim(o.supplier_lot))
+           WHERE b.id=$1
+         ) docs ORDER BY "fileId", priority`,
+        [input.batchId],
+      );
+      return result.rows;
+    }),
+  addBatchCoa: adminProcedure
+    .input(z.object({
+      batchId: z.number().int().positive(),
+      fileId: z.string().regex(/^[A-Za-z0-9_-]{10,150}$/),
+      title: z.string().trim().min(1).max(240),
+    }))
+    .mutation(async ({ input, ctx }) => {
+      const pool = await database();
+      const result = await pool.query(
+        `INSERT INTO wawi_batch_coa_links (batch_id, drive_file_id, title, created_by)
+         SELECT id, $2, $3, $4 FROM batches WHERE id=$1
+         ON CONFLICT (batch_id, drive_file_id) DO NOTHING`,
+        [input.batchId, input.fileId, input.title, ctx.user!.username || "admin"],
+      );
+      if (!result.rowCount) {
+        const existing = await pool.query(
+          "SELECT 1 FROM wawi_batch_coa_links WHERE batch_id=$1 AND drive_file_id=$2",
+          [input.batchId, input.fileId],
+        );
+        if (!existing.rowCount) throw new Error("Charge nicht gefunden.");
+      }
+      return { added: result.rowCount === 1 };
+    }),
   lotOverview: adminProcedure.query(async () => {
     const pool = await database();
     const result = await pool.query(`
