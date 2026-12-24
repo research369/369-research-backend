@@ -297,3 +297,87 @@ test("updateTranslation: authorization unchanged", async () => {
   }
   assert.equal(dbCalls, 0); assert.deepEqual(writes, []);
 });
+
+function seedMerchantMetadata() {
+  rows("article_merchant").forEach(row => Object.assign(row, {
+    merchantDescription: `Description ${row.articleId}`, availability: "out_of_stock", condition: "new",
+    imageLink: `https://example.invalid/${row.articleId}.png`, gtin: "1234567890123", mpn: `MPN-${row.articleId}`,
+    productType: `Original type ${row.articleId}`, googleProductCategory: "123",
+  }));
+}
+const merchantMetadata = { productType: "Research > Materials", googleProductCategory: "491" };
+for (const articleId of [51, 137]) {
+  test(`updateMerchant: optional metadata updates exact article ${articleId} without unrelated changes`, async () => {
+    seedMerchantMetadata();
+    const before = snapshot(), original = structuredClone(rows("article_merchant").find(row => row.articleId === articleId)!);
+    const result = await caller().updateMerchant({ shopProductId: family, articleId, ...merchantMetadata });
+    assert.deepEqual(result, { success: true, articleId }); assertSelection(articleId);
+    assert.deepEqual(rows("article_merchant").find(row => row.articleId === articleId), { ...original, ...merchantMetadata });
+    assertOnlyTargetChanged(before, "article_merchant", articleId);
+    assert.equal(writes.length, 2);
+    assert.deepEqual(writes[0], { table: "article_merchant", kind: "update", value: { articleId, ...merchantMetadata } });
+    assert.equal(rows("product_audit_log")[0].action, "UPDATE_MERCHANT");
+    assert.deepEqual(JSON.parse(rows("product_audit_log")[0].newValue), { articleId, ...merchantMetadata });
+  });
+}
+for (const patch of [{ merchantTitle: "Title only" }, { productType: "New type only" }, { googleProductCategory: "456" }]) {
+  test(`updateMerchant: omitted optional fields are preserved with ${Object.keys(patch)[0]} only`, async () => {
+    seedMerchantMetadata();
+    const before = snapshot(), original = structuredClone(rows("article_merchant").find(row => row.articleId === 51)!);
+    await caller().updateMerchant({ shopProductId: family, articleId: 51, ...patch });
+    assertSelection(51);
+    assert.deepEqual(rows("article_merchant").find(row => row.articleId === 51), { ...original, ...patch });
+    assertOnlyTargetChanged(before, "article_merchant", 51);
+    assert.deepEqual(writes[0].value, { articleId: 51, ...patch });
+  });
+}
+test("updateMerchant: new metadata inserts only for the exact missing merchant row", async () => {
+  seedMerchantMetadata();
+  tables.set("article_merchant", rows("article_merchant").filter(row => row.articleId !== 51));
+  const before = snapshot();
+  await caller().updateMerchant({ shopProductId: family, articleId: 51, ...merchantMetadata });
+  assertSelection(51); assertOnlyTargetChanged(before, "article_merchant", 51);
+  assert.deepEqual(writes[0], { table: "article_merchant", kind: "insert", value: { articleId: 51, ...merchantMetadata } });
+  assert.equal(rows("article_merchant").filter(row => row.articleId === 51).length, 1);
+});
+test("updateMerchant: new metadata cannot bypass article/family isolation", async () => {
+  seedMerchantMetadata(); const before = snapshot();
+  for (const target of [{ shopProductId: family, articleId: 999 }, { shopProductId: family, articleId: 404 },
+    { shopProductId: "other-family", articleId: 51 }]) {
+    await assert.rejects(caller().updateMerchant({ ...target, ...merchantMetadata }), /nicht gefunden/);
+  }
+  assert.equal(reads.length, 3); assert.deepEqual(writes, []); assert.deepEqual(snapshot(), before);
+});
+test("updateMerchant: productType length and category digit boundaries are accepted by actual route", async () => {
+  seedMerchantMetadata(); const before = snapshot();
+  for (const googleProductCategory of ["1", "0123456789"]) {
+    const patch = { productType: "x".repeat(200), googleProductCategory };
+    const original = structuredClone(rows("article_merchant").find(row => row.articleId === 51)!);
+    assert.deepEqual(await caller().updateMerchant({ shopProductId: family, articleId: 51, ...patch }), { success: true, articleId: 51 });
+    assert.deepEqual(rows("article_merchant").find(row => row.articleId === 51), { ...original, ...patch });
+  }
+  for (const [table, original] of before) {
+    if (table === "product_audit_log") continue;
+    for (const row of original) if (table !== "article_merchant" || row.articleId !== 51)
+      assert.deepEqual(rows(table).find(value => value.id === row.id), row);
+  }
+});
+test("updateMerchant: invalid optional metadata rejects before DB access", async () => {
+  const before = snapshot();
+  const invalid = [
+    ...["", "12345678901", "abc", "12a", "-1", "1.5", " 123", "123 ", "123\n", "１２３", 491, null]
+      .map(googleProductCategory => ({ googleProductCategory })),
+    ...["x".repeat(201), 123, null].map(productType => ({ productType })),
+  ];
+  for (const patch of invalid) await assert.rejects(caller().updateMerchant({ shopProductId: family, articleId: 51, ...patch }),
+    (error: any) => error.code === "BAD_REQUEST");
+  assert.equal(dbCalls, 0); assert.deepEqual(reads, []); assert.deepEqual(writes, []); assert.deepEqual(snapshot(), before);
+});
+test("updateMerchant: agent input schema exposes both optional merchant metadata fields", () => {
+  const parser = (productAdminRouter._def.procedures.updateMerchant as any)._def.inputs[0];
+  const schema = zodToJsonSchema(parser, { target: "openApi3", $refStrategy: "none" }) as any;
+  assert.equal(schema.properties.productType.type, "string"); assert.equal(schema.properties.productType.maxLength, 200);
+  assert.equal(schema.properties.googleProductCategory.type, "string");
+  assert.equal(schema.properties.googleProductCategory.pattern, "^[0-9]{1,10}$");
+  assert.ok(!schema.required.includes("productType")); assert.ok(!schema.required.includes("googleProductCategory"));
+});

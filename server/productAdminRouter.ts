@@ -379,6 +379,8 @@ export const productAdminRouter = router({
       gtin: z.string().max(14).optional(),
       mpn: z.string().max(70).optional(),
       brand: z.string().max(70).optional(),
+      productType: z.string().max(200).optional(),
+      googleProductCategory: z.string().regex(/^[0-9]{1,10}$/).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       const db = await getDb();
@@ -408,6 +410,8 @@ export const productAdminRouter = router({
       if (input.gtin !== undefined) patch.gtin = input.gtin;
       if (input.mpn !== undefined) patch.mpn = input.mpn;
       if (input.brand !== undefined) patch.brand = input.brand;
+      if (input.productType !== undefined) patch.productType = input.productType;
+      if (input.googleProductCategory !== undefined) patch.googleProductCategory = input.googleProductCategory;
 
       if (existing[0]) {
         await db.update(articleMerchant).set(patch as any).where(eq(articleMerchant.id, existing[0].id));

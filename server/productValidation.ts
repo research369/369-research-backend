@@ -2,6 +2,8 @@ import { requiresResearchOnlyValidation } from "./productValidationPolicy.js";
 import { getSingleBlendComposition, hasNoCommonBlendChemistry } from "./singleBlendComposition.js";
 export function validateProductData(a: any, seoRow: any, merchantRow: any, translationRow: any) {
     const article = [a], seo = [seoRow], merchant = [merchantRow], deTranslation = [translationRow];
+    const merchantTitle = deTranslation[0]?.merchantTitle || merchant[0]?.merchantTitle || null;
+    const merchantDescription = deTranslation[0]?.merchantDescription || merchant[0]?.merchantDescription || null;
     const issues: string[] = [];
     const warnings: string[] = [];
     const validBlend = !!getSingleBlendComposition(a) && hasNoCommonBlendChemistry(a);
@@ -43,9 +45,9 @@ export function validateProductData(a: any, seoRow: any, merchantRow: any, trans
     // === MERCHANT CHECKS ===
     if (!merchant[0])
         warnings.push("Merchant-Eintrag fehlt");
-    if (!deTranslation[0]?.merchantTitle)
+    if (!merchantTitle)
         warnings.push("Merchant Title fehlt (DE)");
-    if (!deTranslation[0]?.merchantDescription)
+    if (!merchantDescription)
         warnings.push("Merchant Description fehlt (DE)");
     if (!merchant[0]?.availability)
         warnings.push("Verfügbarkeit nicht gesetzt (Standard: in_stock)");
@@ -100,8 +102,8 @@ export function validateProductData(a: any, seoRow: any, merchantRow: any, trans
         slug: seo[0]?.slug ?? null,
         seoTitle: seo[0]?.seoTitle ?? null,
         seoDescription: seo[0]?.seoDescription ?? null,
-        merchantTitle: deTranslation[0]?.merchantTitle ?? null,
-        merchantDescription: deTranslation[0]?.merchantDescription ?? null,
+        merchantTitle,
+        merchantDescription,
         hasImage: !!article[0].mockupImageUrl,
         hasResearchNote,
         isValid: issues.length === 0,
