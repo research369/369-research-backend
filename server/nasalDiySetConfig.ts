@@ -17,6 +17,10 @@ export const NASAL_DIY_SET_ELIGIBLE_PRODUCT_IDS = new Set([
   "oxytocin",
   "pt-141",
   "kisspeptin-10",
+  "n-acetyl-selank-amidate",
+  "n-acetyl-semax-amidate",
+  "63ef10gh",
+  "64ef10gh",
 ]);
 
 export const NASAL_DIY_SET_COMPONENTS = [

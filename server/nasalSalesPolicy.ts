@@ -16,7 +16,7 @@ export function assertNewNasalSale(items: readonly SalesItem[], catalog: readonl
     const family = ref ? catalog.filter(a => key(a.sku) === ref || key(a.shopProductId) === ref) : [];
     // A catalogue-confirmed ready SKU cannot be relabelled or turned into a kit.
     if (family.some(isReadyNasalArticle)) throw Error("READY_NASAL_SALE_DISABLED");
-    if (family.some(a => isNasalDiySetEligible(key(a.shopProductId)))
+    if (family.some(a => [a.shopProductId, a.sku].some(ref => isNasalDiySetEligible(key(ref))))
       && (item.isPlugPlay === true || /plug\s*(?:&|and|und)?\s*play|patrone|cartridge/i.test(`${item.name ?? ""} ${item.variant ?? ""}`))) throw Error("PRODUCT_FORM_UNAVAILABLE");
     const [option] = normalizePublicCheckoutPricingOptions([item], catalog);
     const [physical] = resolveTrustedColdShippingItems([item], catalog);
@@ -49,7 +49,7 @@ export function nasalDiySetAvailability<T extends ColdShippingCatalogArticle & C
 ): { nasalDiySet?: { eligible: boolean; inStock: boolean; stock: number; surcharge: number; stockDemands: { sku: string; quantity: number; stock: number }[] } } {
   const choices = catalog.filter(a => key(a.sku) === key(inventorySku));
   const article = choices[0];
-  if (!article || ![article.shopProductId, article.sku].some(isNasalDiySetEligible)) return {};
+  if (!article || ![article.shopProductId, article.sku].some(ref => isNasalDiySetEligible(key(ref)))) return {};
   const [option] = normalizePublicCheckoutPricingOptions([{ shopProductId: inventorySku, isNasalDiySet: true }], catalog);
   const eligible = choices.length === 1 && article.isActive === 1 && option.isNasalDiySet === true;
   let stock = 0;

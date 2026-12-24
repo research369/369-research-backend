@@ -320,3 +320,48 @@ test("DHL access diagnosis rechecks revoked scope before any DHL request",async(
     authorizeExternalAgentOperation:async()=>{throw new TRPCError({code:"FORBIDDEN"});},diagnoseDhlReturns:async()=>{diagnoses++;return {};}});
   try{assert.equal((await h.request("/diagnostics/dhl-returns")).status,403);assert.equal(diagnoses,0);}finally{await h.close();}
 });
+
+test('pricing label appears in real Agent API capabilities and survives POST call validation/dispatch unchanged', async () => {
+  if (process.env.EXTERNAL_AGENT_TEST_SANITIZED !== '1' || process.env.DATABASE_URL || process.env.RAILWAY_DB_URL || process.env.DOTENV_CONFIG_PATH !== '/dev/null') throw Error('SANITIZED_TEST_RUNNER_REQUIRED');
+  const { mock } = await import('node:test'), { Socket } = await import('node:net');
+  const connect = Socket.prototype.connect, fetch = globalThis.fetch;
+  let allowedPort = '', allowedBase = '';
+  const socketGuard = mock.method(Socket.prototype, 'connect', function (this: import('node:net').Socket, ...args: any[]) {
+    const first = Array.isArray(args[0]) ? args[0][0] : args[0];
+    if (!allowedPort || first?.host !== '127.0.0.1' || String(first?.port) !== allowedPort) throw Error('NON_HARNESS_SOCKET_FORBIDDEN');
+    return Reflect.apply(connect, this, args);
+  } as any);
+  const fetchGuard = mock.method(globalThis, 'fetch', async (input: any, init?: RequestInit) => {
+    if (!allowedBase || !String(input).startsWith(allowedBase + '/api/agents/v1/')) throw Error('NON_HARNESS_HTTP_FORBIDDEN');
+    return fetch(input, init);
+  });
+  const pricing = (await getExternalAgentRegistry()).get('productAdmin.updatePricing')!;
+  const writer = { ...principal, scopes: ['catalog.write'] as ExternalAgentPrincipal['scopes'] };
+  let forwarded: unknown, invoked: unknown;
+  const h = await harness({
+    getRegistry: async () => new Map([[pricing.procedure, pricing]]),
+    authenticateExternalAgent: async () => writer,
+    dispatch: async (operation, _principal, input) => {
+      forwarded = input;
+      return operation.invoke({ productAdmin: { updatePricing: async (value: unknown) => { invoked = value; return { success: true, articleId: 296 }; } } } as any, input);
+    },
+  });
+  allowedBase = h.base; allowedPort = new URL(h.base).port;
+  try {
+    const capabilities = await h.request('/capabilities');
+    assert.equal(capabilities.status, 200);
+    const advertised = capabilities.json.data.operations[0];
+    assert.equal(advertised.procedure, 'productAdmin.updatePricing');
+    assert.equal(advertised.requestIdRequired, true);
+    assert.match(advertised.inputDescription, /salePriceLabel/);
+    assert.deepEqual(advertised.inputSchema.properties.salePriceLabel, { type: 'string', maxLength: 100, nullable: true });
+    assert(!advertised.inputSchema.required.includes('salePriceLabel'));
+    const input = { shopProductId: 'cerevia', salePrice: 120, salePriceLabel: 'Einführungspreis' };
+    const result = await h.request('/call', { method: 'POST', body: call(pricing.procedure, input, REQUEST) });
+    assert.equal(result.status, 200); assert.deepEqual(forwarded, input); assert.deepEqual(invoked, input);
+    assert.equal(h.calls.begin, 1); assert.equal(h.calls.finish, 1);
+    const badInput = { ...input, salePriceLabel: 'x'.repeat(101) };
+    assert.equal((await h.request('/call', { method: 'POST', body: call(pricing.procedure, badInput, REQUEST) })).status, 400);
+    assert.equal(h.calls.begin, 1); assert.equal(h.calls.finish, 1);
+  } finally { await h.close(); fetchGuard.mock.restore(); socketGuard.mock.restore(); }
+});

@@ -248,12 +248,13 @@ export const productAdminRouter = router({
     }),
 
   // ─── 3. UPDATE PRICING ────────────────────────────────────
-  /** Preise: sellingPrice, salePrice, saleActive – KEIN Zugriff auf purchasePrice */
+  /** Preise: sellingPrice, salePrice, salePriceLabel, saleActive – KEIN Zugriff auf purchasePrice */
   updatePricing: productManagerProcedure
     .input(z.object({
       shopProductId: z.string(),
       sellingPrice: z.number().min(0).max(9999).optional(),
       salePrice: z.number().min(0).max(9999).optional().nullable(),
+      salePriceLabel: z.string().max(100).optional().nullable(),
       saleActive: z.boolean().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
@@ -285,6 +286,7 @@ export const productAdminRouter = router({
       const patch: Record<string, unknown> = {};
       if (input.sellingPrice !== undefined) patch.sellingPrice = String(input.sellingPrice);
       if (input.salePrice !== undefined) patch.salePrice = input.salePrice !== null ? String(input.salePrice) : null;
+      if (input.salePriceLabel !== undefined) patch.salePriceLabel = input.salePriceLabel;
       if (input.saleActive !== undefined) patch.saleActive = input.saleActive ? 1 : 0;
 
       if (Object.keys(patch).length === 0) return { success: true, message: "Keine Änderungen" };
@@ -294,10 +296,10 @@ export const productAdminRouter = router({
       await writeAuditLog(db, {
         articleId: old.id,
         action: "UPDATE_PRICING",
-        oldValue: { sellingPrice: old.sellingPrice, salePrice: (old as any).salePrice, saleActive: (old as any).saleActive },
+        oldValue: { sellingPrice: old.sellingPrice, salePrice: (old as any).salePrice, salePriceLabel: old.salePriceLabel, saleActive: (old as any).saleActive },
         newValue: patch,
         changedBy: ctx.user?.email ?? "product_manager",
-        rollbackData: { sellingPrice: old.sellingPrice, salePrice: (old as any).salePrice, saleActive: (old as any).saleActive },
+        rollbackData: { sellingPrice: old.sellingPrice, salePrice: (old as any).salePrice, salePriceLabel: old.salePriceLabel, saleActive: (old as any).saleActive },
       });
 
       return { success: true, articleId: old.id };
@@ -623,7 +625,7 @@ export const productAdminRouter = router({
 
       // Nur articles-Felder zurückrollen (KEIN Zugriff auf orders/customers/invoices)
       const safeFields = ["name", "shortDescription", "badge", "casNumber", "molecularWeight",
-        "purity", "notes", "sellingPrice", "salePrice", "saleActive", "mockupImageUrl",
+        "purity", "notes", "sellingPrice", "salePrice", "salePriceLabel", "saleActive", "mockupImageUrl",
         "labelImageUrl", "shopVisible"];
 
       const patch: Record<string, unknown> = {};

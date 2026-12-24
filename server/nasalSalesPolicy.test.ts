@@ -103,3 +103,125 @@ test('Semax + Selank supports the 20mg vial or one DIY surcharge by family and n
     assert.throws(()=>assertNewNasalSale([{...raw,isNasalSpray:true}],rows), /READY_NASAL_SALE_DISABLED/);
   }
 });
+
+// Synthetic catalog only; no production snapshot or customer/order fixtures.
+const acetylVials = [
+  { ...row(294, '63EF10GH', 'N-Acetyl Selank Amidate (10 mg)', 'n-acetyl-selank-amidate', 'Cognitive & Neuroprotective', 4), categories: ['Cognitive & Neuroprotective', 'Nasensprays'] },
+  { ...row(295, '64EF10GH', 'N-Acetyl Semax Amidate (10 mg)', 'n-acetyl-semax-amidate', 'Cognitive & Neuroprotective', 16), categories: ['Cognitive & Neuroprotective', 'Nasensprays'] },
+];
+for (const vial of acetylVials) {
+  test(`${vial.sku}: exact slug/SKU select ordinary vial or unmixed DIY, +7 once, never a cartridge`, () => {
+    const rows = [...acetylVials, catalog[2]], before = structuredClone(rows);
+    for (const ref of [vial.shopProductId, vial.sku, ` ${vial.sku.toLowerCase()} `]) {
+      const raw = { ...item(ref), name: vial.name, dosage: '10 mg', isPlugPlay: false };
+      assert.doesNotThrow(() => assertNewNasalSale([raw], rows));
+      const [ordinary] = normalizePublicCheckoutPricingOptions([raw], rows);
+      assert.equal(ordinary.isNasalDiySet, false);
+      assert.equal(ordinary.isNasalSpray, false);
+      assert.equal(resolveAuthoritativeItemPrice(ordinary, rows), 55);
+      // The pre-existing gift helper excludes secondary Nasensprays tags too.
+      // Preserve that rule; the ordinary-vial entitlement without that tag stays intact.
+      const gifts = reconcileFreeBacWaterForShopOrder([{ ...ordinary, price: 55 }], rows);
+      assert.equal(gifts.length, 1);
+      const untagged = rows.map(a => ({ ...a, categories: [] }));
+      const ordinaryGifts = reconcileFreeBacWaterForShopOrder([{ ...ordinary, price: 55 }], untagged);
+      assert.equal(ordinaryGifts.length, 2);
+      assert.equal(ordinaryGifts[1].shopProductId, 'bac-wasser-3ml');
+      for (const flags of [{ isNasalDiySet: true }, { isNasalDiySet: true, isNasalSpray: true }]) {
+        const diy = { ...raw, ...flags };
+        assert.doesNotThrow(() => assertNewNasalSale([diy], rows));
+        const [priced] = normalizePublicCheckoutPricingOptions([diy], rows);
+        assert.equal(priced.isPlugPlay, false);
+        assert.equal(priced.isNasalDiySet, true);
+        assert.equal(resolveAuthoritativeItemPrice(priced, rows), 62);
+        const [physical] = resolveTrustedColdShippingItems([priced], rows);
+        assert.equal(requiresColdChainShipping(physical), false);
+        assert.equal(reconcileFreeBacWaterForShopOrder([{ ...physical, price: 62 }], rows).length, 1);
+      }
+      assert.throws(() => assertNewNasalSale([{ ...raw, isPlugPlay: true }], rows), /PRODUCT_FORM_UNAVAILABLE/);
+      assert.throws(() => assertNewNasalSale([{ ...raw, variant: 'Plug&Play Patrone' }], rows), /PRODUCT_FORM_UNAVAILABLE/);
+      assert.throws(() => assertNewNasalSale([{ ...raw, isNasalSpray: true }], rows), /READY_NASAL_SALE_DISABLED/);
+      assert.throws(() => assertNewNasalSale([{ ...raw, variant: 'Ready Nasenspray' }], rows), /READY_NASAL_SALE_DISABLED/);
+      assert.throws(() => assertNewNasalSale([{ ...raw, isNasalDiySet: true, type: 'accessory' }], rows), /NASAL_DIY_OPTION_UNAVAILABLE/);
+    }
+    const offers = screenshotCatalogProjection(rows).filter(a => a.sku === vial.sku);
+    assert.deepEqual(offers.map(a => a.form), ['vial', 'nasal']);
+    assert.deepEqual(offers.map(a => a.price), [55, 62]);
+    assert.deepEqual(offers[0].componentLines, []);
+    assert.equal(offers[0].stockDemands.length, 1);
+    assert.equal(offers[1].componentLines.length, 3);
+    assert.equal(offers[1].mandatoryCold, false);
+    assert.deepEqual(rows, before);
+  });
+  test(`${vial.sku}: exact SKU eligibility works without an allowlisted slug, never by name/prefix`, () => {
+    const skuOnly = { ...vial, shopProductId: 'unrelated-fixture-slug' }, rows = [skuOnly, catalog[2]];
+    const raw = item(vial.sku, { isNasalDiySet: true });
+    assert.doesNotThrow(() => assertNewNasalSale([raw], rows));
+    assert.equal(normalizePublicCheckoutPricingOptions([raw], rows)[0].isNasalDiySet, true);
+    assert.equal(nasalDiySetAvailability(vial.sku, rows).nasalDiySet?.inStock, true);
+    assert.throws(() => assertNewNasalSale([{ ...raw, isPlugPlay: true }], rows), /PRODUCT_FORM_UNAVAILABLE/);
+    for (const unrelated of [
+      { ...skuOnly, sku: vial.sku + '-OTHER' },
+      { ...skuOnly, sku: 'OTHER', shopProductId: vial.shopProductId + '-other' },
+    ]) {
+      assert.equal(normalizePublicCheckoutPricingOptions([item(unrelated.sku, { isNasalDiySet: true })], [unrelated])[0].isNasalDiySet, false);
+      assert.deepEqual(nasalDiySetAvailability(unrelated.sku, [unrelated]), {});
+    }
+  });
+  test(`${vial.sku}: BAC identity and vial stock fail closed for DIY, ordinary vial stays unchanged`, () => {
+    const bac = catalog[2];
+    for (const components of [[], [{ ...bac, isActive: 0 }], [{ ...bac, stock: NaN }], [{ ...bac, stock: -1 }], [{ ...bac, name: 'BAC Wasser 3 ml', sku: 'BAC-3ML' }], [bac, { ...bac, id: 99 }]]) {
+      const rows = [vial, ...components];
+      const availability = nasalDiySetAvailability(vial.sku, rows).nasalDiySet!;
+      assert.equal(availability.eligible, true);
+      assert.equal(availability.inStock, false);
+      assert.equal(availability.stock, 0);
+      assert.deepEqual(availability.stockDemands, []);
+      const ordinary = screenshotCatalogProjection(rows).find(a => a.sku === vial.sku && a.form === 'vial')!;
+      assert.equal(ordinary.stock, vial.stock);
+      assert.equal(ordinary.price, 55);
+      assert.equal(ordinary.stockDemands.length, 1);
+    }
+    for (const stock of [0, -1, NaN, 1.5]) {
+      const availability = nasalDiySetAvailability(vial.sku, [{ ...vial, stock }, bac]).nasalDiySet!;
+      assert.equal(availability.inStock, false);
+      assert.equal(availability.stock, 0);
+    }
+    for (const rows of [[{ ...vial, isActive: 0 }, bac], [vial, { ...vial, id: 99 }, bac]]) {
+      assert.equal(nasalDiySetAvailability(vial.sku, rows).nasalDiySet?.eligible, false);
+    }
+    assert.equal(nasalDiySetAvailability(vial.sku, [vial, { ...bac, stock: 0 }]).nasalDiySet?.inStock, false);
+  });
+  test(`${vial.sku}: ready SKU/primary nasal form remains forbidden even with the allowlisted identity`, () => {
+    for (const ready of [{ ...vial, name: 'Ready Nasenspray (10 mg)' }, { ...vial, category: 'Nasensprays' }]) {
+      const rows = [ready, catalog[2]];
+      assert.equal(isReadyNasalArticle(ready), true);
+      for (const ref of [vial.shopProductId, vial.sku]) {
+        assert.throws(() => assertNewNasalSale([item(ref, { isNasalSpray: false, isNasalDiySet: true })], rows), /READY_NASAL_SALE_DISABLED/);
+      }
+      assert.equal(nasalDiySetAvailability(vial.sku, rows).nasalDiySet?.eligible, false);
+      assert(!screenshotCatalogProjection(rows).some(a => a.sku === vial.sku));
+    }
+  });
+}
+test('two acetyl DIY selections aggregate the same 10ml BAC demand, including separately purchased BAC', () => {
+  const rows = [...acetylVials, catalog[2]], offers = screenshotCatalogProjection(rows);
+  const selection = [{ sku: '63EF10GH', form: 'nasal' as const, quantity: 4 }, { sku: '64EF10GH', form: 'nasal' as const, quantity: 16 }];
+  const planned = screenshotSelection(offers, selection);
+  assert.deepEqual(planned.stockPlan.map(d => [d.sku, d.quantity]), [['BAC-10ML', 20], ['63EF10GH', 4], ['64EF10GH', 16]]);
+  assert.equal(planned.componentLines.length, 6);
+  assert.throws(() => screenshotSelection(offers, [...selection, { sku: 'BAC-10ML', quantity: 1 }]), /STOCK_UNAVAILABLE/);
+  assert.throws(() => screenshotSelection(offers, [{ sku: '63EF10GH', form: 'nasal', quantity: 5 }]), /STOCK_UNAVAILABLE/);
+  const reduced = screenshotCatalogProjection([...acetylVials, { ...catalog[2], stock: 19 }]);
+  assert.throws(() => screenshotSelection(reduced, selection), /STOCK_UNAVAILABLE/);
+});
+test('eligibility addition is exactly the two authorized slugs and two SKUs; established offers unchanged', async () => {
+  const { NASAL_DIY_SET_ELIGIBLE_PRODUCT_IDS, NASAL_DIY_SET_COMPONENTS, NASAL_DIY_SET_SURCHARGE } = await import('./nasalDiySetConfig.js');
+  assert.deepEqual([...NASAL_DIY_SET_ELIGIBLE_PRODUCT_IDS], ['semax', 'semax-selank', 'selank', 'adamax', 'oxytocin', 'pt-141', 'kisspeptin-10', 'n-acetyl-selank-amidate', 'n-acetyl-semax-amidate', '63ef10gh', '64ef10gh']);
+  assert.equal(NASAL_DIY_SET_SURCHARGE, 7);
+  assert.equal(NASAL_DIY_SET_COMPONENTS.length, 3);
+  assert.equal(NASAL_DIY_SET_COMPONENTS.filter(c => c.inventoryTracked).length, 1);
+  assert.deepEqual(screenshotCatalogProjection([...catalog, ...acetylVials]).filter(a => !acetylVials.some(v => v.sku === a.sku)), screenshotCatalogProjection(catalog));
+});
+// Existing public repricing regressions run under the same network prohibition.
+await import('./publicCheckoutPricing.test.js');
