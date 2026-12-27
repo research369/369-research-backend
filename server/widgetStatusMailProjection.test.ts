@@ -275,7 +275,6 @@ for (const [label, value] of [
   ['bare URL', 'Ada example.test'], ['www URL', 'Ada www.example.test'],
   ['secret marker', 'Ada api_key=abc'], ['bearer marker', 'Ada Bearer abc'],
   ['token marker', 'Ada token=abc'], ['private-key marker', 'Ada -----BEGIN PRIVATE KEY-----'],
-  ['padded name', ' Ada'],
 ] as const) {
   test(`rejects ${label} in both names and product names without echoing source`, () => {
     rejectOrder({ firstName: value });
@@ -286,7 +285,30 @@ for (const [label, value] of [
   });
 }
 
-test('does not invent, normalize, concatenate dosage or truncate stored names', () => {
+test('normalizes only outer name whitespace without mutating orders or their fingerprint', () => {
+  const source = order({ firstName: '  Ada\u00a0', lastName: '\u00a0Beispiel  ' });
+  const before = { ...source };
+  const result = snapshot([source]);
+  assert.equal(result.payload.orders[0].customer, 'Ada Beispiel');
+  assert.equal(result.fingerprint, snapshot().fingerprint);
+  assert.deepEqual(source, before);
+  assert.equal(snapshot([order({ firstName: '  ', lastName: ' Beispiel ' })]).payload.orders[0].customer, 'Beispiel');
+  rejectOrder({ firstName: '  ', lastName: '\u00a0' });
+});
+
+test('rejects boundary control characters before name trimming', () => {
+  for (const value of ['\tAda', 'Ada\n', '\rAda', 'Ada\u202e', ' Ada\r\n ']) {
+    rejectOrder({ firstName: value });
+    rejectOrder({ lastName: value });
+  }
+});
+
+test('product names retain strict padding validation', () => {
+  const source = order();
+  assert.throws(() => snapshot([source], [detail(source, { items: [{ name: ' Ada', quantity: 1 }] })]), /items.name/);
+});
+
+test('does not invent, concatenate dosage or truncate stored names', () => {
   const source = order({ firstName: 'Éva-Marie', lastName: 'von Beispiel' });
   const name = 'Produkt „wie gespeichert“ ' + 'x'.repeat(400);
   const result = snapshot([source], [detail(source, { items: [{ name, quantity: 1, dosage: '10 mg' }] })]);

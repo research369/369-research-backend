@@ -28,6 +28,12 @@ function text(value: unknown, field: string, allowEmpty = false): string {
   return value;
 }
 
+/** Name padding is formatting, but controls must be rejected before trimming. */
+function customerNamePart(value: unknown, field: string): string {
+  if (typeof value !== 'string' || CONTROL.test(value)) fail(field);
+  return text(value.trim(), field, true);
+}
+
 function orderId(value: unknown): string {
   if (typeof value === 'number') {
     if (!Number.isSafeInteger(value) || value < 0) fail('orderId');
@@ -179,8 +185,8 @@ export function buildWidgetSnapshot(input: {
     if (!detail) fail('missing detail');
     if (status(detail.status) !== order.status || cents(detail.total) !== order.cents
         || sourceDate(detail.orderDate).getTime() !== order.date.getTime()) fail('detail consistency');
-    const first = text(order.source.firstName, 'firstName', true);
-    const last = text(order.source.lastName, 'lastName', true);
+    const first = customerNamePart(order.source.firstName, 'firstName');
+    const last = customerNamePart(order.source.lastName, 'lastName');
     const customer = [first, last].filter(part => part !== '').join(' ');
     if (!customer) fail('customer');
     let orderUrl = '';
