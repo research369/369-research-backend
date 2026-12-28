@@ -116,6 +116,9 @@ export async function bookPaidPartnerCommission(orderId: string, client?: Partne
     const blocked = partnerCommissionBlockReason(order);
     if (blocked || order.cancelled_at) return { booked: false, amount: 0, balance: 0, reason: blocked || "order_cancelled" };
     if (order.partner_commission_policy_snapshot === "first_paid_code_order" && !order.partner_number) {
+      // Manual sales may carry CRM attribution without a contact. Do not block
+      // payment/dispatch and never assume that an unidentified buyer is a first use.
+      if (!order.email?.trim()) return { booked: false, amount: 0, balance: 0, reason: "customer_required" };
       await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [partnerPaidCodeContactKey(order.partner_code || "", order.email)]);
     }
     const partner = await lockPartnerForOrder(c, order);
@@ -131,6 +134,7 @@ export async function bookPaidPartnerCommission(orderId: string, client?: Partne
     if (policy === "none" || order.partner_settlement_method_snapshot === "none") return { booked: false, amount: 0, balance: existingBalance, reason: "program_without_commission" };
     if (!own && policy === "first_paid_code_order") {
       // Includes legacy one-time policies and shares the code/contact lock across booking callers.
+      if (!order.email?.trim()) return { booked: false, amount: 0, balance: existingBalance, reason: "customer_required" };
       await c.query("SELECT pg_advisory_xact_lock(hashtext($1))", [partnerPaidCodeContactKey(order.partner_code || partner.code, order.email)]);
       if (await hasOtherPaidCodeOrder((text, values) => c.query(text, values), order.partner_code || partner.code, order.email, orderId)) return { booked: false, amount: 0, balance: existingBalance, reason: "one_time_already_paid" };
     }

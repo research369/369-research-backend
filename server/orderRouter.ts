@@ -418,8 +418,12 @@ export const orderRouter = router({
           resolvedPublicPartnerCode.partnerEmail,
         );
         const normalizedCustomerEmail = input.customer.email?.trim().toLowerCase() || "";
-        if (resolvedPublicPartnerCode.program.customerDiscountPolicy === 'first_paid_code_use'
-          || resolvedPublicPartnerCode.program.commissionPolicy === 'first_paid_code_order') {
+        // CRM attribution also accompanies manual/OTC sales without an email.
+        // It must not turn the partner's first-use policy into a sale-entry requirement.
+        // Public checkout and every identifiable contact retain the existing guard.
+        if ((resolvedPublicPartnerCode.program.customerDiscountPolicy === 'first_paid_code_use'
+          || resolvedPublicPartnerCode.program.commissionPolicy === 'first_paid_code_order')
+          && (!isAuthenticatedWawiManualSale || normalizedCustomerEmail)) {
           partnerPaidCodeContactKey(resolvedPublicPartnerCode.partnerCode, normalizedCustomerEmail);
         }
         if (publicPartnerDiscountEligible && normalizedCustomerEmail && !isRepeatCodeUseAllowed(resolvedPublicPartnerCode.program)) {
