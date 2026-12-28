@@ -285,6 +285,16 @@ test("real allowlist verifies every native metadata type and exports actual Zod 
   await reopen.validateInput({orderId:'369-11421',reason:'Synthetic correction'});
   await assert.rejects(reopen.validateInput({orderId:'369-11421',reason:'Synthetic',status:'bezahlt'}));
   await assert.rejects(reopen.validateInput({orderId:'369-11421',reason:'Synthetic',sendShippingEmail:true}));
+  const markPreview=actual.get('order.markPaidManuallyPreview')!,markPaid=actual.get('order.markPaidManually')!;
+  assert.equal(markPreview.type,'query');assert.deepEqual(markPreview.scopes,['orders.read']);
+  assert.equal(markPaid.type,'mutation');assert.deepEqual(markPaid.scopes,['orders.write']);
+  await markPaid.validateInput({orderId:'369-11421',reason:'Synthetic manual payment',requestId:REQUEST});
+  await assert.rejects(markPaid.validateInput({orderId:'369-11421',reason:'Synthetic manual payment'}));
+  await assert.rejects(markPaid.validateInput({orderId:'369-11421',reason:'no',requestId:REQUEST}));
+  await assert.rejects(markPaid.validateInput({orderId:'369-11421',reason:'Synthetic manual payment',requestId:'not-uuid'}));
+  await assert.rejects(markPaid.validateInput({orderId:'369-11421',reason:'Synthetic manual payment',requestId:REQUEST,status:'bezahlt'}));
+  await assert.rejects(markPaid.validateInput({orderId:'369-11421',reason:'Synthetic manual payment',requestId:REQUEST,sendShippingEmail:true}));
+  assert.equal(actual.has('order.updateStatus'),false);assert.equal(actual.has('order.matchBunqPayments'),false);assert.equal(actual.has('order.assignBunqPayment'),false);
   const productQrImport=actual.get("productQr.importTokens")!;
   assert.equal(productQrImport.type,"mutation");assert.deepEqual(productQrImport.scopes,["catalog.write"]);
   assert.deepEqual(productQrImport.allowedAgentIds,["c3de5af0-8240-48d7-8377-67b8b0625cc8"]);
@@ -294,6 +304,36 @@ test("real allowlist verifies every native metadata type and exports actual Zod 
   assert.throws(()=>buildExternalAgentRegistry(fake as any),/metadata mismatch/);
   const missing={_def:{procedures:{...procedures}}};delete missing._def.procedures["article.get"];
   assert.throws(()=>buildExternalAgentRegistry(missing as any),/procedure missing/);
+});
+
+test("markPaidManually HTTP contract requires orders.write, UUID requestId and a non-empty reason",async()=>{
+  const actual=await getExternalAgentRegistry();
+  const preview=actual.get("order.markPaidManuallyPreview")!, mutation=actual.get("order.markPaidManually")!;
+  const writer={...principal,scopes:["orders.write"] as ExternalAgentPrincipal["scopes"]};
+  const reader={...principal,scopes:["orders.read"] as ExternalAgentPrincipal["scopes"]};
+  let current=writer, dispatched=0;
+  const h=await harness({
+    getRegistry:async()=>new Map([[preview.procedure,preview],[mutation.procedure,mutation]]),
+    authenticateExternalAgent:async()=>current,
+    dispatch:async(operation,_principal,input)=>{dispatched++;return operation.procedure.endsWith("Preview")?{canMarkPaid:true,orderId:(input as any).orderId}:{success:true,status:"bezahlt"};},
+  });
+  try{
+    current=reader;
+    assert.equal((await h.request("/call",{method:"POST",body:call(preview.procedure,{orderId:"369-11421"})})).status,200);
+    assert.equal((await h.request("/call",{method:"POST",body:call(mutation.procedure,{orderId:"369-11421",reason:"Synthetic manual payment",requestId:REQUEST},REQUEST)})).status,403);
+    current=writer;
+    assert.equal((await h.request("/call",{method:"POST",body:call(preview.procedure,{orderId:"369-11421"})})).status,403);
+    assert.equal((await h.request("/call",{method:"POST",body:call(mutation.procedure,{orderId:"369-11421",reason:"Synthetic manual payment",requestId:REQUEST})})).status,400);
+    assert.equal((await h.request("/call",{method:"POST",body:{...call(mutation.procedure,{orderId:"369-11421",reason:"Synthetic manual payment",requestId:REQUEST}),requestId:"not-uuid"}})).status,400);
+    assert.equal((await h.request("/call",{method:"POST",body:call(mutation.procedure,{orderId:"369-11421",requestId:REQUEST},REQUEST)})).status,400);
+    assert.equal((await h.request("/call",{method:"POST",body:call(mutation.procedure,{orderId:"369-11421",reason:"no",requestId:REQUEST},REQUEST)})).status,400);
+    const ok=await h.request("/call",{method:"POST",body:call(mutation.procedure,{orderId:"369-11421",reason:"Synthetic manual payment",requestId:REQUEST},REQUEST)});
+    assert.equal(ok.status,200);assert.equal(ok.json.data.status,"bezahlt");
+    const replay=await h.request("/call",{method:"POST",body:call(mutation.procedure,{orderId:"369-11421",reason:"Synthetic manual payment",requestId:REQUEST},REQUEST)});
+    assert.equal(replay.status,200);assert.deepEqual(replay.json,ok.json);
+    assert.equal(dispatched,2);
+    assert.equal((await h.request("/call",{method:"POST",body:call("order.updateStatus",{orderId:"369-11421",status:"bezahlt"},REQUEST)})).status,404);
+  }finally{await h.close();}
 });
 
 test("DHL access diagnosis is operator-key bound, scoped, read-only and rejects JWT/cookie/query access",async()=>{

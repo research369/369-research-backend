@@ -20,6 +20,13 @@ import { ensureAccountSecuritySchema } from './accountSecuritySchema.js';
 import { ensurePermissionsSchema } from './permissionsSchema.js';
 import { ensurePartnerFinancialSchema } from './partnerFinancialSchema.js';
 import { ensureCustomerDataChangeSchema, resolveCheckoutCustomerDataChange, createCustomerDataChangeConfirmation } from './customerDataChangeService.js';
+import { randomUUID } from 'node:crypto';
+import http from 'node:http';
+import express from 'express';
+import { createExternalAgentRouter } from './externalAgentRouter.js';
+import { createExternalAgent } from './externalAgentService.js';
+import { ensureExternalAgentSchema } from './externalAgentSchema.js';
+import { markPaidManuallyAction } from './manualPaidMarkService.js';
 // ONLY dedicated reserved local PostgreSQL; no env URL, HTTP or provider keys.
 const local = 'postgresql://priority_local@127.0.0.1:56439/postgres';
 let pool:any, db:any, external=0;
@@ -1136,4 +1143,112 @@ test('exchanging a position rolls stock, lines and lot assignments back when a b
   assert.deepEqual(await editSnapshot(),before);
   assert.equal((await pool.query('SELECT remaining_qty FROM batches WHERE id=710')).rows[0].remaining_qty,10);
   assert.equal((await pool.query('SELECT count(*)::int AS n FROM order_item_batches WHERE order_id=$1',[orderId])).rows[0].n,1);
+});
+
+const MARK_REASON='Synthetic operator confirmed bank receipt';
+const markInput=(orderId:string,extra:Record<string,unknown>={})=>({orderId,reason:MARK_REASON,requestId:randomUUID(),...extra});
+test('markPaidManuallyPreview is read-only and reports only offen as eligible',async()=>{
+ await seedOrder('MARK-PREVIEW');
+ const before=await editSnapshot();
+ const open=await caller().markPaidManuallyPreview({orderId:'MARK-PREVIEW'});
+ assert.equal(open.canMarkPaid,true);assert.equal(open.blockingReason,null);assert.equal(open.status,'offen');
+ assert.equal(open.communicationInitiated,false);assert.equal(open.paymentOrRefundInitiated,false);
+ assert.deepEqual(await editSnapshot(),before);
+ for(const status of ['bezahlt','gepackt','versendet','zugestellt','abgeholt','storniert']){
+  const orderId=`MARK-PREVIEW-${status}`;await seedOrder(orderId,{status,paidAt:status==='storniert'?null:new Date()});
+  const snapshot=await editSnapshot();
+  const preview=await caller().markPaidManuallyPreview({orderId});
+  assert.equal(preview.canMarkPaid,false);assert.equal(preview.blockingReason,'ORDER_MARK_PAID_MANUALLY_STATUS_NOT_OPEN');
+  assert.deepEqual(await editSnapshot(),snapshot);
+ }
+ const nonadmin=orderRouter.createCaller({req:{headers:{}},res:{},user:{id:3,username:'synthetic-pack',role:'packing'}} as any);
+ await assert.rejects(nonadmin.markPaidManuallyPreview({orderId:'MARK-PREVIEW'}));
+ assert.equal(external,0);
+});
+test('markPaidManually moves only offen to bezahlt, sets paidAt, queues financial_status_bezahlt and records the operator reason',async()=>{
+ await seedOrder('MARK-OPEN',{kwkCode:'KWK-2'});
+ await pool.query("INSERT INTO kwk_referrals(kwk_id,order_id,commission_amount) VALUES(2,'MARK-OPEN',5); INSERT INTO kwk_ledger(kwk_id,order_id,type,amount,status) VALUES(2,'MARK-OPEN','pending_credit',5,'pending')");
+ const requestId=randomUUID();
+ const result=await caller().markPaidManually({orderId:'MARK-OPEN',reason:MARK_REASON,requestId});
+ assert.equal(result.success,true);assert.equal(result.status,'bezahlt');assert.equal(result.emailSent,false);assert.equal(result.paymentOrRefundInitiated,false);assert.equal(result.alreadyApplied,false);
+ const order=(await pool.query("SELECT status,paid_at FROM orders WHERE order_id='MARK-OPEN'")).rows[0];
+ assert.equal(order.status,'bezahlt');assert.ok(order.paid_at);
+ const task=(await pool.query("SELECT state FROM priority_order_tasks WHERE order_id='MARK-OPEN' AND task='financial_status_bezahlt'")).rows[0];
+ assert.equal(task.state,'done');
+ assert.equal((await pool.query('SELECT credit_available FROM kwk_accounts WHERE id=2')).rows[0].credit_available,'5.00');
+ const audit=(await pool.query('SELECT action,actor,reason FROM priority_order_actions WHERE order_id=$1',['MARK-OPEN'])).rows;
+ assert.equal(audit.length,1);assert.equal(audit[0].action,markPaidManuallyAction(requestId));assert.equal(audit[0].actor,'local-admin');
+ const recorded=JSON.parse(audit[0].reason);assert.equal(recorded.operatorReason,MARK_REASON);assert.equal(recorded.requestId,requestId);assert.equal(recorded.oldStatus,'offen');assert.equal(recorded.newStatus,'bezahlt');
+ const replay=await caller().markPaidManually({orderId:'MARK-OPEN',reason:MARK_REASON,requestId});
+ assert.equal(replay.alreadyApplied,true);assert.equal(replay.status,'bezahlt');
+ assert.equal((await pool.query("SELECT count(*)::int n FROM priority_order_actions WHERE order_id='MARK-OPEN'")).rows[0].n,1);
+ assert.equal((await pool.query("SELECT paid_at FROM orders WHERE order_id='MARK-OPEN'")).rows[0].paid_at.toISOString(),order.paid_at.toISOString());
+ await assert.rejects(caller().markPaidManually({orderId:'MARK-OPEN',reason:'Different synthetic justification',requestId}),(error:any)=>error.code==='CONFLICT');
+ assert.equal(external,0);
+});
+test('markPaidManually rejects every non-offen status and missing or invalid reason/requestId without writing',async()=>{
+ for(const status of ['bezahlt','gepackt','versendet','zugestellt','abgeholt','storniert']){
+  const orderId=`MARK-DENY-${status}`;await seedOrder(orderId,{status,paidAt:status==='offen'?null:new Date()});
+  const before=await editSnapshot();
+  await assert.rejects(caller().markPaidManually(markInput(orderId)),(error:any)=>error.code==='PRECONDITION_FAILED' && String(error.message).includes('ORDER_MARK_PAID_MANUALLY_STATUS_NOT_OPEN'));
+  assert.deepEqual(await editSnapshot(),before);
+ }
+ await seedOrder('MARK-INPUT');
+ const before=await editSnapshot();
+ await assert.rejects(caller().markPaidManually({orderId:'MARK-INPUT',reason:MARK_REASON} as any));
+ await assert.rejects(caller().markPaidManually({orderId:'MARK-INPUT',reason:'no',requestId:randomUUID()}));
+ await assert.rejects(caller().markPaidManually({orderId:'MARK-INPUT',reason:'   ',requestId:randomUUID()}));
+ await assert.rejects(caller().markPaidManually({orderId:'MARK-INPUT',reason:MARK_REASON,requestId:'not-a-uuid'}));
+ await assert.rejects(caller().markPaidManually({...markInput('MARK-INPUT'),status:'bezahlt'} as any));
+ const nonadmin=orderRouter.createCaller({req:{headers:{}},res:{},user:{id:3,username:'synthetic-pack',role:'packing'}} as any);
+ await assert.rejects(nonadmin.markPaidManually(markInput('MARK-INPUT')));
+ assert.deepEqual(await editSnapshot(),before);assert.equal(external,0);
+});
+test('external agent markPaidManually enforces scopes, requestId idempotency and external_agent_audit without opening updateStatus',async()=>{
+ await pool.query(`INSERT INTO users(id,username,password_hash,role) VALUES(1,'local-admin','synthetic-unusable-password','admin') ON CONFLICT (id) DO UPDATE SET username='local-admin',role='admin'`);
+ await pool.query(`SELECT setval(pg_get_serial_sequence('users','id'), GREATEST((SELECT COALESCE(MAX(id),1) FROM users),1))`);
+ await ensureExternalAgentSchema();
+ await pool.query('TRUNCATE external_agent_audit,external_agent_operations,external_agents RESTART IDENTITY');
+ const writer=await createExternalAgent({id:1,username:'local-admin',role:'admin'},{name:'Synthetic writer',scopes:['orders.write']});
+ const reader=await createExternalAgent({id:1,username:'local-admin',role:'admin'},{name:'Synthetic reader',scopes:['orders.read']});
+ await seedOrder('MARK-AGENT');
+ const app=express();app.use('/api/agents/v1',createExternalAgentRouter());
+ const server=app.listen(0,'127.0.0.1');await new Promise<void>(resolve=>server.once('listening',resolve));
+ const address=server.address();if(!address||typeof address==='string')throw Error('No local test address');
+ const request=(token:string,body:unknown)=>new Promise<{status:number;json:any}>((resolve,reject)=>{
+  const payload=JSON.stringify(body);
+  const req=http.request({host:'127.0.0.1',port:address.port,path:'/api/agents/v1/call',method:'POST',headers:{Authorization:`Bearer ${token}`,'Content-Type':'application/json','Content-Length':Buffer.byteLength(payload)}},res=>{
+   const chunks:Buffer[]=[];res.on('data',chunk=>chunks.push(chunk as Buffer));res.on('end',()=>resolve({status:res.statusCode||0,json:JSON.parse(Buffer.concat(chunks).toString('utf8'))}));
+  });
+  req.on('error',reject);req.end(payload);
+ });
+ try{
+  const preview=await request(reader.token,{procedure:'order.markPaidManuallyPreview',input:{orderId:'MARK-AGENT'}});
+  assert.equal(preview.status,200);assert.equal(preview.json.data.canMarkPaid,true);
+  const denied=await request(reader.token,{procedure:'order.markPaidManually',requestId:randomUUID(),input:markInput('MARK-AGENT')});
+  assert.equal(denied.status,403);assert.equal(denied.json.error.code,'FORBIDDEN');
+  assert.equal((await pool.query("SELECT status FROM orders WHERE order_id='MARK-AGENT'")).rows[0].status,'offen');
+  const missingOuter=await request(writer.token,{procedure:'order.markPaidManually',input:markInput('MARK-AGENT')});
+  assert.equal(missingOuter.status,400);
+  const missingReason=await request(writer.token,{procedure:'order.markPaidManually',requestId:randomUUID(),input:{orderId:'MARK-AGENT',requestId:randomUUID()}});
+  assert.equal(missingReason.status,400);
+  const invalidInner=await request(writer.token,{procedure:'order.markPaidManually',requestId:randomUUID(),input:{orderId:'MARK-AGENT',reason:MARK_REASON,requestId:'bad'}});
+  assert.equal(invalidInner.status,400);
+  const outer=randomUUID(),inner=randomUUID();
+  const body={procedure:'order.markPaidManually',requestId:outer,input:{orderId:'MARK-AGENT',reason:MARK_REASON,requestId:inner}};
+  const paid=await request(writer.token,body);assert.equal(paid.status,200);assert.equal(paid.json.data.status,'bezahlt');
+  const replay=await request(writer.token,body);assert.equal(replay.status,200);assert.deepEqual(replay.json,paid.json);
+  assert.equal((await pool.query("SELECT status FROM orders WHERE order_id='MARK-AGENT'")).rows[0].status,'bezahlt');
+  const audits=(await pool.query("SELECT event,procedure,status,request_id FROM external_agent_audit WHERE procedure='order.markPaidManually' ORDER BY id")).rows;
+  assert.ok(audits.some((row:any)=>row.event==='operation_claimed' && row.request_id===outer && row.status==='processing'));
+  assert.ok(audits.some((row:any)=>row.event==='operation_succeeded' && row.request_id===outer && row.status==='succeeded'));
+  assert.ok(audits.some((row:any)=>row.event==='request' && row.status==='rejected' && row.request_id===null));
+  const closed=await request(writer.token,{procedure:'order.updateStatus',requestId:randomUUID(),input:{orderId:'MARK-AGENT',status:'storniert'}});
+  assert.equal(closed.status,404);
+  const again=await request(writer.token,{procedure:'order.markPaidManually',requestId:randomUUID(),input:markInput('MARK-AGENT')});
+  assert.equal(again.status,412);assert.equal(again.json.error.code,'PRECONDITION_FAILED');
+ }finally{
+  server.closeAllConnections();await new Promise<void>((resolve,reject)=>server.close(error=>error?reject(error):resolve()));
+ }
+ assert.equal(external,0);
 });

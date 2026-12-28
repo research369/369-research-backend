@@ -20,6 +20,29 @@ reverses.find(([file])=>file==="server/orderRouter.ts")![1].push(
   ["        partialShipmentProgress: partialProgress.get(o.orderId),\n", ""],
   ["        await assertNoPartialShipment(tx, input.orderId);\n", ""],
 );
+// Narrow manual paid assertion is additive and must reverse out of the protected order-router baseline.
+reverses.find(([file])=>file==="server/orderRouter.ts")![1].push(
+  ["import { markPaidManually, markPaidManuallyPreview } from './manualPaidMarkService.js';\n", ""],
+  [`  // Narrow open-to-paid assertion. Preview never writes; mutation rechecks status
+  // under the canonical order lock and never opens generic updateStatus.
+  markPaidManuallyPreview: adminProcedure
+    .input(z.object({orderId:z.string().trim().min(1).max(32)}).strict())
+    .query(({input}) => withReadOnlyDatabase(async () => {
+      const db=await getDb();if(!db)throw Error('Database not available');
+      return markPaidManuallyPreview(db,input.orderId);
+    })),
+  markPaidManually: adminProcedure
+    .input(z.object({
+      orderId:z.string().trim().min(1).max(32),
+      reason:z.string().trim().min(5).max(500),
+      requestId:z.string().uuid().transform(value => value.toLowerCase()),
+    }).strict())
+    .mutation(async ({input,ctx}) => {
+      const db=await getDb();if(!db)throw Error('Database not available');
+      return markPaidManually(db,{orderId:input.orderId,reason:input.reason,requestId:input.requestId,actor:ctx.user?.username || 'Admin'});
+    }),
+`, ""],
+);
 reverses.push(["server/orderStatusService.ts", [
   ["import { assertNoPartialShipment } from './orderPartialShipmentState.js';\n", ""],
   ["  /** Internal only. The shipment service verifies every ordered unit first. */\n  completePartialShipment?: boolean;\n", ""],
