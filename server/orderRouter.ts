@@ -1,6 +1,7 @@
 import { splitRppCheckoutCodes, calculateRppWelcomeDiscount } from './rppCheckout.js';
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
 import { manualPaidReopenPreview } from './manualPaidReopenService.js';
+import { markPaidManually, markPaidManuallyPreview } from './manualPaidMarkService.js';
 import { readOrderListRows, readOrderDetailRows } from './orderReadService.js';
 import { readPersistedOrderMessageData, snapshotFromPersistedOrder } from "./orderDiscountMessageService.js";
 import { checkoutFingerprint, readCheckoutReceipt, lockCheckoutIntent, persistCheckoutReceipt, queueOrderTask, runOrderTask, resultRows, getOrderIntegrityIssues } from './priorityOrderIntegrity.js';
@@ -2375,6 +2376,24 @@ export const orderRouter = router({
       const db=await getDb();if(!db)throw Error('Database not available');
       await db.transaction(tx=>transitionOrderStatusInTransaction(tx,{orderId:input.orderId,status:'offen',actor:ctx.user?.username || 'Admin',reopenReason:input.reason,correctionOnly:true}));
       return {success:true,orderId:input.orderId,status:'offen' as const,emailSent:false,paymentOrRefundInitiated:false};
+    }),
+  // Narrow open-to-paid assertion. Preview never writes; mutation rechecks status
+  // under the canonical order lock and never opens generic updateStatus.
+  markPaidManuallyPreview: adminProcedure
+    .input(z.object({orderId:z.string().trim().min(1).max(32)}).strict())
+    .query(({input}) => withReadOnlyDatabase(async () => {
+      const db=await getDb();if(!db)throw Error('Database not available');
+      return markPaidManuallyPreview(db,input.orderId);
+    })),
+  markPaidManually: adminProcedure
+    .input(z.object({
+      orderId:z.string().trim().min(1).max(32),
+      reason:z.string().trim().min(5).max(500),
+      requestId:z.string().uuid().transform(value => value.toLowerCase()),
+    }).strict())
+    .mutation(async ({input,ctx}) => {
+      const db=await getDb();if(!db)throw Error('Database not available');
+      return markPaidManually(db,{orderId:input.orderId,reason:input.reason,requestId:input.requestId,actor:ctx.user?.username || 'Admin'});
     }),
 
   // ADMIN: Get order statistics
