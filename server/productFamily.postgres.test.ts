@@ -100,6 +100,20 @@ test("missing-family read returns null master and only existing use-case slugs w
   assert.deepEqual(await snapshot(), old);
 });
 
+test("a valid single-variant family can be created and published without changing other products", async () => {
+  const input = payload("local-single-variant");
+  input.variants = [input.variants[0]];
+  const sentinel = (await pool.query("SELECT * FROM articles WHERE id=1")).rows[0];
+  const created = await caller().createFamily(input);
+  assert.equal(created.articleIds.length, 1);
+  await pool.query("UPDATE articles SET sale_price=50, sale_price_label='Intro' WHERE id=$1", [created.masterArticleId]);
+  assert.equal((await caller().publishFamily(pub(created))).shopVisible, true);
+  assert.deepEqual((await pool.query("SELECT sale_price, sale_price_label FROM articles WHERE id=$1", [created.masterArticleId])).rows[0],
+    { sale_price: "50.00", sale_price_label: "Intro" });
+  assert.equal((await caller().getFamily({ shopProductId: input.shopProductId })).articles.length, 1);
+  assert.deepEqual((await pool.query("SELECT * FROM articles WHERE id=1")).rows[0], sentinel);
+});
+
 test("hidden creation writes linked inventory IDs, exact prices/stock, stock audit and master-only complete metadata", async () => {
   const input = payload(), old = await snapshot(), created = await caller().createFamily(input);
   assert.equal(created.success, true); assert.equal(created.shopVisible, false);
@@ -281,7 +295,7 @@ test("strict bounded input rejects invalid canonical, SEO, price, stock, purity,
     { ...input, seo: { ...input.seo, seoDescription: "x".repeat(156) } },
     { ...input, seo: { ...input.seo, canonical: "https://www.369research.eu.evil.invalid/product/local-eloralintide" } },
     { ...input, purity: "99 % Reinheit garantiert" }, { ...input, saleActive: true },
-    { ...input, variants: [input.variants[0]] },
+    { ...input, variants: [] },
     { ...input, variants: input.variants.map(v => ({ ...v, sku: "DUPLICATE" })) },
     { ...input, variants: [{ ...input.variants[0], label: "5mg" }, { ...input.variants[1], label: "5.0 mg" }] },
     { ...input, variants: [{ ...input.variants[0], price: 64.001 }, input.variants[1]] },
@@ -908,12 +922,13 @@ test("single blend create replay after a real local stock movement never restore
 });
 
 
-test("multi-family 2..10 contract and scalar metadata requirements remain unchanged alongside narrow blend", async () => {
+test("family 1..10 contract and scalar metadata requirements remain unchanged alongside narrow blend", async () => {
   const p = payload();
   assert.equal(createFamilyInput.safeParse({ ...p, merchant: { ...p.merchant, googleProductCategory: null } }).success, false);
   assert.equal(createFamilyInput.safeParse({ ...p, casNumber: null }).success, false);
   assert.equal(createFamilyInput.safeParse({ ...p, molecularWeight: null }).success, false);
-  assert.equal(createFamilyInput.safeParse({ ...p, variants: [p.variants[0]] }).success, false);
+  assert.equal(createFamilyInput.safeParse({ ...p, variants: [p.variants[0]] }).success, true);
+  assert.equal(createFamilyInput.safeParse({ ...p, variants: [] }).success, false);
   const ten = Array.from({ length: 10 }, (_, i) => ({ ...p.variants[0], label: `${i + 1} mg`, sku: `TEN-${i + 1}` }));
   assert.equal(createFamilyInput.safeParse({ ...p, variants: ten }).success, true);
   assert.equal(createFamilyInput.safeParse({ ...p, variants: [...ten, { ...ten[0], label: '11 mg', sku: 'TEN-11' }] }).success, false);
