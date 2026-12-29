@@ -65,7 +65,7 @@ const familyBaseInput = z.object({
   shopProductId: slug, name: text(160), category: text(100),
   categories: z.array(text(100)).min(1).max(20), shortDescription: text(2000),
   badge: text(100), casNumber: text(50), molecularWeight: text(50), purity: text(20), description,
-  variants: z.array(variantSchema).min(2).max(10), seo: seoSchema, merchant: merchantSchema,
+  variants: z.array(variantSchema).min(1).max(10), seo: seoSchema, merchant: merchantSchema,
   faqs: z.array(faqSchema).min(4).max(6), useCaseSlugs: z.array(slug).max(20).default([]),
   translations: z.array(translationSchema).max(10).default([]),
 }).strict();
@@ -299,7 +299,7 @@ function validateFamily(family: Awaited<ReturnType<typeof readFamilyData>>, sing
   const master = family.master;
   if (!master || !family.seo || !family.merchant || !family.validation) fail("Familie nicht gefunden", "NOT_FOUND");
   const rows = family.articles;
-  if ((singleBlend ? rows.length !== 1 : rows.length < 2 || rows.length > 10)
+  if ((singleBlend ? rows.length !== 1 : rows.length < 1 || rows.length > 10)
     || family.variants.length !== rows.length) fail("Variantenanzahl oder Lagerzuordnung ungültig");
   if (singleBlend && (!family.composition || !hasNoCommonBlendChemistry(master)
     || master.name !== "SOMATIDE (15 mg)")) fail("Single-Blend-Identität/Composition oder skalare Chemie ungültig");
@@ -316,7 +316,9 @@ function validateFamily(family: Awaited<ReturnType<typeof readFamilyData>>, sing
     if (!row || ids.has(row.id) || labels.has(amount) || row.shopProductId !== family.shopProductId
       || row.sku !== v.sku || Number(row.sellingPrice) !== v.price || row.stock !== v.stock || v.dosage !== v.label
       || !row.name.endsWith(` (${v.label})`) || row.mockupImageUrl !== v.image || v.imageUrl !== v.image
-      || v.images[0] !== v.image || row.salePrice !== null) fail("Variante stimmt nicht exakt mit ihrer Lagerzeile überein");
+      || v.images[0] !== v.image || (row.salePrice !== null &&
+        (!Number.isFinite(Number(row.salePrice)) || Number(row.salePrice) <= 0 || Number(row.salePrice) > Number(row.sellingPrice))))
+      fail("Variante stimmt nicht exakt mit ihrer Lagerzeile überein");
     ids.add(row.id); labels.add(amount);
   }
   const first = family.variants[0] as { inventoryArticleId: number };
