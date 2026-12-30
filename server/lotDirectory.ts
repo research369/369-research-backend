@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { TRPCError } from "@trpc/server";
 import { getPool } from "./db.js";
 import { ensureLotCoaSchema } from "./lotCoaSchema.js";
 import { adminProcedure } from "./trpc.js";
@@ -22,6 +23,34 @@ async function coaDatabase() {
 }
 
 export const lotDirectoryProcedures = {
+  agentBatchMeasurement: adminProcedure.input(z.object({ articleId: z.number().int().positive(), batchId: z.number().int().positive() }).strict()).query(async ({ input }) => {
+    const pool = await database();
+    const result = await pool.query(`SELECT b.id AS "batchId", b.article_id AS "articleId", b.batch_number AS "batchCode",
+      b.supplier_name AS supplier, m.mean_mg::text AS "meanMg" FROM batches b
+      LEFT JOIN product_qr_batch_measurements m ON m.batch_id=b.id WHERE b.id=$1 AND b.article_id=$2`, [input.batchId, input.articleId]);
+    if (!result.rowCount) throw new TRPCError({ code: "NOT_FOUND", message: "Artikel und Charge stimmen nicht überein." });
+    return result.rows[0];
+  }),
+  agentSaveBatchMeasurement: adminProcedure.input(z.object({ articleId: z.number().int().positive(), batchId: z.number().int().positive(),
+    expectedMeanMg: z.number().positive().nullable(), meanMg: z.number().finite().positive().max(99999999) }).strict()).mutation(async ({ input }) => {
+    const pool = await database();
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const batch = await client.query('SELECT id FROM batches WHERE id=$1 AND article_id=$2 FOR UPDATE', [input.batchId, input.articleId]);
+      if (!batch.rowCount) throw new TRPCError({ code: 'NOT_FOUND', message: 'Artikel und Charge stimmen nicht überein.' });
+      const current = await client.query('SELECT mean_mg::text AS value FROM product_qr_batch_measurements WHERE batch_id=$1 FOR UPDATE', [input.batchId]);
+      const before = current.rowCount ? Number(current.rows[0].value) : null;
+      if (before !== input.expectedMeanMg) throw new TRPCError({ code: 'CONFLICT', message: 'Chargenwert wurde zwischenzeitlich geändert.' });
+      const result = await client.query(`INSERT INTO product_qr_batch_measurements(batch_id,mean_mg) VALUES($1,$2)
+        ON CONFLICT(batch_id) DO UPDATE SET mean_mg=excluded.mean_mg, updated_at=NOW()
+        WHERE product_qr_batch_measurements.mean_mg IS NOT DISTINCT FROM $3::numeric
+        RETURNING mean_mg::text AS value`, [input.batchId, input.meanMg, input.expectedMeanMg]);
+      if (!result.rowCount) throw new TRPCError({ code: 'CONFLICT', message: 'Chargenwert wurde zwischenzeitlich geändert.' });
+      await client.query('COMMIT');
+      return { articleId: input.articleId, batchId: input.batchId, previousMeanMg: before, meanMg: result.rows[0].value };
+    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+  }),
   batchMeasurement: adminProcedure.input(z.object({ batchId: z.number().int().positive() })).query(async ({ input }) => {
     const pool = await database();
     const result = await pool.query('SELECT mean_mg::text AS value FROM product_qr_batch_measurements WHERE batch_id=$1', [input.batchId]);

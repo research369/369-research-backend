@@ -310,6 +310,15 @@ test("real allowlist verifies every native metadata type and exports actual Zod 
     assert.deepEqual(operation.scopes, scopes);
     assert.deepEqual(operation.allowedAgentIds, ["c3de5af0-8240-48d7-8377-67b8b0625cc8"]);
   }
+  const measurement = actual.get('productQr.agentBatchMeasurement')!;
+  const saveMeasurement = actual.get('productQr.agentSaveBatchMeasurement')!;
+  assert.deepEqual(measurement.scopes, ['catalog.read', 'inventory.read']);
+  assert.deepEqual(saveMeasurement.scopes, ['catalog.write', 'inventory.write']);
+  assert.deepEqual(saveMeasurement.allowedAgentIds, ['c3de5af0-8240-48d7-8377-67b8b0625cc8']);
+  await saveMeasurement.validateInput({ articleId: 1, batchId: 2, expectedMeanMg: null, meanMg: 11.5 });
+  await assert.rejects(saveMeasurement.validateInput({ articleId: 1, batchId: 2, meanMg: 11.5 }));
+  await assert.rejects(saveMeasurement.validateInput({ articleId: 1, batchId: 2, expectedMeanMg: null, meanMg: -1 }));
+  await assert.rejects(saveMeasurement.validateInput({ articleId: 1, batchId: 2, expectedMeanMg: null, meanMg: 11.5, stock: 5 }));
   const quote=actual.get("screenshotOrder.quote")!;assert.equal(quote.type,"mutation");assert.ok((quote.inputSchema.properties as any).customer);assert.ok((quote.inputSchema.properties as any).items.items.properties.form.enum.includes("plug_play"));
   const fake={_def:{procedures:{...procedures,"article.get":{_def:{type:"mutation",inputs:[]}}}}};
   assert.throws(()=>buildExternalAgentRegistry(fake as any),/metadata mismatch/);
