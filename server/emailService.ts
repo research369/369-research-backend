@@ -1,5 +1,6 @@
 import { appendOrderDiscountHtml, appendOrderDiscountText, buildOrderDiscountMessagePresentation } from "./orderDiscountMessagePresentation.js";
 import type { OrderDiscountMessageSnapshot } from "./orderDiscountMessageContract.js";
+import { isBacWaterOrderName, presentBacWaterOrderItem } from "./bacWaterOrderPresentation.js";
 /**
  * E-Mail Service – Sends order confirmation emails to customers via Resend
  * Uses Resend API (https://resend.com)
@@ -150,8 +151,8 @@ export function buildOrderConfirmationHtml(data: OrderEmailData, bankDetailsHtml
   const nextPaymentStep = bankDetailsHtml
     ? `Überweise <strong>${data.total.toFixed(2)} €</strong> auf unser Wise-Konto mit dem Verwendungszweck <strong>${escapeHtml(data.orderId)}</strong>`
     : `Nutze die gewählte Zahlungsart und gib als Verwendungszweck <strong>${escapeHtml(data.orderId)}</strong> an`;
-  const itemRows = data.items.map(item => {
-    const sku = generateSKUFromName(item.name, item.dosage || item.variant);
+  const itemRows = data.items.map(presentBacWaterOrderItem).map(item => {
+    const sku = isBacWaterOrderName(item.name) ? item.name : generateSKUFromName(item.name, item.dosage || item.variant);
     return `
     <tr>
       <td style="padding:10px 12px;border-bottom:1px solid #f3f4f6;font-size:14px;font-family:monospace;font-weight:600;">
@@ -266,8 +267,8 @@ export function buildOrderConfirmationHtml(data: OrderEmailData, bankDetailsHtml
 }
 
 export function buildEnglishOrderConfirmationHtml(data: OrderEmailData, bankDetailsHtml: string): string {
-  const itemRows = data.items.map((item) => {
-    const sku = generateSKUFromName(item.name, item.dosage || item.variant);
+  const itemRows = data.items.map(presentBacWaterOrderItem).map((item) => {
+    const sku = isBacWaterOrderName(item.name) ? item.name : generateSKUFromName(item.name, item.dosage || item.variant);
     return `<tr><td style="padding:10px 12px;border-bottom:1px solid #f3f4f6;font:600 14px monospace;">${escapeHtml(sku)}${item.variant ? ` – ${escapeHtml(item.variant)}` : ""}</td><td style="padding:10px 12px;border-bottom:1px solid #f3f4f6;text-align:center;">${item.quantity}</td><td style="padding:10px 12px;border-bottom:1px solid #f3f4f6;text-align:right;">${(item.price * item.quantity).toFixed(2)} €</td></tr>`;
   }).join("");
   const coldChain = data.items.some((item) => item.isPlugPlay || (item.isNasalSpray && !item.isNasalDiySet));
@@ -293,7 +294,7 @@ function escapeHtml(value: string): string {
 }
 
 function buildPeps4petsOrderConfirmationHtml(data: OrderEmailData, customerReference: string, bankDetailsHtml: string): string {
-  const itemRows = data.items.map((item) => `
+  const itemRows = data.items.map(presentBacWaterOrderItem).map((item) => `
     <tr><td style="padding:12px 0;border-bottom:1px solid #dce9df;color:#143d32;font-size:14px;">${escapeHtml(item.name)}${item.variant ? ` · ${escapeHtml(item.variant)}` : ""}</td><td style="padding:12px 8px;border-bottom:1px solid #dce9df;text-align:center;color:#486259;font-size:14px;">${item.quantity}×</td><td style="padding:12px 0;border-bottom:1px solid #dce9df;text-align:right;color:#143d32;font-weight:700;font-size:14px;">${(item.price * item.quantity).toFixed(2)} €</td></tr>`).join("");
 
   return `<!doctype html><html lang="de"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head><body style="margin:0;background:#f4f7f3;color:#143d32;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;"><main style="max-width:640px;margin:0 auto;padding:32px 18px;"><section style="background:#fff;border:1px solid #d9e4dc;border-radius:24px;overflow:hidden;"><header style="padding:28px 32px;background:#143d32;color:#fff;"><p style="margin:0 0 10px;font-size:11px;letter-spacing:1.5px;color:#cfe0d1;">PEPS4PETS · VETERINÄRWISSENSCHAFTLICHE FORSCHUNG</p><h1 style="margin:0;font-size:28px;line-height:1.2;">Deine Bestellung ist eingegangen.</h1></header><div style="padding:30px 32px;"><p style="margin:0 0 22px;color:#486259;line-height:1.6;">Vielen Dank für deine Bestellung, ${escapeHtml(data.customer.firstName)}.</p><div style="padding:18px 20px;border-radius:16px;background:#f1f6f1;margin-bottom:24px;"><p style="margin:0 0 8px;font-size:11px;letter-spacing:1px;color:#486259;">BESTELLREFERENZ</p><p style="margin:0;font-size:22px;font-weight:800;letter-spacing:.5px;color:#143d32;">${escapeHtml(customerReference)}</p></div><table style="width:100%;border-collapse:collapse;margin-bottom:20px;"><thead><tr><th style="padding:0 0 8px;text-align:left;font-size:11px;letter-spacing:1px;color:#789087;">ARTIKEL</th><th style="padding:0 8px 8px;text-align:center;font-size:11px;letter-spacing:1px;color:#789087;">MENGE</th><th style="padding:0 0 8px;text-align:right;font-size:11px;letter-spacing:1px;color:#789087;">PREIS</th></tr></thead><tbody>${itemRows}</tbody></table>${appendOrderDiscountHtml("", confirmationDiscount(data, "de"))}<div style="padding-top:14px;border-top:1px solid #dce9df;text-align:right;"><span style="color:#486259;font-size:14px;">Gesamtbetrag&nbsp;&nbsp;</span><strong style="font-size:22px;color:#143d32;">${data.total.toFixed(2)} €</strong></div></div><div style="padding:26px 32px;background:#edf5ee;border-top:1px solid #d9e4dc;"><h2 style="margin:0 0 10px;font-size:18px;color:#143d32;">Zahlungsdetails</h2><p style="margin:0 0 14px;color:#486259;line-height:1.55;">Zahlungsart: <strong>${escapeHtml(getPaymentMethodLabel(data.paymentMethod))}</strong></p><table style="width:100%;border-collapse:collapse;background:#fff;border:1px solid #d9e4dc;border-radius:12px;overflow:hidden;"><tbody>${bankDetailsHtml}<tr><td style="padding:10px 12px;color:#789087;font-size:13px;border-top:1px solid #d9e4dc;">Empfänger</td><td style="padding:10px 12px;color:#143d32;font-weight:700;font-size:13px;border-top:1px solid #d9e4dc;">369 Research</td></tr><tr><td style="padding:12px;color:#143d32;font-size:13px;font-weight:700;background:#dcecdf;">Verwendungszweck</td><td style="padding:12px;color:#143d32;font-size:16px;font-weight:800;background:#dcecdf;">${escapeHtml(customerReference)}</td></tr></tbody></table><p style="margin:14px 0 0;color:#486259;font-size:13px;line-height:1.55;">Bitte übernimm Gesamtbetrag und Verwendungszweck exakt. Nach erfolgreicher Zuordnung bereiten wir deine Bestellung weiter vor.</p></div><footer style="padding:20px 32px;text-align:center;color:#789087;font-size:12px;line-height:1.5;">Fragen zu deiner Bestellung? <a href="mailto:support@peps4pets.de" style="color:#143d32;font-weight:700;">support@peps4pets.de</a><br>Peps4pets · Ausschließlich für veterinärwissenschaftliche Forschungszwecke.</footer></section></main></body></html>`;
@@ -377,8 +378,8 @@ export async function sendAdminOrderNotification(data: OrderEmailData): Promise<
     return false;
   }
 
-  const itemRows = data.items.map(item => {
-    const sku = generateSKUFromName(item.name, item.dosage || item.variant);
+  const itemRows = data.items.map(presentBacWaterOrderItem).map(item => {
+    const sku = isBacWaterOrderName(item.name) ? item.name : generateSKUFromName(item.name, item.dosage || item.variant);
     return `<tr>
       <td style="padding:6px 10px;border-bottom:1px solid #f3f4f6;font-size:13px;font-family:monospace;">${sku}${item.variant ? ` – ${item.variant}` : ""}</td>
       <td style="padding:6px 10px;border-bottom:1px solid #f3f4f6;font-size:13px;text-align:center;">${item.quantity}x</td>

@@ -1,3 +1,5 @@
+import { isBacWaterOrderName, presentBacWaterOrderItem } from "./bacWaterOrderPresentation.js";
+
 /** Presentation only: never changes the archived snapshot, checkout or stock. */
 export type CheckoutFailureAlertPayload = {
   orderId: string;
@@ -72,12 +74,14 @@ export function presentCheckoutFailureItem(item: Record<string, unknown>): strin
   // Historical snapshots may only carry a zero price plus an explicit Gratis label.
   const isFreeGift = item.isFreeGift === true || (item.isFreeGift === undefined
     && item.price !== undefined && item.price !== null && item.price !== ""
-    && Number(item.price) === 0 && /\bgratis\b/i.test(variant));
+    && Number(item.price) === 0 && (/\bgratis\b/i.test(variant)
+      || (isBacWaterOrderName(name) && /\b(?:gratis|free)\b/i.test(name))));
   const kind = isFreeGift ? "Gratisposition" : "Reguläre Position (kostenpflichtig laut Checkout)";
   const price = Number(item.price);
   const priceText = item.price !== undefined && item.price !== null && item.price !== "" && Number.isFinite(price)
     ? ` · Stückpreis laut Checkout: ${money(price)}` : "";
-  return `${quantityText}× ${[name, dosage].filter(Boolean).join(" ")} · ${kind}${variant ? ` · ${variant}` : ""}${priceText}`;
+  const display = presentBacWaterOrderItem({ name, dosage, variant, isFreeGift, price });
+  return `${quantityText}× ${[display.name, display.dosage].filter(Boolean).join(" ")} · ${kind}${display.variant ? ` · ${display.variant}` : ""}${priceText}`;
 }
 
 function money(value: number): string {

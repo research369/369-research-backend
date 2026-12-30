@@ -102,3 +102,31 @@ test("englische Kommunikation erzeugt eine vollständige englische Bestellbestä
 test("eine P4P-Bestellmail ohne externe Referenz wird nicht vorbereitet", async () => {
   assert.equal(await getOrderConfirmationPresentation({ ...baseOrder, storeKey: "peps4pets" }), null);
 });
+
+for (const quantity of [1, 5, 10]) {
+  test(`Bestellbestätigung zeigt ${quantity} echte BAC-Wasser-Flaschen statt Staffelangebot`, async () => {
+    const order = { ...baseOrder, items: [{ name: "Bac Wasser 3ml", dosage: "5x 3ml – 15€", variant: "10x 3ml – 25€", price: 4, quantity }], subtotal: 4 * quantity, total: 4 * quantity + 8 };
+    const before = JSON.stringify(order);
+    for (const options of [{}, { communicationLanguage: "en" }, { storeKey: "peps4pets", externalOrderReference: "P4P-1101" }] as const) {
+      const presentation = await getOrderConfirmationPresentation({ ...order, ...options });
+      assert.ok(presentation);
+      assert.match(presentation.html, /Bac Wasser 3ml/);
+      assert.doesNotMatch(presentation.html, /10x 3ml|5x 3ml|25€|15€/);
+      assert.match(presentation.html, new RegExp(`>${quantity}(?:×)?</td>`));
+      assert.ok(presentation.html.includes(`${(4 * quantity).toFixed(2)} €`));
+      assert.ok(presentation.html.includes(`${order.total.toFixed(2)} €`));
+      assert.match(presentation.plainText, /Bac Wasser 3ml/);
+      assert.doesNotMatch(presentation.plainText, /10x 3ml|5x 3ml|25€|15€/);
+    }
+    assert.equal(JSON.stringify(order), before);
+  });
+}
+
+test("Bestellmail behält Peptidstärken und echte 10ml/GRATIS-Positionen", () => {
+  const order = { ...baseOrder, items: [...baseOrder.items, { name: "BAC Wasser 10ml (GRATIS)", variant: "10x 3ml – 25€", price: 0, quantity: 1 }] };
+  for (const html of [buildOrderConfirmationHtml(order, ""), buildEnglishOrderConfirmationHtml(order, "")]) {
+    assert.match(html, /5 mg/);
+    assert.match(html, /BAC Wasser 10ml \(GRATIS\)/);
+    assert.doesNotMatch(html, /10x 3ml|25€/);
+  }
+});

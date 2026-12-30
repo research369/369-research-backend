@@ -278,3 +278,36 @@ test('zero deductions disappear from every saved template, native send, CRM and 
   assertNoBlock(presentFollowUpContent(order, `Preserved product copy\n${old}`, 'whatsapp'));
   assert.equal(order.discount, '0.00'); assert.equal(order.total, '105.00');
 });
+
+test('BAC-Wasser: alle bestehenden DE/EN Email/WhatsApp-Positionsvorlagen nutzen echte Menge ohne Packpreislabel', async t => {
+  const originalItems = tables.get(schema.orderItems)!;
+  const originalBodies = templates.map(template => template.bodyTemplate);
+  const beforeOrder = JSON.stringify(order);
+  const beforeWrites = writes.length;
+  t.after(() => {
+    tables.set(schema.orderItems, originalItems);
+    templates.forEach((template, index) => { template.bodyTemplate = originalBodies[index]; });
+  });
+  for (const template of templates) template.bodyTemplate = 'Custom preserved {{firstName}}\n{{items}}';
+  for (const quantity of [1, 5, 10]) {
+    const rawItems = [
+      { ...item, name: 'BAC Wasser 3ml', dosage: '5x 3ml – 15€', variant: '10x 3ml – 25€', quantity, price: '4.00' },
+      { ...item, id: 2, name: 'BPC-157', dosage: '5 mg', variant: '5 mg', quantity: 1, price: '28.00' },
+      { ...item, id: 3, name: 'BAC Wasser 10ml (GRATIS)', dosage: null, variant: '10x 3ml – 25€', quantity: 1, price: '0.00' },
+    ];
+    tables.set(schema.orderItems, rawItems);
+    const beforeItems = JSON.stringify(rawItems);
+    for (const template of templates.filter(template => template.templateKey !== 'support_general')) {
+      const result = await communicationTemplateRouter.createCaller(admin).render({ templateId: template.id, orderId: order.orderId, customerId: 1 });
+      for (const body of [result.body, result.plainText, result.whatsappBody, result.htmlBody].filter(Boolean)) {
+        assert.ok(body!.includes(`${quantity}× BAC Wasser 3ml`));
+        assert.match(body!, /BPC-157 \(5 mg\)/);
+        assert.match(body!, /BAC Wasser 10ml \(GRATIS\)/);
+        assert.doesNotMatch(body!, /10x 3ml|5x 3ml|25€|15€/);
+      }
+    }
+    assert.equal(JSON.stringify(rawItems), beforeItems);
+  }
+  assert.equal(JSON.stringify(order), beforeOrder);
+  assert.equal(writes.length, beforeWrites);
+});

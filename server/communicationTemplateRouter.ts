@@ -6,6 +6,7 @@ import { router, adminProcedure } from "./trpc.js";
 import { getDb, getPool } from "./db.js";
 import { communicationTemplates, customers, orderItems, orders, shopSettings } from "../drizzle/schema.js";
 import { getReleasedBankTransferInstructions } from "./paymentInstructionsConfig.js";
+import { presentBacWaterOrderItem } from "./bacWaterOrderPresentation.js";
 
 const channelSchema = z.enum(["email", "whatsapp"]);
 const languageSchema = z.enum(["de", "en"]);
@@ -83,7 +84,7 @@ async function buildVariables(input: { customerId?: number; orderId?: string }):
   const total = order ? `${Number(order.total || 0).toFixed(2).replace(".", ",")} €` : "";
   const carrier = order?.trackingCarrier || "DHL";
   const trackingNumber = order?.trackingNumber || "";
-  const orderItemsText = items.map((item) => `• ${item.quantity}× ${item.name}${item.dosage ? ` (${item.dosage})` : ""}`).join("\n");
+  const orderItemsText = items.map(presentBacWaterOrderItem).map((item) => `• ${item.quantity}× ${item.name}${item.dosage ? ` (${item.dosage})` : ""}`).join("\n");
   const releasedPaymentInstructions = await getReleasedBankTransferInstructions();
   const paymentDetails = releasedPaymentInstructions?.accounts.map((account) => [
     account.labelDe,
