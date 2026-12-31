@@ -24,3 +24,4 @@ export EXTERNAL_AGENT_TEST_PG_PORT=55466
 ./node_modules/.bin/tsx --test server/externalAgentService.test.ts server/externalAgentService.postgres.test.ts
 # DB-free local HTTP contract tests; never initialize the live server here.
 ./node_modules/.bin/tsx --test server/externalAgentRouter.test.ts
+./node_modules/.bin/tsx --test server/agentBatchMeasurement.postgres.test.ts
