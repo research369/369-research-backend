@@ -1,3 +1,4 @@
+import {rppCheckoutProcedure,rppEligibilityProcedure,hasRppCheckoutContact} from './rppCheckoutEligibility.js';
 import {campaignDispatchNotice} from './leadCampaignDispatch.js';
 import {campaignHash} from './leadCampaignPolicy.js';
 import {COLD_CHAIN_SHIPPING_SURCHARGE,resolveLeadShippingSettings} from './shippingDefaults.js';
@@ -310,7 +311,8 @@ export const orderRouter = router({
   }),
   // Public POST preview for the new shop. It reuses the actual checkout under
   // database-enforced READ ONLY and exposes monetary/catalog data only.
-  rppCheckoutPreview: publicProcedure.input(createOrderSchema.omit({checkoutIdempotencyKey:true,orderId:true})).mutation(async({input,ctx})=>{
+  rppEligibilityPreview: rppEligibilityProcedure,
+  rppCheckoutPreview: rppCheckoutProcedure.input(createOrderSchema.omit({checkoutIdempotencyKey:true,orderId:true})).mutation(async({input,ctx})=>{
     if(input.orderSource!=='shop'||input.storeKey!=='369research')throw Error('RPP_SHOP_PREVIEW_ONLY');
     ctx.res.setHeader?.('Cache-Control','no-store');
     return withReadOnlyDatabase(async()=>{
@@ -325,7 +327,7 @@ export const orderRouter = router({
     });
   }),
   // PUBLIC: Create order from checkout (no auth required)
-  create: publicProcedure
+  create: rppCheckoutProcedure
     .input(createOrderSchema)
         .mutation(async ({ input, ctx }) => {
       // Reject foreign public-code terms before lookup, pricing or any writes.
@@ -448,6 +450,7 @@ export const orderRouter = router({
       let rppWelcomeEligible=false;
       if(rppCodes.referralCode) {
         if(input.storeKey!=='369research')throw Error('RPP_STORE_UNGUELTIG');
+        if(!hasRppCheckoutContact(input.customer))throw Error('RPP_KUNDENIDENTITAET_UNGEKLAERT');
         if(input.partnerCode?.trim()||input.partnerNumber?.trim()||hasKwkRequest||(input.creditUsed||0)>0)throw Error('RPP_CODE_NICHT_KOMBINIERBAR');
         resolvedRppReferralCode=await resolveRppReferralCode(db,rppCodes.referralCode);
         if(!resolvedRppReferralCode)throw Error('RPP_CODE_UNGUELTIG');

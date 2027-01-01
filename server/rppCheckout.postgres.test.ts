@@ -72,6 +72,29 @@ test('real checkout automatically binds the customer, stacks promo, preserves re
   // Compatibility: a fresh buyer using the old single-code input still gets 10%.
   const legacy:any=await withReadOnlyDatabase(()=>preview.create({...make('d'),customer:{...make('d').customer,email:'legacy-rpp@example.invalid',phone:'+491234567899'},rppReferralCode:null,discountCode:code}));
   assert.equal(legacy.operationsPreview.discount,30);assert.equal(legacy.operationsPreview.total,278);
+  // Eligibility is read-only, scoped to submitted contacts, never a customer lookup response.
+  const eligibilityInput={code,email:'fresh-eligibility@example.invalid',phone:'+491234567895'};
+  const snapshot=async()=>(await pool.query('SELECT (SELECT count(*) FROM orders)::text orders,(SELECT count(*) FROM customers)::text customers,(SELECT count(*) FROM stock_history)::text movements,(SELECT count(*) FROM rpp_customer_referrals)::text referrals')).rows[0];
+  const beforeEligibility=await snapshot();
+  assert.deepEqual(await caller.rppEligibilityPreview(eligibilityInput),{status:'eligible'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:''}),{status:'incomplete'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,phone:''}),{status:'incomplete'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:'test@test.de'}),{status:'incomplete'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:make('a').customer.email,phone:make('a').customer.phone}),{status:'unavailable'});
+  assert.deepEqual(await snapshot(),beforeEligibility);
+  // Synthetic ordinary prior buyer, with no RPP assignment at all.
+  const priorCustomer={...make('f').customer,email:'prior-buyer@example.invalid',phone:'+491234567894'};
+  await caller.create({...make('f'),customer:priorCustomer,discountCode:null,rppReferralCode:null});
+  const beforePriorCheck=await snapshot();
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:priorCustomer.email,phone:priorCustomer.phone}),{status:'unavailable'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:priorCustomer.email}),{status:'unavailable'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:priorCustomer.email,phone:make('a').customer.phone}),{status:'conflict'});
+  await assert.rejects(caller.rppCheckoutPreview({...make('g'),customer:priorCustomer}),e=>(e as any).code==='BAD_REQUEST'&&/RPP_NEUKUNDENRABATT_NICHT_VERFUEGBAR/.test((e as Error).message));
+  await assert.rejects(caller.rppCheckoutPreview({...make('g'),customer:{...eligibilityInput,firstName:'',lastName:'',email:'',street:'',houseNumber:'',zip:'',city:'',country:'DE'}}),e=>(e as any).code==='BAD_REQUEST'&&/RPP_KUNDENIDENTITAET_UNGEKLAERT/.test((e as Error).message));
+  assert.deepEqual(await snapshot(),beforePriorCheck);
+  await pool.query("INSERT INTO promo_codes(code,discount_type,percentage,fixed_amount,is_active,current_uses,max_uses,min_order,description) VALUES('NEWME27','percent',27,0,1,0,0,0,$1)",[JSON.stringify({leadCampaign:{id:'newyear-2027',stack:{promo:false,partner:false,kwk:false,automatic:false},usesPerCustomer:1,threshold:15000,basis:'before',regions:['de','eu','ch']}})]);
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,promotionCode:'NEWME27'}),{status:'excluded'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,promotionCode:'SYNTH15'}),{status:'eligible'});
   const exclusive={...defaultGlobalAutomaticDiscountConfig,enabled:true,percentage:10,exclusiveCampaign:true,startsAt:'2020-01-01T00:00:00.000Z',expiresAt:'2099-01-01T00:00:00.000Z'};
   await pool.query("UPDATE shop_settings SET value=$1 WHERE key='global_automatic_discount'",[JSON.stringify(exclusive)]);
   await assert.rejects(withReadOnlyDatabase(()=>preview.create({...make('e'),discountCode:null})),/exklusiv/);
