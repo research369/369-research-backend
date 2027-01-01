@@ -1,3 +1,4 @@
+import {readCampaignDispatchNotice} from './leadCampaignDispatch.js';
 import { eq } from 'drizzle-orm';
 import { orders, orderItems } from '../drizzle/schema.js';
 import { readCrmOrderContext } from './crmOrderCustomerService.js';
@@ -13,7 +14,9 @@ export async function readPersistedOrderMessageData(db: any, orderId: string) {
   const [order] = await db.select().from(orders).where(eq(orders.orderId, orderId)).limit(1) as Array<typeof orders.$inferSelect>;
   if (!order) throw new Error('Bestellung nicht gefunden');
   const items = await db.select().from(orderItems).where(eq(orderItems.orderId, orderId)).orderBy(orderItems.id) as Array<typeof orderItems.$inferSelect>;
+  const dispatchNotice=await readCampaignDispatchNotice(db,orderId);
   const orderSnapshot = {
+    ...(dispatchNotice?{dispatchNotice}:{}),
     version: 1 as const, orderId: order.orderId, orderDate: order.orderDate,
     communicationLanguage: order.communicationLanguage === 'en' ? 'en' as const : 'de' as const,
     subtotal: order.subtotal, discount: order.discount, discountCode: order.discountCode,
@@ -22,6 +25,7 @@ export async function readPersistedOrderMessageData(db: any, orderId: string) {
     items: items.map(item => ({ name: item.name, dosage: item.dosage, variant: item.variant, type: item.type, price: item.price, quantity: item.quantity, isNasalSpray: Boolean(item.isNasalSpray), isNasalDiySet: Boolean(item.isNasalDiySet), isPlugPlay: Boolean(item.isPlugPlay) })),
   };
   return { order, orderSnapshot, emailData: {
+    ...(dispatchNotice?{dispatchNotice}:{}),
     orderId, communicationLanguage: orderSnapshot.communicationLanguage,
     storeKey: order.storeKey === 'peps4pets' ? 'peps4pets' as const : '369research' as const, externalOrderReference: order.externalOrderReference,
     customer: { firstName: order.firstName, lastName: order.lastName, email: order.email, phone: order.phone, street: order.street, houseNumber: order.houseNumber, zip: order.zip, city: order.city, country: order.country, company: order.company },

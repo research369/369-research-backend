@@ -1,3 +1,4 @@
+import {campaignDispatchNotice} from './leadCampaignDispatch.js';
 import {readFileSync} from 'node:fs';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
@@ -12,7 +13,7 @@ export const campaignSchema=z.object({
 }).strict().refine(v=>Date.parse(v.end)>Date.parse(v.start),'campaign_period_invalid');
 export const CAMPAIGN_MAIL_SENDER='369 Research <noreply@mail.369research.eu>';
 export const CAMPAIGN_MAIL_REPLY_TO='support@369research.eu';
-export const LEAD_ENGINE_REVISION=createHash('sha256').update(['leadCampaignCore.ts','leadCampaignPolicy.ts','leadCampaignRuntime.ts','leadCampaignRoutes.ts','shippingDefaults.ts','orderRouter.ts','kwkCheckoutPricing.ts','globalAutomaticDiscountConfig.ts'].map(f=>readFileSync(new URL('./'+f,import.meta.url),'utf8')).join('\n')).digest('hex');
+export const LEAD_ENGINE_REVISION=createHash('sha256').update(['leadCampaignCore.ts','leadCampaignPolicy.ts','leadCampaignRuntime.ts','leadCampaignRoutes.ts','shippingDefaults.ts','orderRouter.ts','kwkCheckoutPricing.ts','globalAutomaticDiscountConfig.ts','leadCampaignDispatch.ts','orderDiscountMessageService.ts','emailService.ts'].map(f=>readFileSync(new URL('./'+f,import.meta.url),'utf8')).join('\n')).digest('hex');
 export type LeadCampaignConfig=z.infer<typeof campaignSchema>;
 export const campaignActive=(c:LeadCampaignConfig,at=Date.now())=>at>=Date.parse(c.start)&&at<Date.parse(c.end);
 function stable(v:any):any{return v===null||typeof v!=='object'?v:Array.isArray(v)?v.map(stable):Object.fromEntries(Object.keys(v).sort().map(k=>[k,stable(v[k])]))}
@@ -40,9 +41,10 @@ export function renderLeadCampaignMail(c:LeadCampaignConfig,kind:typeof template
  for(const link of [links.confirm,links.unsubscribe].filter(Boolean)) {const u=new URL(link!);if(u.origin!=='https://www.369research.eu'||!u.pathname.startsWith('/kampagne/'))throw Error('campaign_link_invalid')}
  let subject:string,text:string;
  if(kind==='confirm'){if(!links.confirm)throw Error('campaign_link_missing');subject='Bitte bestätige deine E-Mail-Adresse';text='Du hast einen Aktionscode bei 369 Research angefordert.\n\nDein Hinweis zur Code-Anforderung: '+c.consentText+'\n\n'+(links.marketingRequested?'Du hast zusätzlich folgende freiwillige E-Mail-Einwilligung ausgewählt: '+c.marketingText:'Du hast keine zusätzliche Werbeeinwilligung ausgewählt. Die Code-Anforderung funktioniert auch ohne sie.')+'\n\nBitte bestätige deine E-Mail-Adresse und diese Auswahl über diesen Link:\n\n'+links.confirm+'\n\nDer Link ist 24 Stunden gültig. Falls du die Anfrage nicht gestellt hast, brauchst du nichts zu tun.';}
- else if(kind==='code'){subject='Dein Aktionscode: '+c.code;text='Dein Aktionscode lautet '+c.code+'.\n\n'+c.percent+' % Rabatt auf alle Produkte im Shop, gültig bis einschließlich '+end+'. Versand ab '+c.dispatch+'.\n\nKostenloser Standardversand ab '+money(c.threshold)+'. Kühlversand bleibt aufpreispflichtig; es gilt der im Checkout angezeigte aktuelle Aufpreis.\n\nhttps://www.369research.eu/';}
+ else if(kind==='code'){subject='Dein Aktionscode: '+c.code;text='Dein Aktionscode lautet '+c.code+'.\n\n'+c.percent+' % Rabatt auf alle Produkte im Shop, gültig bis einschließlich '+end+'.\n\nKostenloser Standardversand ab '+money(c.threshold)+'. Kühlversand bleibt aufpreispflichtig; es gilt der im Checkout angezeigte aktuelle Aufpreis.\n\nhttps://www.369research.eu/';}
  else if(kind==='invite'){if(!c.groupUrl)throw Error('campaign_group_link_missing');subject='Komm in unsere WhatsApp-Gruppe';text='Wenn du möchtest, kannst du unserer WhatsApp-Gruppe beitreten:\n\n'+c.groupUrl+'\n\nDer Beitritt ist freiwillig.';}
  else{subject='Deine Aktion endet am '+end;text='Die Aktion '+c.name+' endet am '+end+'. Dein Code: '+c.code+'.\n\nhttps://www.369research.eu/';}
+ text+='\n\n'+campaignDispatchNotice(c.dispatch);
  text+='\n\nE-Mail-Einstellungen / Abmelden: '+links.unsubscribe+'\n\n369 Research · Nur für Forschungszwecke.';
  const escape=(v:string)=>v.replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]!));
  const linked=text.split(/(https:\/\/[^\s]+)/g).map(part=>{

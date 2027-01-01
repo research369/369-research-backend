@@ -1,3 +1,4 @@
+import {campaignDispatchNotice} from './leadCampaignDispatch.js';
 import {campaignHash} from './leadCampaignPolicy.js';
 import {COLD_CHAIN_SHIPPING_SURCHARGE,resolveLeadShippingSettings} from './shippingDefaults.js';
 import {activeLeadCampaignPricing} from './leadCampaignRuntime.js';
@@ -317,7 +318,7 @@ export const orderRouter = router({
       const p=result?.operationsPreview;
       if(!p)throw Error('RPP_PREVIEW_UNAVAILABLE');
       const cents=(value:number)=>{const n=Math.round(value*100);if(!Number.isFinite(value)||value<0||!Number.isSafeInteger(n))throw Error('RPP_PREVIEW_UNAVAILABLE');return n;};
-      return {v:1 as const,currency:'EUR' as const,subtotalCents:cents(p.subtotal),discountCents:cents(p.discount),shippingCents:cents(p.shipping),totalCents:cents(p.total),
+      return {v:1 as const,currency:'EUR' as const,...(p.dispatchNotice?{dispatchNotice:p.dispatchNotice}:{}),subtotalCents:cents(p.subtotal),discountCents:cents(p.discount),shippingCents:cents(p.shipping),totalCents:cents(p.total),
         rppWelcomeApplied:p.discountBreakdown.some((line:any)=>line.source==='rpp_referral'&&line.amount>0),
         discountBreakdown:p.discountBreakdown.map((line:any)=>({source:line.source,label:line.label,amountCents:cents(line.amount),...(line.percentage!==undefined?{percentage:line.percentage}:{}),...(line.code?{code:line.code}:{})})),
         items:p.items.map((line:any)=>({reference:line.shopProductId,name:line.name,quantity:line.quantity,unitPriceCents:cents(line.price)}))};
@@ -1131,7 +1132,7 @@ export const orderRouter = router({
             appliedCustomerDiscount: authoritativePartnerDiscount,
           };
         }
-        return {operationsPreview:{partnerCustomerCheck,subtotal:input.subtotal,shipping:input.shipping,discount:input.discount,total:input.total,discountBreakdown,items:input.items.map(i=>({shopProductId:i.shopProductId,name:i.name,dosage:i.dosage,quantity:i.quantity,price:i.price})),addressChecked:true,addressValidation:await validateGermanAddress(input.customer)}};
+        return {operationsPreview:{...(leadCampaignPricing?{dispatchNotice:campaignDispatchNotice(leadCampaignPricing.config.dispatch)}:{}),partnerCustomerCheck,subtotal:input.subtotal,shipping:input.shipping,discount:input.discount,total:input.total,discountBreakdown,items:input.items.map(i=>({shopProductId:i.shopProductId,name:i.name,dosage:i.dosage,quantity:i.quantity,price:i.price})),addressChecked:true,addressValidation:await validateGermanAddress(input.customer)}};
       }
       const addressValidation = await validateGermanAddress(input.customer);
       const addressWarningNeedsConfirmation = addressValidation.applicable
@@ -2143,6 +2144,9 @@ export const orderRouter = router({
         );
       }
 
+      if(leadCampaignPricing&&!isAuthenticatedWawiManualSale){
+        await tx.execute(sql`INSERT INTO lead_campaign_order_notices(order_id,campaign_id,notice) VALUES(${orderId},${leadCampaignPricing.config.id},${campaignDispatchNotice(leadCampaignPricing.config.dispatch)}) ON CONFLICT(order_id) DO NOTHING`);
+      }
       // Materialize final written rows inside the original transaction, after all writes.
       const persistedMessage = await readPersistedOrderMessageData(tx, orderId);
       persistedConfirmationData = persistedMessage.emailData;

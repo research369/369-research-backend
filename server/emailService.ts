@@ -20,6 +20,7 @@ const RESEND_API_URL = "https://api.resend.com/emails";
 const CUSTOMER_EMAIL_BCC = "369rebackup@gmail.com";
 
 export interface OrderEmailData {
+  dispatchNotice?: string;
   orderId: string;
   /** Explicit DE/EN preference saved with the concrete order. */
   communicationLanguage?: "de" | "en";
@@ -319,7 +320,7 @@ export async function getOrderConfirmationPresentation(data: OrderEmailData): Pr
   const customerReference = isPeps4petsOrder ? data.externalOrderReference : data.orderId;
   if (isPeps4petsOrder && !customerReference) return null;
 
-  return isPeps4petsOrder
+  const presentation = isPeps4petsOrder
     ? {
         subject: `Bestellbestätigung ${customerReference} – Peps4pets`,
         html: buildPeps4petsOrderConfirmationHtml(data, customerReference!, bankDetailsHtml),
@@ -335,6 +336,12 @@ export async function getOrderConfirmationPresentation(data: OrderEmailData): Pr
           : buildOrderConfirmationHtml(data, bankDetailsHtml),
         plainText: nativeMessagePlainText(language === "en" ? buildEnglishOrderConfirmationHtml(data, bankDetailsHtml) : buildOrderConfirmationHtml(data, bankDetailsHtml)),
       };
+  if(!isPeps4petsOrder&&data.dispatchNotice){
+    const notice=escapeHtml(data.dispatchNotice.slice(0,200));
+    presentation.html=presentation.html.replace(/(<body\b[^>]*>)/i,'$1<div style="padding:16px;text-align:center;background:#fff3cd;color:#493700;font-size:18px;font-weight:bold">'+notice+'</div>');
+    presentation.plainText=nativeMessagePlainText(presentation.html);
+  }
+  return presentation;
 }
 
 export async function sendOrderConfirmationEmail(data: OrderEmailData): Promise<boolean> {
