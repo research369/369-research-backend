@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {Pool} from 'pg';
 import {LeadCampaignService,openCampaignPayload} from './leadCampaignCore.js';
-import {leadCampaignRules,assertLeadCampaignCombination,campaignShipping,renderLeadCampaignMail} from './leadCampaignPolicy.js';
+import {campaignMailHash,leadCampaignRules,assertLeadCampaignCombination,campaignShipping,renderLeadCampaignMail} from './leadCampaignPolicy.js';
 const socket=process.env.LEAD_CAMPAIGN_TEST_PG_SOCKET;
 if(socket&&!/^\/tmp\/369-lead-campaign\.[A-Za-z0-9]+\/socket$/.test(socket))throw Error('isolated_fixture_required');
 const run=socket?test:test.skip;
@@ -65,6 +65,37 @@ run('isolated PostgreSQL: campaign approvals, DOI, delivery, cancellation and ow
   });
   await t.test('central shipping approval changes the shared price without publishing the draft',async()=>{
    const p=await s.prepareShipping(actor,config.id,1250);await s.execute(actor,{previewId:p.previewId,confirmation:p.confirmation});assert.equal((await s.shipping()).cold,1250);assert.equal((await s.live())!.config.percent,27);
+  });
+  await t.test('versioned mail approval keeps live banner/code continuous, refreshes pending copy without sending or token change',async()=>{
+   const approvedConfig=(await s.live())!.config,hash=(await s.banner()).campaign!.configHash;
+   await pool.query('UPDATE lead_campaigns SET mail_approved_hash=$2 WHERE id=$1',[config.id,campaignMailHash(approvedConfig,'v1')]);
+   assert.ok((await s.banner()).campaign);assert.equal((await s.pricing()).bannerEnabled,true);
+   const email='legacy-cutoff-pending@example.test';await s.signup({...signup,email,configHash:hash});
+   const find=async()=>(await pool.query("SELECT o.*,r.expires_at FROM lead_campaign_outbox o JOIN lead_campaign_registrations r ON r.id=o.registration_id JOIN lead_campaign_contacts c ON c.id=r.contact_id WHERE c.email=$1 AND o.kind='confirm'",[email])).rows[0];
+   const old=await find(),oldPayload=openCampaignPayload(old.payload_sealed,secret);assert.match(oldPayload.text,/Der Link ist 24 Stunden gültig/);
+   const before=sent,preview=await s.prepare(actor,config.id,'mail');assert.equal(preview.package.mailTemplateVersion,'v2');assert.equal(preview.package.mailHash,campaignMailHash(approvedConfig));assert.ok(preview.package.confirmationWithMarketing.text.includes('spätestens jedoch vor dem 07.01.2027 um 00:00 Uhr'));
+   // A previous-format approval cannot silently approve the new template.
+   const stale=await s.prepare(actor,config.id,'mail');await pool.query("UPDATE lead_campaign_approvals SET package=package-'mailHash' WHERE id=$1",[stale.previewId]);await assert.rejects(s.execute(actor,{previewId:stale.previewId,confirmation:stale.confirmation}),/approval_stale/);
+   assert.ok((await s.banner()).campaign);await s.execute(actor,{previewId:preview.previewId,confirmation:preview.confirmation});assert.equal(sent,before);
+   assert.equal((await s.pricing()).bannerEnabled,true);assert.equal((await s.banner()).campaign!.configHash,hash);assert.equal((await s.live())!.config.code,'NEWME27');
+   const next=await find(),payload=openCampaignPayload(next.payload_sealed,secret);assert.equal(next.id,old.id);assert.equal(+new Date(next.expires_at),+new Date(old.expires_at));assert.equal(payload.to,oldPayload.to);assert.equal(payload.text.match(/https:\/\/www\.369research\.eu\/kampagne\/bestaetigen\?token=\S+/)[0],oldPayload.text.match(/https:\/\/www\.369research\.eu\/kampagne\/bestaetigen\?token=\S+/)[0]);assert.match(payload.text,/spätestens jedoch vor dem 07.01.2027 um 00:00 Uhr/);assert.doesNotMatch(payload.text,/Der Link ist 24 Stunden gültig/);
+   assert.equal(next.state,'pending');await s.execute(actor,{previewId:preview.previewId,confirmation:preview.confirmation});assert.equal(sent,before);
+   await s.signup({...signup,email:'new-cutoff-copy@example.test',configHash:hash});const newest=(await pool.query("SELECT o.payload_sealed FROM lead_campaign_outbox o JOIN lead_campaign_registrations r ON r.id=o.registration_id JOIN lead_campaign_contacts c ON c.id=r.contact_id WHERE c.email='new-cutoff-copy@example.test'")).rows[0];assert.match(openCampaignPayload(newest.payload_sealed,secret).text,/spätestens jedoch vor dem/);
+  });
+  await t.test('v2 last-day confirmation, pending jobs and exclusive cutoff preserve original expiry rules',async()=>{
+   const beforeAt=at,beforeSent=sent;at=Date.parse('2027-01-06T22:00:00Z');
+   try{
+    const hash=(await s.banner()).campaign!.configHash;
+    const request=async(email:string)=>{await s.signup({...signup,email,configHash:hash});const row=(await pool.query("SELECT o.id,o.payload_sealed,r.id reg_id,r.expires_at FROM lead_campaign_outbox o JOIN lead_campaign_registrations r ON r.id=o.registration_id JOIN lead_campaign_contacts c ON c.id=r.contact_id WHERE c.email=$1 AND o.kind='confirm'",[email])).rows[0];const payload=openCampaignPayload(row.payload_sealed,secret);assert.match(payload.text,/spätestens jedoch vor dem 07.01.2027 um 00:00 Uhr/);assert.equal(+new Date(row.expires_at),at+86400000);return {...row,token:new URL(payload.text.split(String.fromCharCode(10)).find((line:string)=>line.startsWith('https://www.369research.eu/kampagne/bestaetigen?token='))!).searchParams.get('token')!}};
+    const early=await request('cutoff-early-v2@example.test'),late=await request('cutoff-late-v2@example.test'),pending=await request('cutoff-pending-v2@example.test');
+    at=Date.parse(config.end)-1;assert.equal((await s.confirm(early.token)).confirmed,true);
+    const reminder=await s.prepareFollowup(actor,{id:config.id,template:'reminder'});const reminders=await s.execute(actor,{previewId:reminder.previewId,confirmation:reminder.confirmation});assert.ok(reminders.jobIds.length);
+    for(const delta of [0,1]){at=Date.parse(config.end)+delta;assert.ok(+new Date(late.expires_at)>at);await assert.rejects(s.confirm(late.token),/campaign_unavailable/);assert.equal((await s.banner()).campaign,null);assert.equal((await s.pricing()).campaign,null)}
+    assert.equal((await pool.query('SELECT confirmed_at FROM lead_campaign_registrations WHERE id=$1',[late.reg_id])).rows[0].confirmed_at,null);
+    const code=(await pool.query("SELECT id FROM lead_campaign_outbox WHERE registration_id=$1 AND kind='code'",[early.reg_id])).rows[0];
+    for(const id of [pending.id,code.id,...reminders.jobIds]){assert.equal((await s.dispatchOne(id)).state,'idle');assert.equal((await pool.query('SELECT state FROM lead_campaign_outbox WHERE id=$1',[id])).rows[0].state,'held')}
+    assert.equal(sent,beforeSent);await assert.rejects(s.signup({...signup,email:'after-cutoff-v2@example.test',configHash:hash}),/campaign_unavailable/);
+   }finally{at=beforeAt}
   });
   await t.test('pause holds delivery and removes banner/coupon',async()=>{await s.pause(actor,config.id);assert.equal((await s.banner()).campaign,null);assert.equal((await pool.query('SELECT is_active FROM promo_codes')).rows[0].is_active,0);await assert.rejects(s.signup({...signup,email:'other@example.test'}),/unavailable/)});
  }finally{await pool.end()}
