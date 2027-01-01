@@ -1,3 +1,5 @@
+import {COLD_CHAIN_SHIPPING_SURCHARGE,STANDARD_SHIPPING_CENTS} from './shippingDefaults.js';
+export {COLD_CHAIN_SHIPPING_SURCHARGE} from './shippingDefaults.js';
 import { KWK_DISCOUNT_PERCENT } from "./kwkService.js";
 import { NASAL_DIY_SET_SURCHARGE } from "./nasalDiySetConfig.js";
 
@@ -152,7 +154,7 @@ export type ShippingCheckoutItem = {
   isNasalDiySet?: boolean;
 };
 
-export const COLD_CHAIN_SHIPPING_SURCHARGE = 7;
+
 
 /**
  * Kühlversand ist für Plug&Play und fertig gemischte Nasensprays verpflichtend.
@@ -182,7 +184,7 @@ export function calculateAuthoritativeShipping(input: {
   const region = resolveShippingRegion(input.country);
   const { freeShipping } = parsePromoMetadata(input.promoDescription);
   const waiveBase = input.freeBaseShipping === true || freeShipping.some((entry) => entry.toLowerCase() === region);
-  const base = waiveBase ? 0 : region === "de" ? 8 : region === "ch" ? 18 : 15;
+  const base = waiveBase ? 0 : STANDARD_SHIPPING_CENTS[region]/100;
   const hasColdChainService = input.coldChainRequested === true || input.items.some(requiresColdChainShipping);
   const configuredCold = input.coldShippingSurcharge;
   const cold = typeof configuredCold === "number" && Number.isFinite(configuredCold) && configuredCold >= 0

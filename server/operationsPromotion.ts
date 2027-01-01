@@ -1,3 +1,4 @@
+import {STANDARD_SHIPPING_CENTS} from './shippingDefaults.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { Pool } from 'pg';
@@ -31,12 +32,19 @@ export async function promotionExecute(pool: Pool, a: OpsActor, body: unknown) {
         }
         if (!p.fresh)
             throw Error('preview_stale');
+        if(process.env.OPS_CAMPAIGNS_ENABLED==='true')await c.query("SELECT pg_advisory_xact_lock(hashtext('lead-shipping-policy'))");
         await c.query("SELECT pg_advisory_xact_lock(hashtext('global_automatic_discount'))");
         const { rows } = await c.query("SELECT value FROM shop_settings WHERE key='global_automatic_discount' FOR UPDATE");
         if (orderHash(parseGlobalAutomaticDiscountConfig(rows[0]?.value)) !== p.expected_hash)
             throw Error('preview_stale');
         await c.query("INSERT INTO ops_console_receipts(id,preview_id,actor_id,target_id,state) VALUES($1,$2,$3,0,'executing')", [p.idempotency_key, p.id, a.id]);
         await c.query("INSERT INTO shop_settings(key,value) VALUES('global_automatic_discount',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()", [JSON.stringify(p.planned_mutation)]);
+        if(process.env.OPS_CAMPAIGNS_ENABLED==='true'&&p.planned_mutation.coldShippingSurcharge!=null){
+            if(p.planned_mutation.coldShippingSurcharge<=0)throw Error('cold_shipping_must_be_positive');
+            const old=(await c.query("SELECT value FROM shop_settings WHERE key='lead_shipping_policy'")).rows[0]?.value;
+            const central=old?typeof old==='string'?JSON.parse(old):old:{standard:{...STANDARD_SHIPPING_CENTS}};
+            await c.query("INSERT INTO shop_settings(key,value) VALUES('lead_shipping_policy',$1) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()",[JSON.stringify({...central,cold:Math.round(p.planned_mutation.coldShippingSurcharge*100)})]);
+        }
         const result = { config: p.planned_mutation, active: getActiveGlobalAutomaticDiscount(p.planned_mutation), serverTime: new Date().toISOString() };
         await c.query("UPDATE ops_console_receipts SET state='completed',result=$2,completed_at=now() WHERE id=$1", [p.idempotency_key, result]);
         await c.query("UPDATE ops_console_previews SET status='completed',confirmed_at=now() WHERE id=$1", [p.id]);
