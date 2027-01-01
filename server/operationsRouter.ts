@@ -1,3 +1,4 @@
+import {leadCampaignOperation} from './leadCampaignRoutes.js';
 import {runPartnerAudit} from "./partnerAudit.js";
 import {operationsDetail} from './operationsDetails.js';
 import { simulateCheckout } from './operationsSimulation.js';
@@ -152,4 +153,5 @@ for (const [path, handler] of [['preview', previewStock], ['confirm', confirmSto
         }
     });
 }
+operationsRouter.post('/campaign/:action',async(req,res)=>{try{res.json(await leadCampaignOperation(req.params.action,req.body,res.locals.opsActor));}catch(e){res.status(409).json({code:e instanceof Error&&/^[a-z_]+$/.test(e.message)?e.message:'campaign_action_rejected'});}});
 operationsRouter.use((_req, res) => res.status(404).json({ code: 'operation_not_enabled' }));

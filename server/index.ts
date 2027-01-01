@@ -1,3 +1,5 @@
+import {leadCampaignPublicRouter} from './leadCampaignRoutes.js';
+import {initialiseLeadCampaigns,startLeadCampaignWorker} from './leadCampaignRuntime.js';
 import {ensurePriorityOrderIntegritySchema,isPriorityOrderIntegrityReady} from './priorityOrderIntegrity.js';
 import { ensureAccountSecuritySchema, isAccountSecuritySchemaReady } from "./accountSecuritySchema.js";
 import { applyManuelPartnerBenefitBlock } from './partnerBenefitBlockMigration.js';
@@ -214,6 +216,7 @@ app.use("/api/jarvy-read", jarvyReadRouter);
 app.use('/api/guardian', guardianInventoryRouter);
 app.use('/api/pepgpt-read', pepgptOffersRouter);
 app.use('/api/operations', operationsRouter);
+app.use('/api/lead-campaigns', leadCampaignPublicRouter);
 app.use('/api/agents/v1', externalAgentRouter);
 app.use("/api/jarvy-orders", jarvyOrderRouter);
 app.use('/api/rpp-read', rppReadRouter);
@@ -1423,6 +1426,8 @@ async function start() {
   // Owner-authorized block of exactly Manuel's partner features; no role grant,
   // financial adjustment, historical order rewrite or notification is performed.
   await applyManuelPartnerBenefitBlock();
+  // Disabled by default; enabled releases initialise before readiness to avoid stale campaign pricing.
+  await initialiseLeadCampaigns();
 }
 
 const server = app.listen(port, "0.0.0.0", () => {
@@ -1436,6 +1441,7 @@ server.on("error", (err) => {
 
 start().then(() => {
   startupState = "ready";
+  startLeadCampaignWorker();
   console.log(`[Server] 369 Research Backend ready after ${Date.now() - startupStartedAt}ms`);
   // The email archive scheduler is permanently disabled in backupService, so
   // this remains a safe no-op while preserving the platform-snapshot policy.

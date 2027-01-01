@@ -1,3 +1,7 @@
+import {campaignHash} from './leadCampaignPolicy.js';
+import {COLD_CHAIN_SHIPPING_SURCHARGE,resolveLeadShippingSettings} from './shippingDefaults.js';
+import {activeLeadCampaignPricing} from './leadCampaignRuntime.js';
+import {leadCampaignRules,assertLeadCampaignCombination,campaignShipping,campaignSchema,campaignActive} from './leadCampaignPolicy.js';
 import { splitRppCheckoutCodes, calculateRppWelcomeDiscount } from './rppCheckout.js';
 import { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';
 import { manualPaidReopenPreview } from './manualPaidReopenService.js';
@@ -375,6 +379,7 @@ export const orderRouter = router({
         || requestedKwkCredit > 0
         || (input.kwkDiscount || 0) > 0;
       const configuredGlobalDiscount = await getActiveGlobalAutomaticDiscountFromDb();
+      const leadCampaignPricing = input.storeKey==='369research' ? await activeLeadCampaignPricing() : null;
       const strictExclusiveCampaign = isStrictExclusiveCampaign(configuredGlobalDiscount);
       // Guard before any code validation, wallet redemption, customer/order/stock write.
       // The active campaign wins: a stale code cannot disable it to obtain another benefit.
@@ -502,6 +507,15 @@ export const orderRouter = router({
       }
       if (authenticatedPartner && input.partnerNumber && input.partnerNumber !== authenticatedPartner.partnerNumber) {
         throw new Error("PARTNER_GUTHABEN_PARTNER_MISMATCH");
+      }
+
+      const leadRules=leadCampaignRules(resolvedPromoCode?.description);
+      if(leadRules&&(!leadCampaignPricing||leadCampaignPricing.config.id!==leadRules.id||leadCampaignPricing.config.code!==normalizedPromotionCode))throw Error('KAMPAGNENCODE_NICHT_VERFUEGBAR');
+      assertLeadCampaignCombination(leadRules,{partner:Boolean(resolvedPublicPartnerCode||authenticatedPartner||resolvedRppReferralCode),kwk:hasKwkRequest,promotion:nonBacGifts});
+      if(leadRules?.usesPerCustomer===1){
+        const email=input.customer.email?.trim().toLowerCase();if(!email)throw Error('KAMPAGNENCODE_KONTAKT_ERFORDERLICH');
+        const used=await db.execute(sql`SELECT 1 FROM orders WHERE discount_code=${normalizedPromotionCode} AND lower(trim(email))=${email} AND status::text<>'storniert' LIMIT 1`);
+        if(used.rows.length)throw Error('KAMPAGNENCODE_BEREITS_VERWENDET');
       }
 
       let selfOrderDiscountPercent: number | null = null;
@@ -674,7 +688,7 @@ export const orderRouter = router({
         },
       );
       const activeGlobalDiscount = configuredGlobalDiscount;
-      const automaticGlobalDiscountAmount = globalBenefitResolution.globalDiscountApplies && activeGlobalDiscount
+      const automaticGlobalDiscountAmount = globalBenefitResolution.globalDiscountApplies && activeGlobalDiscount && leadRules?.stack.automatic!==false
         ? calculateAutomaticGlobalDiscount(input.subtotal, activeGlobalDiscount.percentage)
         : 0;
       // Browserwerte für Versand sind niemals maßgeblich. Jeder öffentliche
@@ -689,7 +703,7 @@ export const orderRouter = router({
           promoDescription: resolvedPromoCode?.description,
           coldChainRequested: coldShippingRequested,
           coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
-          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies,
+          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies && leadRules?.stack.automatic!==false,
         });
         input.shippingCountry = resolveShippingRegion(input.customer.country);
       } else if (resolvedPromoCode) {
@@ -707,11 +721,11 @@ export const orderRouter = router({
           promoDescription: resolvedPromoCode.description,
           coldChainRequested: coldShippingRequested,
           coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
-          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies,
+          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies && leadRules?.stack.automatic!==false,
         });
         input.shippingCountry = resolveShippingRegion(input.customer.country);
       }
-      if (globalBenefitResolution.globalFreeShippingApplies && !isAuthenticatedWawiPickup) {
+      if (globalBenefitResolution.globalFreeShippingApplies && leadRules?.stack.automatic!==false && !isAuthenticatedWawiPickup) {
         input.shipping = calculateAuthoritativeShipping({
           country: input.customer.country, items: trustedColdShippingItems,
           coldChainRequested: coldShippingRequested, freeBaseShipping: true,
@@ -926,7 +940,7 @@ export const orderRouter = router({
           items: trustedColdShippingItems,
           promoDescription: promoDefinition?.description,
           coldChainRequested: coldShippingRequested,
-          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies,
+          freeBaseShipping: globalBenefitResolution.globalFreeShippingApplies && leadRules?.stack.automatic!==false,
           coldShippingSurcharge: configuredGlobalDiscount?.coldShippingSurcharge ?? undefined,
         });
         input.shippingCountry = resolveShippingRegion(input.customer.country);
@@ -964,6 +978,15 @@ export const orderRouter = router({
         input.total = authoritativeWawiPricing.total;
       }
 
+      if(!isAuthenticatedWawiManualSale&&leadCampaignPricing){
+        const c=leadCampaignPricing.config,region=resolveShippingRegion(input.customer.country);
+        const cold=coldShippingRequested||trustedColdShippingItems.some(requiresColdChainShipping);
+        const oldCold=activeGlobalDiscount?.coldShippingSurcharge??COLD_CHAIN_SHIPPING_SURCHARGE;
+        const existingBase=Math.max(0,Math.round(input.shipping*100)-(cold?Math.round(oldCold*100):0));
+        const afterProducts=Math.max(0,Math.round((input.subtotal-input.discount+(input.creditUsed||0)+(input.kwkCreditUsed||0))*100));
+        const next=campaignShipping({id:c.id,stack:c.stack,usesPerCustomer:c.usesPerCustomer,threshold:c.threshold,basis:c.basis,regions:c.regions},Math.round(input.subtotal*100),afterProducts,region,cold,leadCampaignPricing.shipping.cold,existingBase)/100;
+        input.total=roundMoney(input.total-input.shipping+next);input.shipping=next;
+      }
       const expectedTotal = roundMoney(input.subtotal - input.discount + input.shipping);
       if ([input.subtotal, input.discount, input.shipping, input.total].some((value) => !Number.isFinite(value) || value < 0)
           || input.discount > input.subtotal + 0.02
@@ -1369,6 +1392,22 @@ export const orderRouter = router({
         await lockCheckoutIntent(tx,normalCheckoutKey);
         const receipt = await readCheckoutReceipt(tx,normalCheckoutKey,normalFingerprint!);
         if (receipt) return receipt;
+      }
+      if(leadCampaignPricing){
+        await db.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext('lead-shipping-policy'))`);
+        const row=(await db.execute(sql`SELECT published,paused FROM lead_campaigns WHERE id=${leadCampaignPricing.config.id} FOR SHARE`)).rows[0];
+        const settings=(await db.execute(sql`SELECT key,value FROM shop_settings WHERE key IN ('lead_shipping_policy','global_automatic_discount')`)).rows;
+        const map=new Map(settings.map((r:any)=>[r.key,r.value]));const currentShipping=resolveLeadShippingSettings(map.get('lead_shipping_policy'),map.get('global_automatic_discount'));
+        const currentConfig=row?.published?campaignSchema.parse(row.published):null;
+        if(!currentConfig||row.paused||!campaignActive(currentConfig)||campaignHash(currentShipping.value)!==leadCampaignPricing.shipping.revision||campaignHash(currentConfig)!==campaignHash(leadCampaignPricing.config))throw Error('KAMPAGNENPREIS_GEAENDERT');
+      }
+      if(leadRules?.usesPerCustomer===1){
+        const email=input.customer.email!.trim().toLowerCase();
+        await db.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`lead-coupon:${normalizedPromotionCode}:${email}`}))`);
+        const fresh=await db.execute(sql`SELECT id FROM promo_codes WHERE id=${resolvedPromoCodeRecord!.id} AND is_active=1 AND description=${resolvedPromoCode!.description!} AND percentage=${leadCampaignPricing!.config.percent.toFixed(2)} AND valid_until=${new Date(leadCampaignPricing!.config.end)} FOR SHARE`);
+        if(!fresh.rows.length)throw Error('KAMPAGNENCODE_GEAENDERT');
+        const used=await db.execute(sql`SELECT 1 FROM orders WHERE discount_code=${normalizedPromotionCode} AND lower(trim(email))=${email} AND status::text<>'storniert' LIMIT 1`);
+        if(used.rows.length)throw Error('KAMPAGNENCODE_BEREITS_VERWENDET');
       }
       if (ctx.screenshotOrder?.mode === 'execute') await ctx.screenshotOrder.validateInTransaction(tx);
       if(ctx.jarvyOrder?.mode==='execute') {

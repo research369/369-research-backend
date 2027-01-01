@@ -1,3 +1,4 @@
+import {STANDARD_SHIPPING_CENTS} from './shippingDefaults.js';
 import { z } from "zod";
 import { eq, sql } from "drizzle-orm";
 import { getDb } from "./db.js";
@@ -238,7 +239,12 @@ export async function getGlobalAutomaticDiscountConfig(): Promise<GlobalAutomati
   const [setting] = await db.select().from(shopSettings)
     .where(eq(shopSettings.key, GLOBAL_AUTOMATIC_DISCOUNT_CONFIG_KEY))
     .limit(1);
-  return parseGlobalAutomaticDiscountConfig(setting?.value);
+  const config=parseGlobalAutomaticDiscountConfig(setting?.value);
+  if(process.env.OPS_CAMPAIGNS_ENABLED==='true'){
+    const [central]=await db.select().from(shopSettings).where(eq(shopSettings.key,'lead_shipping_policy')).limit(1);
+    if(central?.value){const value=JSON.parse(central.value);if(!Number.isInteger(value.cold)||value.cold<=0)throw Error('cold_shipping_unavailable');config.coldShippingSurcharge=value.cold/100;}
+  }
+  return config;
 }
 
 export async function getActiveGlobalAutomaticDiscountFromDb(): Promise<ActiveGlobalAutomaticDiscount | null> {
@@ -247,9 +253,11 @@ export async function getActiveGlobalAutomaticDiscountFromDb(): Promise<ActiveGl
 
 export async function upsertGlobalAutomaticDiscountConfig(input: GlobalAutomaticDiscountConfig) {
   assertGlobalAutomaticDiscountConfigCanBeSaved(input);
+  if(process.env.OPS_CAMPAIGNS_ENABLED==='true'&&input.coldShippingSurcharge!=null&&input.coldShippingSurcharge<=0)throw Error('cold_shipping_must_be_positive');
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   return db.transaction(async (tx) => {
+    if(process.env.OPS_CAMPAIGNS_ENABLED==='true')await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('lead-shipping-policy'))`);
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('global_automatic_discount'))`);
     const value = JSON.stringify(input);
     const [existing] = await tx.select().from(shopSettings)
@@ -261,6 +269,12 @@ export async function upsertGlobalAutomaticDiscountConfig(input: GlobalAutomatic
         .where(eq(shopSettings.key, GLOBAL_AUTOMATIC_DISCOUNT_CONFIG_KEY));
     } else {
       await tx.insert(shopSettings).values({ key: GLOBAL_AUTOMATIC_DISCOUNT_CONFIG_KEY, value });
+    }
+    if(process.env.OPS_CAMPAIGNS_ENABLED==='true'&&input.coldShippingSurcharge!=null){
+      const [old]=await tx.select().from(shopSettings).where(eq(shopSettings.key,'lead_shipping_policy')).limit(1);
+      const current=old?.value?JSON.parse(old.value):{standard:{...STANDARD_SHIPPING_CENTS}};
+      const central=JSON.stringify({...current,cold:Math.round(input.coldShippingSurcharge*100)});
+      await tx.execute(sql`INSERT INTO shop_settings(key,value) VALUES('lead_shipping_policy',${central}) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value,updated_at=now()`);
     }
     return input;
   });

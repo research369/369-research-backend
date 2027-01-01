@@ -48,6 +48,14 @@ reverses.push(["server/orderStatusService.ts", [
   ["  /** Internal only. The shipment service verifies every ordered unit first. */\n  completePartialShipment?: boolean;\n", ""],
   ["  if (!input.completePartialShipment && ['offen','gepackt','versendet','storniert'].includes(input.status)) {\n    await assertNoPartialShipment(tx, input.orderId);\n  }\n", ""],
 ]]);
+// Keep every original baseline hash. Only exact, individually unique deltas
+// are reversible: the campaign feature and the already merged upstream fixes
+// 991eae97 (manual attribution) / 0d342e5 (BAC presentation). No wildcard stripping.
+const authorisedDeltas=JSON.parse(readFileSync(new URL('./widgetStatusMailAuthorizedDeltas.json',import.meta.url),'utf8')) as {feature:Record<string,Array<[string,string]>>;upstream:Record<string,Array<[string,string]>>};
+for(const [file,changes] of Object.entries(authorisedDeltas.feature))reverses.find(([path])=>path===file)![1].unshift(...changes);
+for(const [file,changes] of Object.entries(authorisedDeltas.upstream)){
+ const entry=reverses.find(([path])=>path===file);if(entry)entry[1].push(...changes);else reverses.push([file,changes]);
+}
 for(const [file,changes] of reverses) test('exact approved source normalization '+file,()=>{
  let value=readFileSync(file,'utf8');
  for(const [after,before] of changes){assert.equal(value.split(after).length-1,1,'exact one approved delta '+after);value=value.replace(after,before);}
