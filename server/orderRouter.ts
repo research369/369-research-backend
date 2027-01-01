@@ -1412,7 +1412,7 @@ export const orderRouter = router({
         if (receipt) return receipt;
       }
       if(publicBundleEvidence){
-        const definitions=await db.select().from(checkoutBundles).where(inArray(checkoutBundles.id,publicBundleEvidence.ids)).for('share');
+        const definitions=await db.select().from(checkoutBundles).where(inArray(checkoutBundles.id,publicBundleEvidence.ids)).for('update');
         const members=await db.select().from(checkoutBundleItems).where(inArray(checkoutBundleItems.bundleId,publicBundleEvidence.ids)).for('share');
         if(bundlePricingSnapshot(definitions,members)!==publicBundleEvidence.snapshot)throw Error('SHOP_BUNDLE_GEAENDERT: Bitte das Bundle im Warenkorb erneut prüfen.');
       }
