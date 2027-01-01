@@ -1,5 +1,10 @@
 import { TRPCError } from '@trpc/server';
 
+/** Pickup delivery is never a substitute for the existing home-address cold-chain policy. */
+export function assertPickupAllowsCold(customer:{deliveryType?:string},cold:boolean){
+  if(cold&&['packstation','postfiliale'].includes(customer.deliveryType||''))throw new TRPCError({code:'BAD_REQUEST',message:'DHL_ABHOLORT_KUEHLVERSAND_AUSGESCHLOSSEN: Gekühlter Versand ist nicht an Packstationen oder Postfilialen möglich. Bitte eine Hausadresse angeben.'});
+}
+
 /** Validate only DHL pickup recipients; ordinary home orders retain their existing contract. */
 export function canonicalizeOrderPickupCustomer<T extends {
   street: string; houseNumber: string; zip: string; city: string; country: string;

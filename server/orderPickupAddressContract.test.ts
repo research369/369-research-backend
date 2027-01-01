@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canonicalizeOrderPickupCustomer } from './orderPickupAddressContract.js';
+import { canonicalizeOrderPickupCustomer,assertPickupAllowsCold } from './orderPickupAddressContract.js';
 const pickup = { street: 'Packstation', houseNumber: '172', zip: '18528', city: 'Bergen auf Rügen', country: 'Deutschland', deliveryType: 'home' as const, dhlPostNumber: '1116683275' };
 test('complete legacy pickup input becomes canonical Packstation, not home', () => {
   assert.deepEqual(canonicalizeOrderPickupCustomer(pickup), { ...pickup, country: 'DE', deliveryType: 'packstation', company: undefined });
@@ -20,4 +20,14 @@ test('invalid station number, country, postcode and conflicting pickup kind are 
 test('ordinary home order and all unrelated fields remain untouched', () => {
   const c={...pickup,street:'Normalstraße',houseNumber:'3',country:'Austria',zip:'1234',dhlPostNumber:undefined};
   assert.strictEqual(canonicalizeOrderPickupCustomer(c),c);
+});
+
+test('cold shipping rejects pickup recipients while ordinary home and standard pickup remain allowed',()=>{
+ for(const deliveryType of ['packstation','postfiliale'])assert.throws(()=>assertPickupAllowsCold({deliveryType},true),/Hausadresse/);
+ assert.doesNotThrow(()=>assertPickupAllowsCold({deliveryType:'home'},true));assert.doesNotThrow(()=>assertPickupAllowsCold({deliveryType:'packstation'},false));
+});
+test('pickup number and post number use the same explicit backend boundaries',()=>{
+ for(const houseNumber of ['1','12345'])assert.equal(canonicalizeOrderPickupCustomer({...pickup,houseNumber}).houseNumber,houseNumber);
+ for(const houseNumber of ['000','00000','123456'])assert.throws(()=>canonicalizeOrderPickupCustomer({...pickup,houseNumber}));
+ assert.equal(canonicalizeOrderPickupCustomer({...pickup,dhlPostNumber:'123456789012'}).dhlPostNumber,'123456789012');
 });

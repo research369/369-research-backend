@@ -1,3 +1,4 @@
+import {canonicalizeOrderPickupCustomer} from './orderPickupAddressContract.js';
 import { orders } from "../drizzle/schema.js";
 import { getPool } from "./db.js";
 import { DhlLabelError } from "./dhlRelabelService.js";
@@ -187,6 +188,9 @@ export async function prepareDhlLabel(order: typeof orders.$inferSelect, input: 
         const streetParts = (order.street ?? "").trim().split(/\s+/);
         if (streetParts.length >= 2) pickupLocationNr = streetParts[1];
       }
+      try {
+        canonicalizeOrderPickupCustomer({street:pickupLocationLabel,houseNumber:pickupLocationNr||'',zip:consignee.postalCode,city:consignee.city,country:destinationCountry,deliveryType:isPostfiliale?'postfiliale':'packstation',dhlPostNumber});
+      } catch(error:any) { throw new DhlLabelError(422,"INVALID_INPUT",error.message); }
       consignee.addressHouse = pickupLocationNr || "";
       // name2 = Postnummer (DHL-Pflichtfeld)
       consignee.name2 = dhlPostNumber.slice(0, 20);

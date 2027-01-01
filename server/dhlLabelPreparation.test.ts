@@ -26,3 +26,15 @@ test("destination/profile and Kleinpaket pickup guard remain unchanged",async()=
  await assert.rejects(prepareDhlLabel({...order(),country:"DE",deliveryType:"packstation",dhlPostNumber:"1234567",street:"Packstation",houseNumber:"123"},{shippingProfile:"DHL_DE_ECONOMY",weightGrams:800}),/Packstation/);
  }finally{Object.assign(ENV,before);}
 });
+
+test('DE pickup preparation validates canonical fields and keeps V01PAK without requesting a label',async()=>{
+ const before={...ENV};Object.assign(ENV,{dhlBillingNumber:'00000000000000',dhlBillingNumberEu:'00000000000000'});
+ const pickup={...order(),country:'DE',zip:'10115',city:'Berlin',street:'Packstation',houseNumber:'123',deliveryType:'packstation',dhlPostNumber:'12345678'} as LabelOrder;
+ const noDatabase=async()=>{throw Error('No external/database request permitted for DE label preparation')};
+ try{
+ const p=await prepareDhlLabel(pickup,{shippingProfile:'DHL_DE_STANDARD',weightGrams:500},noDatabase as any);
+ assert.equal(p.profileKey,'DHL_DE_STANDARD');assert.equal(p.shipmentInput.productCode,'V01PAK');assert.equal(p.shipmentInput.consignee.name2,'12345678');assert.equal(p.shipmentInput.consignee.addressStreet,'Packstation');assert.equal(p.shipmentInput.consignee.addressHouse,'123');assert.equal(p.shipmentInput.consignee.postalCode,'10115');assert.equal(p.shipmentInput.consignee.city,'Berlin');
+ for(const patch of [{houseNumber:'123456'},{houseNumber:'000'},{dhlPostNumber:''}])await assert.rejects(prepareDhlLabel({...pickup,...patch},{shippingProfile:'DHL_DE_STANDARD'},noDatabase as any));
+ await assert.rejects(prepareDhlLabel({...pickup,country:'AT'},{shippingProfile:'DHL_EU'},noDatabase as any),/deutsche Lieferadresse/);
+ }finally{Object.assign(ENV,before)}
+});
