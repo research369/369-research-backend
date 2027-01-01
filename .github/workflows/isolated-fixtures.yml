@@ -15,6 +15,7 @@ jobs:
         suite:
           - test-lead-campaigns.sh
           - test-lead-checkout.sh
+          - test-bundle-checkout.sh
           - test-qr-cards.sh
           - extra:dhl-returns
           - test-account-security.sh

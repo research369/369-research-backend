@@ -1,3 +1,5 @@
+import {pricePublicBundles,bundlePricingSnapshot} from './publicBundlePricing.js';
+import {bundles as checkoutBundles,bundleItems as checkoutBundleItems} from '../drizzle/schema.js';
 import {assertPickupAllowsCold} from './orderPickupAddressContract.js';
 import {rppCheckoutProcedure,rppEligibilityProcedure,hasRppCheckoutContact} from './rppCheckoutEligibility.js';
 import {campaignDispatchNotice} from './leadCampaignDispatch.js';
@@ -629,6 +631,7 @@ export const orderRouter = router({
       // commercial term is evaluated. The authenticated manual WaWi workflow is
       // intentionally excluded because its manually entered prices have a
       // separate, server-authorized business process.
+      let publicBundleEvidence:{ids:number[];snapshot:string}|null=null;
       if (!isAuthenticatedWawiManualSale) {
         const catalog = await db.select({
           sku: articles.sku,
@@ -644,6 +647,15 @@ export const orderRouter = router({
         const repriced = repricePublicCheckoutItems(input.items, catalog);
         input.items = repriced.items;
         input.subtotal = repriced.subtotal;
+        if(input.items.some(i=>!i.isFreeGift&&i.variant?.startsWith('Bundle:'))){
+          const definitions=await db.select().from(checkoutBundles);
+          const members=await db.select().from(checkoutBundleItems);
+          const bundlePricing=pricePublicBundles(input.items,catalog,definitions,members,strictExclusiveCampaign);
+          input.items=bundlePricing.items;input.subtotal=bundlePricing.subtotal;
+          const selectedDefinitions=definitions.filter(b=>bundlePricing.bundleIds.includes(b.id));
+          const selectedMembers=members.filter(m=>bundlePricing.bundleIds.includes(m.bundleId));
+          publicBundleEvidence={ids:bundlePricing.bundleIds,snapshot:bundlePricingSnapshot(selectedDefinitions,selectedMembers)};
+        }
       }
       // The browser may show a free 3 ml BAC line for qualifying peptide vials,
       // but it must never create one for cosmetics or other non-vial products.
@@ -1398,6 +1410,11 @@ export const orderRouter = router({
         await lockCheckoutIntent(tx,normalCheckoutKey);
         const receipt = await readCheckoutReceipt(tx,normalCheckoutKey,normalFingerprint!);
         if (receipt) return receipt;
+      }
+      if(publicBundleEvidence){
+        const definitions=await db.select().from(checkoutBundles).where(inArray(checkoutBundles.id,publicBundleEvidence.ids)).for('update');
+        const members=await db.select().from(checkoutBundleItems).where(inArray(checkoutBundleItems.bundleId,publicBundleEvidence.ids)).for('share');
+        if(bundlePricingSnapshot(definitions,members)!==publicBundleEvidence.snapshot)throw Error('SHOP_BUNDLE_GEAENDERT: Bitte das Bundle im Warenkorb erneut prüfen.');
       }
       if(leadCampaignPricing){
         await db.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext('lead-shipping-policy'))`);
