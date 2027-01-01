@@ -2,6 +2,22 @@
   "feature": {
     "server/orderRouter.ts": [
       [
+        "import {pricePublicBundles,bundlePricingSnapshot} from './publicBundlePricing.js';\nimport {bundles as checkoutBundles,bundleItems as checkoutBundleItems} from '../drizzle/schema.js';\nimport {assertPickupAllowsCold} from './orderPickupAddressContract.js';\nimport {rppCheckoutProcedure,rppEligibilityProcedure,hasRppCheckoutContact} from './rppCheckoutEligibility.js';\nimport {campaignDispatchNotice} from './leadCampaignDispatch.js';\n",
+        "import {assertPickupAllowsCold} from './orderPickupAddressContract.js';\nimport {rppCheckoutProcedure,rppEligibilityProcedure,hasRppCheckoutContact} from './rppCheckoutEligibility.js';\nimport {campaignDispatchNotice} from './leadCampaignDispatch.js';\n"
+      ],
+      [
+        "      // commercial term is evaluated. The authenticated manual WaWi workflow is\n      // intentionally excluded because its manually entered prices have a\n      // separate, server-authorized business process.\n      let publicBundleEvidence:{ids:number[];snapshot:string}|null=null;\n      if (!isAuthenticatedWawiManualSale) {\n        const catalog = await db.select({\n          sku: articles.sku,\n",
+        "      // commercial term is evaluated. The authenticated manual WaWi workflow is\n      // intentionally excluded because its manually entered prices have a\n      // separate, server-authorized business process.\n      if (!isAuthenticatedWawiManualSale) {\n        const catalog = await db.select({\n          sku: articles.sku,\n"
+      ],
+      [
+        "        const repriced = repricePublicCheckoutItems(input.items, catalog);\n        input.items = repriced.items;\n        input.subtotal = repriced.subtotal;\n        if(input.items.some(i=>!i.isFreeGift&&i.variant?.startsWith('Bundle:'))){\n          const definitions=await db.select().from(checkoutBundles);\n          const members=await db.select().from(checkoutBundleItems);\n          const bundlePricing=pricePublicBundles(input.items,catalog,definitions,members,strictExclusiveCampaign);\n          input.items=bundlePricing.items;input.subtotal=bundlePricing.subtotal;\n          const selectedDefinitions=definitions.filter(b=>bundlePricing.bundleIds.includes(b.id));\n          const selectedMembers=members.filter(m=>bundlePricing.bundleIds.includes(m.bundleId));\n          publicBundleEvidence={ids:bundlePricing.bundleIds,snapshot:bundlePricingSnapshot(selectedDefinitions,selectedMembers)};\n        }\n      }\n      // The browser may show a free 3 ml BAC line for qualifying peptide vials,\n      // but it must never create one for cosmetics or other non-vial products.\n",
+        "        const repriced = repricePublicCheckoutItems(input.items, catalog);\n        input.items = repriced.items;\n        input.subtotal = repriced.subtotal;\n      }\n      // The browser may show a free 3 ml BAC line for qualifying peptide vials,\n      // but it must never create one for cosmetics or other non-vial products.\n"
+      ],
+      [
+        "        const receipt = await readCheckoutReceipt(tx,normalCheckoutKey,normalFingerprint!);\n        if (receipt) return receipt;\n      }\n      if(publicBundleEvidence){\n        const definitions=await db.select().from(checkoutBundles).where(inArray(checkoutBundles.id,publicBundleEvidence.ids)).for('share');\n        const members=await db.select().from(checkoutBundleItems).where(inArray(checkoutBundleItems.bundleId,publicBundleEvidence.ids)).for('share');\n        if(bundlePricingSnapshot(definitions,members)!==publicBundleEvidence.snapshot)throw Error('SHOP_BUNDLE_GEAENDERT: Bitte das Bundle im Warenkorb erneut prüfen.');\n      }\n      if(leadCampaignPricing){\n        await db.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext('lead-shipping-policy'))`);\n        const row=(await db.execute(sql`SELECT published,paused FROM lead_campaigns WHERE id=${leadCampaignPricing.config.id} FOR SHARE`)).rows[0];\n",
+        "        const receipt = await readCheckoutReceipt(tx,normalCheckoutKey,normalFingerprint!);\n        if (receipt) return receipt;\n      }\n      if(leadCampaignPricing){\n        await db.execute(sql`SELECT pg_advisory_xact_lock_shared(hashtext('lead-shipping-policy'))`);\n        const row=(await db.execute(sql`SELECT published,paused FROM lead_campaigns WHERE id=${leadCampaignPricing.config.id} FOR SHARE`)).rows[0];\n"
+      ],
+      [
         "import {assertPickupAllowsCold} from './orderPickupAddressContract.js';\n",
         ""
       ],
