@@ -111,7 +111,7 @@ export function createWisePaymentReview(options: {
     let blocked: string | null = null;
     if (r.action) blocked='ALREADY_RESOLVED';
     else if (r.decision==='applied') blocked='APPLIED_READ_ONLY';
-    else if (r.evidence?.source==='wise_activity') blocked='SOURCE_INVALID_FULL_REFERENCE';
+    else if (r.evidence?.source==='wise_activity') blocked='SOURCE_ACTIVITY_DETAILS_MISSING';
     else if (t.id !== Number(r.transfer_id)) blocked='TRANSFER_ID_MISMATCH';
     else if (hash(immutable(t)) !== hash(immutable(r.evidence))) blocked='EVIDENCE_CHANGED';
     else if (/evidence_changed/.test(r.review_reason ?? '')) blocked='EVIDENCE_CHANGED';

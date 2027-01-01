@@ -935,3 +935,29 @@ test('a malformed sibling cannot hide an independent credit and marks the scan i
  assert.equal((await s.reviewList()).total,1);assert.deepEqual(alerts,['review-990']);
  assert.equal((await state()).status,'offen');assert.equal(sends.length,0);
 });
+
+test('wise11516: activity evidence reports missing transfer details, not an invalid reference',async()=>{
+ const {s}=await activityFixture();await s.cycle();
+ const preview=await s.reviewPreview({transferId:990,orderId:'369-11408'});
+ assert.equal(preview.canConfirm,false);assert.equal(preview.blockingReason,'WISE_REVIEW_SOURCE_ACTIVITY_DETAILS_MISSING');
+ await assert.rejects(s.reviewDecide({transferId:990,orderId:'369-11408',action:'confirm',expectedFingerprint:preview.fingerprint,idempotencyKey:randomUUID(),reason:'Synthetic negative test'},'operator'),/WISE_REVIEW_SOURCE_ACTIVITY_DETAILS_MISSING/);
+ assert.equal((await state()).status,'offen');assert.equal(sends.length,0);assert.deepEqual(await tasks(),[]);
+});
+test('wise11516: complete exact reference can be confirmed once without calling transport',async()=>{
+ assert.equal(normalizeWiseOrderReference('369-11516'),'369-11516');
+ await order('369-11516',{total:'50.77'});const s=await activate();const t=transfer(11516,'369-11516',{targetValue:50.77,sourceValue:50.77});records=[t];await seedReview(t,'no_match');
+ const preview=await s.reviewPreview({transferId:11516,orderId:'369-11516'});assert.equal(preview.canConfirm,true);assert.equal(preview.blockingReason,null);
+ const request={transferId:11516,orderId:'369-11516',action:'confirm' as const,expectedFingerprint:preview.fingerprint,idempotencyKey:randomUUID(),reason:'Synthetic full evidence'};
+ assert.equal((await s.reviewDecide(request,'operator')).replayed,false);assert.equal((await s.reviewDecide(request,'operator')).replayed,true);
+ assert.equal((await state('369-11516')).status,'bezahlt');assert.equal((await ledger())[0].decision,'applied');assert.equal(sends.length,0);assert.equal(network,0);
+ assert.deepEqual(await tasks(),[{task:'financial_status_bezahlt',state:'pending'},{task:'payment_receipt',state:'pending'}]);
+});
+test('wise11516: dismissing an activity review for an already paid order changes no payment or mail tasks',async()=>{
+ const {s}=await activityFixture();await s.cycle();await pool.query("UPDATE orders SET status='bezahlt',paid_at=$1 WHERE order_id='369-11408'",[clock]);
+ const before=await state(),beforeTasks=await tasks(),beforeLedger=(await ledger())[0];
+ const selected=await s.reviewPreview({transferId:990,orderId:'369-11408'});assert.equal(selected.canConfirm,false);
+ const preview=await s.reviewPreview({transferId:990});const request={transferId:990,action:'reject' as const,expectedFingerprint:preview.fingerprint,idempotencyKey:randomUUID(),reason:'Synthetic: already manually paid, dismiss duplicate review only'};
+ await s.reviewDecide(request,'operator');assert.equal((await s.reviewDecide(request,'operator')).replayed,true);
+ assert.deepEqual(await state(),before);assert.deepEqual(await tasks(),beforeTasks);assert.equal(sends.length,0);assert.equal(network,0);
+ assert.equal((await ledger())[0].decision,'review');assert.deepEqual(originalLedgerSnapshot((await ledger())[0]),originalLedgerSnapshot(beforeLedger));assert.equal((await s.reviewList()).total,0);assert.equal((await s.reviewList({resolved:true})).total,1);
+});
