@@ -2,6 +2,22 @@
   "feature": {
     "server/orderRouter.ts": [
       [
+        "import {rppCheckoutProcedure,rppEligibilityProcedure,hasRppCheckoutContact} from './rppCheckoutEligibility.js';\n",
+        ""
+      ],
+      [
+        "  rppEligibilityPreview: rppEligibilityProcedure,\n  rppCheckoutPreview: rppCheckoutProcedure.input(",
+        "  rppCheckoutPreview: publicProcedure.input("
+      ],
+      [
+        "  create: rppCheckoutProcedure\n",
+        "  create: publicProcedure\n"
+      ],
+      [
+        "        if(!hasRppCheckoutContact(input.customer))throw Error('RPP_KUNDENIDENTITAET_UNGEKLAERT');\n",
+        ""
+      ],
+      [
         "import {campaignDispatchNotice} from './leadCampaignDispatch.js';\nimport {campaignHash} from './leadCampaignPolicy.js';\nimport {COLD_CHAIN_SHIPPING_SURCHARGE,resolveLeadShippingSettings} from './shippingDefaults.js';\nimport {activeLeadCampaignPricing} from './leadCampaignRuntime.js';\nimport {leadCampaignRules,assertLeadCampaignCombination,campaignShipping,campaignSchema,campaignActive} from './leadCampaignPolicy.js';\nimport { splitRppCheckoutCodes, calculateRppWelcomeDiscount } from './rppCheckout.js';\nimport { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';\nimport { manualPaidReopenPreview } from './manualPaidReopenService.js';\n",
         "import { splitRppCheckoutCodes, calculateRppWelcomeDiscount } from './rppCheckout.js';\nimport { transitionOrderStatusInTransaction, runOrderStatusFinancialTask } from './orderStatusService.js';\nimport { manualPaidReopenPreview } from './manualPaidReopenService.js';\n"
       ],
