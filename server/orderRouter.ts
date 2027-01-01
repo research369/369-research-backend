@@ -1,3 +1,4 @@
+import {assertPickupAllowsCold} from './orderPickupAddressContract.js';
 import {rppCheckoutProcedure,rppEligibilityProcedure,hasRppCheckoutContact} from './rppCheckoutEligibility.js';
 import {campaignDispatchNotice} from './leadCampaignDispatch.js';
 import {campaignHash} from './leadCampaignPolicy.js';
@@ -605,6 +606,7 @@ export const orderRouter = router({
       }
       const trustedColdShippingItems = resolveTrustedColdShippingItems(input.items, coldShippingCatalog);
       const mandatoryColdShipping = trustedColdShippingItems.some(requiresColdChainShipping);
+      assertPickupAllowsCold(input.customer,!isAuthenticatedWawiPickup&&(coldShippingRequested||mandatoryColdShipping));
       if (!isAuthenticatedWawiPickup && (coldShippingRequested || mandatoryColdShipping)) {
         const eligibility = await getColdShippingAvailability({
           country: input.customer.country, zip: input.customer.zip, city: input.customer.city,

@@ -2,6 +2,14 @@
   "feature": {
     "server/orderRouter.ts": [
       [
+        "import {assertPickupAllowsCold} from './orderPickupAddressContract.js';\n",
+        ""
+      ],
+      [
+        "      const mandatoryColdShipping = trustedColdShippingItems.some(requiresColdChainShipping);\n      assertPickupAllowsCold(input.customer,!isAuthenticatedWawiPickup&&(coldShippingRequested||mandatoryColdShipping));\n",
+        "      const mandatoryColdShipping = trustedColdShippingItems.some(requiresColdChainShipping);\n"
+      ],
+      [
         "import {rppCheckoutProcedure,rppEligibilityProcedure,hasRppCheckoutContact} from './rppCheckoutEligibility.js';\n",
         ""
       ],
