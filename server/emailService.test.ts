@@ -130,3 +130,9 @@ test("Bestellmail behält Peptidstärken und echte 10ml/GRATIS-Positionen", () =
     assert.doesNotMatch(html, /10x 3ml|25€/);
   }
 });
+
+test('campaign shipment start is prominent in DE/EN order confirmations without changing legacy/P4P orders',async()=>{
+ for(const communicationLanguage of ['de','en'] as const){const p=await getOrderConfirmationPresentation({...baseOrder,communicationLanguage,dispatchNotice:'Versand erst ab 07.01.2027.'});assert(p);assert.match(p.html,/Versand erst ab 07\.01\.2027\./);assert.match(p.plainText,/Versand erst ab 07\.01\.2027\./);}
+ const legacy=await getOrderConfirmationPresentation(baseOrder);assert(legacy);assert.doesNotMatch(legacy.html,/Versand erst ab/);
+ const other=await getOrderConfirmationPresentation({...baseOrder,storeKey:'peps4pets',externalOrderReference:'P4P-TEST',dispatchNotice:'Versand erst ab 07.01.2027.'});assert(other);assert.doesNotMatch(other.html,/Versand erst ab/);
+});

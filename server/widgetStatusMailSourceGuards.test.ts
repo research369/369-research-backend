@@ -52,7 +52,7 @@ reverses.push(["server/orderStatusService.ts", [
 // are reversible: the campaign feature and the already merged upstream fixes
 // 991eae97 (manual attribution) / 0d342e5 (BAC presentation). No wildcard stripping.
 const authorisedDeltas=JSON.parse(readFileSync(new URL('./widgetStatusMailAuthorizedDeltas.json',import.meta.url),'utf8')) as {feature:Record<string,Array<[string,string]>>;upstream:Record<string,Array<[string,string]>>};
-for(const [file,changes] of Object.entries(authorisedDeltas.feature))reverses.find(([path])=>path===file)![1].unshift(...changes);
+for(const [file,changes] of Object.entries(authorisedDeltas.feature)){const entry=reverses.find(([path])=>path===file);if(entry)entry[1].unshift(...changes);else reverses.push([file,changes]);}
 for(const [file,changes] of Object.entries(authorisedDeltas.upstream)){
  const entry=reverses.find(([path])=>path===file);if(entry)entry[1].push(...changes);else reverses.push([file,changes]);
 }
