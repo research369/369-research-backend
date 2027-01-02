@@ -1,4 +1,6 @@
 import test from 'node:test';
+import {readRppOrderSource} from './rppOrderSource.js';
+import {readRppOrderEvents} from './rppReferralService.js';
 import assert from 'node:assert/strict';
 import net from 'node:net';
 import {isolatedOperationsDatabase} from './operationsTestDatabase.js';
@@ -80,18 +82,42 @@ test('real checkout automatically binds the customer, stacks promo, preserves re
   assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:''}),{status:'incomplete'});
   assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,phone:''}),{status:'incomplete'});
   assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:'test@test.de'}),{status:'incomplete'});
-  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:make('a').customer.email,phone:make('a').customer.phone}),{status:'unavailable'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:make('a').customer.email,phone:make('a').customer.phone}),{status:'unavailable',referralStatus:'assigned'});
   assert.deepEqual(await snapshot(),beforeEligibility);
   // Synthetic ordinary prior buyer, with no RPP assignment at all.
   const priorCustomer={...make('f').customer,email:'prior-buyer@example.invalid',phone:'+491234567894'};
-  await caller.create({...make('f'),customer:priorCustomer,discountCode:null,rppReferralCode:null});
+  const oldOrder:any=await caller.create({...make('f'),customer:priorCustomer,discountCode:null,rppReferralCode:null});
   const beforePriorCheck=await snapshot();
-  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:priorCustomer.email,phone:priorCustomer.phone}),{status:'unavailable'});
-  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:priorCustomer.email}),{status:'unavailable'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:priorCustomer.email,phone:priorCustomer.phone}),{status:'unavailable',referralStatus:'existing'});
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:priorCustomer.email}),{status:'unavailable',referralStatus:'existing'});
   assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,email:priorCustomer.email,phone:make('a').customer.phone}),{status:'conflict'});
-  await assert.rejects(caller.rppCheckoutPreview({...make('g'),customer:priorCustomer}),e=>(e as any).code==='BAD_REQUEST'&&/RPP_NEUKUNDENRABATT_NICHT_VERFUEGBAR/.test((e as Error).message));
-  await assert.rejects(caller.rppCheckoutPreview({...make('g'),customer:{...eligibilityInput,firstName:'',lastName:'',email:'',street:'',houseNumber:'',zip:'',city:'',country:'DE'}}),e=>(e as any).code==='BAD_REQUEST'&&/RPP_KUNDENIDENTITAET_UNGEKLAERT/.test((e as Error).message));
+  const priorQuote=await caller.rppCheckoutPreview({...make('1'),customer:priorCustomer});
+  assert.equal(priorQuote.rppWelcomeApplied,false);assert.equal(priorQuote.discountCents,4500);assert.equal(priorQuote.totalCents,26300);
+  await assert.rejects(caller.rppCheckoutPreview({...make('1'),customer:{...eligibilityInput,firstName:'',lastName:'',email:'',street:'',houseNumber:'',zip:'',city:'',country:'DE'}}),e=>(e as any).code==='BAD_REQUEST'&&/RPP_KUNDENIDENTITAET_UNGEKLAERT/.test((e as Error).message));
   assert.deepEqual(await snapshot(),beforePriorCheck);
+  // Existing buyers keep their referral in the real create entry point without a welcome discount.
+  const referred:any=await caller.create({...make('1'),customer:priorCustomer});
+  assert.equal(referred.discount,45);
+  const referral=(await pool.query('SELECT rr.partner_contact_id::text partner,rr.first_order_id FROM rpp_customer_referrals rr JOIN orders o ON o.customer_id=rr.customer_id WHERE o.order_id=$1',[referred.orderId])).rows[0];
+  assert.equal(referral.partner,partner);assert.equal(referral.first_order_id,referred.orderId);
+  const repeatedExisting:any=await caller.create({...make('2'),customer:priorCustomer,rppReferralCode:otherCode});
+  assert.equal(repeatedExisting.discount,45);
+  assert.equal((await pool.query('SELECT rr.partner_contact_id::text partner FROM rpp_customer_referrals rr JOIN orders o ON o.customer_id=rr.customer_id WHERE o.order_id=$1',[repeatedExisting.orderId])).rows[0].partner,partner);
+  assert.equal((await caller.create({...make('1'),customer:priorCustomer}) as any).orderId,referred.orderId);
+  const source=async(orderId:string)=>readRppOrderSource(pool as any,{store_key:'369research',order_id:orderId} as any);
+  assert.equal((await source(referred.orderId) as any).order.attribution.rppPartnerContactId,partner);
+  assert.equal((await source(referred.orderId) as any).order.attribution.rppFirstOrder,true);
+  assert.equal((await source(repeatedExisting.orderId) as any).order.attribution.rppFirstOrder,false);
+  // Updating an older order after the new assignment must never retroactively attribute it.
+  await pool.query("UPDATE orders SET status='bezahlt',paid_at=NOW() WHERE order_id=ANY($1)",[[oldOrder.orderId,referred.orderId,repeatedExisting.orderId]]);
+  assert.equal((await source(oldOrder.orderId) as any).order.attribution.rppPartnerContactId,null);
+  assert.equal((await source(referred.orderId) as any).order.shippedAt,null);
+  const feed=await readRppOrderEvents(pool as any,{store_key:'369research',cursor:0,limit:100} as any);
+  assert.equal(feed.events.some(e=>e.orderId===oldOrder.orderId),false);
+  assert.equal(feed.events.some(e=>e.orderId===referred.orderId&&e.partnerContactId===partner),true);
+  assert.equal(feed.events.some(e=>e.orderId===repeatedExisting.orderId&&e.partnerContactId===partner),true);
+  assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,code:'RPP-ZZZZ-ZZZZ-ZZZZ-ZZZZ'}),{status:'unavailable'});
+
   await pool.query("INSERT INTO promo_codes(code,discount_type,percentage,fixed_amount,is_active,current_uses,max_uses,min_order,description) VALUES('NEWME27','percent',27,0,1,0,0,0,$1)",[JSON.stringify({leadCampaign:{id:'newyear-2027',stack:{promo:false,partner:false,kwk:false,automatic:false},usesPerCustomer:1,threshold:15000,basis:'before',regions:['de','eu','ch']}})]);
   assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,promotionCode:'NEWME27'}),{status:'excluded'});
   assert.deepEqual(await caller.rppEligibilityPreview({...eligibilityInput,promotionCode:'SYNTH15'}),{status:'eligible'});

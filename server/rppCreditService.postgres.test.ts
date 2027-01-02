@@ -18,7 +18,7 @@ test('isolated WaWi RPP tender uses immutable terminal receipts and existing ser
   CREATE TABLE rpp_partner_codes(partner_contact_id uuid PRIMARY KEY,active boolean NOT NULL);
   CREATE TABLE partner_benefit_blocks(partner_id integer,customer_email text,customer_phone text);
   CREATE TABLE rpp_customer_referrals(store_key text,customer_id integer,partner_contact_id uuid,referral_code_snapshot text,first_order_id text);
-  CREATE TABLE orders(order_id text PRIMARY KEY,store_key text NOT NULL,customer_id integer,email text,phone text,status text NOT NULL DEFAULT 'offen',
+  CREATE TABLE orders(id serial UNIQUE NOT NULL,order_id text PRIMARY KEY,store_key text NOT NULL,customer_id integer,email text,phone text,status text NOT NULL DEFAULT 'offen',
    paid_at timestamptz,shipped_at timestamptz,cancelled_at timestamptz,updated_at timestamptz DEFAULT clock_timestamp(),order_date timestamptz DEFAULT clock_timestamp(),
    subtotal numeric(12,2) NOT NULL DEFAULT 100,discount numeric(12,2) NOT NULL DEFAULT 10,shipping numeric(12,2) NOT NULL DEFAULT 8,total numeric(12,2) NOT NULL DEFAULT 98,
    credit_used numeric(12,2) NOT NULL DEFAULT 0,kwk_credit_used numeric(12,2) NOT NULL DEFAULT 0,
