@@ -2145,12 +2145,13 @@ export const orderRouter = router({
       if (customerId) {
         await db.update(orders).set({ customerId }).where(eq(orders.orderId, orderId));
       }
-      if (resolvedRppReferralCode && rppWelcomeEligible) {
+      if (resolvedRppReferralCode) {
         if (!customerId) throw new Error("RPP_KUNDENZUORDNUNG_FEHLT");
         await bindRppReferralInTransaction(db, {
           customerId,
           orderId,
           referral: resolvedRppReferralCode,
+          welcomeDiscountApplied: authoritativeRppDiscount > 0,
         });
       }
 

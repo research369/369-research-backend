@@ -30,7 +30,8 @@ export const rppEligibilityProcedure=publicProcedure.input(z.object({
   if(input.promotionCode){const [promo]=await db.select().from(promoCodes).where(eq(promoCodes.code,input.promotionCode.toUpperCase())).limit(1);const rules=leadCampaignRules(promo?.description);if(rules&&!rules.stack.partner)return {status:'excluded' as const};}
   const resolution=resolveCheckoutCustomerDataChange(await db.select({id:customers.id,email:customers.email,phone:customers.phone}).from(customers),{email:input.email,phone:input.phone});
   if(resolution.kind==='conflict'||resolution.kind==='no_unique_match'&&resolution.reason==='ambiguous')return {status:'conflict' as const};
-  try{return {status:(await readRppCheckoutEligibility(db,resolution.kind==='matched'?resolution.customer.id:null))==='new'?'eligible' as const:'unavailable' as const};}
-  catch(error){if(error instanceof Error&&error.message==='RPP_NEUKUNDENRABATT_NICHT_VERFUEGBAR')return {status:'unavailable' as const};throw error;}
+  const eligibility=await readRppCheckoutEligibility(db,resolution.kind==='matched'?resolution.customer.id:null);
+  // Keep the legacy status stable until every cached storefront has refreshed.
+  return eligibility==='new'?{status:'eligible' as const}:{status:'unavailable' as const,referralStatus:eligibility};
  });
 });

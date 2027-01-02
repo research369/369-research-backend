@@ -37,6 +37,7 @@ export async function readRppOrderSource(pool:Pool,claims:Claims){
    rr.first_order_id AS rpp_first_order_id
    FROM orders o
    LEFT JOIN rpp_customer_referrals rr ON rr.store_key=o.store_key AND rr.customer_id=o.customer_id
+     AND o.id >= (SELECT first_order.id FROM orders first_order WHERE first_order.order_id=rr.first_order_id AND first_order.store_key=rr.store_key)
    WHERE o.order_id=$1 AND o.store_key=$2`,[claims.order_id,claims.store_key]);
   if(read.rows.length!==1){await c.query('COMMIT');return {v:1,status:'not_found' as const};}
   const o=read.rows[0];

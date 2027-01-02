@@ -51,6 +51,7 @@ before(async () => {
   await pool.query(`
     CREATE TABLE customers(id serial PRIMARY KEY);
     CREATE TABLE orders(
+      id serial UNIQUE NOT NULL,
       order_id varchar(32) PRIMARY KEY,
       store_key text NOT NULL,
       customer_id integer REFERENCES customers(id),

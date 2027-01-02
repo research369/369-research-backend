@@ -157,14 +157,14 @@ export async function resolveRppPublicPromo(db: Executor, rawCode: string): Prom
  * This read does not bind or overwrite a customer; new bindings are rechecked in
  * the order transaction by bindRppReferralInTransaction.
  */
-export async function readRppCheckoutEligibility(db: Executor, customerId:number|null):Promise<'new'|'assigned'> {
+export async function readRppCheckoutEligibility(db: Executor, customerId:number|null):Promise<'new'|'assigned'|'existing'> {
   if(customerId===null)return 'new';
   if(!Number.isSafeInteger(customerId)||customerId<=0)throw Error('RPP_KUNDENIDENTITAET_UNGEKLAERT');
   const rows=resultRows(await db.execute(sql`SELECT
     EXISTS(SELECT 1 FROM rpp_customer_referrals WHERE store_key='369research' AND customer_id=${customerId}) AS assigned,
     EXISTS(SELECT 1 FROM orders WHERE store_key='369research' AND customer_id=${customerId} AND status::text<>'storniert' AND cancelled_at IS NULL) AS ordered`));
   if(rows[0]?.assigned===true)return 'assigned';
-  if(rows[0]?.ordered===true)throw Error('RPP_NEUKUNDENRABATT_NICHT_VERFUEGBAR');
+  if(rows[0]?.ordered===true)return 'existing';
   return 'new';
 }
 
@@ -187,7 +187,7 @@ export async function assertRppNewCustomerPreflight(
 
 export async function bindRppReferralInTransaction(
   tx: Executor,
-  input: { customerId: number; orderId: string; referral: ResolvedRppReferralCode },
+  input: { customerId: number; orderId: string; referral: ResolvedRppReferralCode; welcomeDiscountApplied?: boolean },
 ): Promise<void> {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`rpp-customer:${input.customerId}`},0))`);
   const partner = resultRows(await tx.execute(sql`
@@ -206,6 +206,11 @@ export async function bindRppReferralInTransaction(
     FOR SHARE
   `));
   if (current.length) {
+    if (input.welcomeDiscountApplied === false) {
+      // The immutable original partner wins, even when a different code is supplied.
+      await tx.execute(sql`SELECT rpp_record_order_event(${input.orderId})`);
+      return;
+    }
     if (current[0].partnerContactId !== input.referral.partnerContactId) throw new Error("RPP_ZUORDNUNG_BESTEHT");
     if (current[0].firstOrderId !== input.orderId) throw new Error("RPP_NEUKUNDENRABATT_NICHT_VERFUEGBAR");
     return;
@@ -217,7 +222,7 @@ export async function bindRppReferralInTransaction(
       AND status::text<>'storniert' AND cancelled_at IS NULL
     LIMIT 1 FOR SHARE
   `));
-  if (prior.length) throw new Error("RPP_NEUKUNDENRABATT_NICHT_VERFUEGBAR");
+  if (prior.length && input.welcomeDiscountApplied !== false) throw new Error("RPP_NEUKUNDENRABATT_NICHT_VERFUEGBAR");
   await tx.execute(sql`
     INSERT INTO rpp_customer_referrals(
       store_key,customer_id,partner_contact_id,first_order_id,referral_code_snapshot
@@ -235,12 +240,15 @@ export async function readRppOrderEvents(pool: RawPool, claims: RppEventFeedClai
     await client.query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
     await client.query("SET LOCAL statement_timeout='5000ms'");
     const result = await client.query(
-      `SELECT event_id::text AS "eventId",order_id AS "orderId",
-        customer_id::text AS "customerId",partner_contact_id::text AS "partnerContactId",
-        order_status AS "orderStatus",order_updated_at AS "orderUpdatedAt",created_at AS "createdAt"
-       FROM rpp_order_events
-       WHERE store_key=$1 AND event_id>$2
-       ORDER BY event_id
+      `SELECT e.event_id::text AS "eventId",e.order_id AS "orderId",
+        e.customer_id::text AS "customerId",e.partner_contact_id::text AS "partnerContactId",
+        e.order_status AS "orderStatus",e.order_updated_at AS "orderUpdatedAt",e.created_at AS "createdAt"
+       FROM rpp_order_events e
+       JOIN orders o ON o.order_id=e.order_id AND o.store_key=e.store_key
+       JOIN rpp_customer_referrals r ON r.store_key=e.store_key AND r.customer_id=e.customer_id AND r.partner_contact_id=e.partner_contact_id
+       JOIN orders first_order ON first_order.order_id=r.first_order_id AND first_order.store_key=r.store_key
+       WHERE e.store_key=$1 AND e.event_id>$2 AND o.id>=first_order.id
+       ORDER BY e.event_id
        LIMIT $3`,
       [claims.store_key, claims.cursor, claims.limit],
     );

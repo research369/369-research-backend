@@ -14,14 +14,14 @@ let server:Server,url:string;
 const assertion=(changes:Record<string,unknown>={})=>{const now=Math.floor(Date.now()/1000);return jwt.sign({iss:'369-rpp',aud:RPP_ORDER_SOURCE_AUDIENCE,sub:'rpp-order-sync-v1',store_key:'369research',order_id:'source-test',iat:now,exp:now+60,...changes},signing,{algorithm:'HS256'});};
 const read=async(token=assertion(),extra:Record<string,string>={},key=bearer)=>{const response=await fetch(url,{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json',...extra},body:JSON.stringify({assertion:token})});return {status:response.status,body:await response.json(),cache:response.headers.get('cache-control')};};
 before(async()=>{
- await pool.query(`CREATE TABLE orders(order_id text PRIMARY KEY,store_key text NOT NULL,customer_id integer,order_date timestamp NOT NULL,status text NOT NULL,paid_at timestamp,shipped_at timestamp,cancelled_at timestamp,updated_at timestamp NOT NULL,subtotal numeric(10,2),discount numeric(10,2),shipping numeric(10,2),total numeric(10,2),credit_used numeric(10,2),kwk_credit_used numeric(10,2),partner_source_id integer,partner_code_id_snapshot integer,partner_program_snapshot text)`);
+ await pool.query(`CREATE TABLE orders(id serial UNIQUE NOT NULL,order_id text PRIMARY KEY,store_key text NOT NULL,customer_id integer,order_date timestamp NOT NULL,status text NOT NULL,paid_at timestamp,shipped_at timestamp,cancelled_at timestamp,updated_at timestamp NOT NULL,subtotal numeric(10,2),discount numeric(10,2),shipping numeric(10,2),total numeric(10,2),credit_used numeric(10,2),kwk_credit_used numeric(10,2),partner_source_id integer,partner_code_id_snapshot integer,partner_program_snapshot text)`);
  await pool.query(`CREATE TABLE rpp_customer_referrals(store_key text NOT NULL,customer_id integer NOT NULL,partner_contact_id uuid NOT NULL,first_order_id text NOT NULL,referral_code_snapshot text NOT NULL,PRIMARY KEY(store_key,customer_id))`);
  const app=express();app.use(express.json({limit:'6kb',inflate:false}));app.use('/api/rpp-read',createRppReadRouter({getPool:async()=>pool,env,limit:1000}));server=createServer(app);await new Promise<void>(r=>server.listen(0,'127.0.0.1',r));url=`http://127.0.0.1:${(server.address() as any).port}/api/rpp-read/order-source`;
 });
 beforeEach(async()=>{
  await pool.query('TRUNCATE rpp_customer_referrals');
  await pool.query('TRUNCATE orders');
- await pool.query(`INSERT INTO orders VALUES('source-test','369research',17,'2026-12-01 10:00:00','versendet','2026-12-01 11:00:00','2026-12-01 12:00:00',NULL,'2026-12-01 12:00:00',300,50,8,258,20,0,9,24,'creator')`);
+ await pool.query(`INSERT INTO orders(order_id,store_key,customer_id,order_date,status,paid_at,shipped_at,cancelled_at,updated_at,subtotal,discount,shipping,total,credit_used,kwk_credit_used,partner_source_id,partner_code_id_snapshot,partner_program_snapshot) VALUES('source-test','369research',17,'2026-12-01 10:00:00','versendet','2026-12-01 11:00:00','2026-12-01 12:00:00',NULL,'2026-12-01 12:00:00',300,50,8,258,20,0,9,24,'creator')`);
 });
 after(async()=>{server.closeAllConnections();await new Promise<void>(r=>server.close(()=>r()));await pool.end();});
 test('source uses the existing WaWi basis: discounts once, credit as tender, no shipping or invoice',async()=>{
