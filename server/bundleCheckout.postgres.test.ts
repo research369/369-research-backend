@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {getPool,closeDb,getDb} from './db.js';
 import {orderRouter} from './orderRouter.js';
+import {bundleRouter} from './bundleRouter.js';
 import {initialiseLeadCampaigns} from './leadCampaignRuntime.js';
 const enabled=process.env.LEAD_CHECKOUT_TEST==='true';
 test('2009: native bundle checkout pricing and physical gift stock',{skip:!enabled},async()=>{
@@ -31,6 +32,18 @@ test('2009: native bundle checkout pricing and physical gift stock',{skip:!enabl
   const input={orderSource:'shop' as const,storeKey:'369research' as const,customer:{firstName:'Synthetic',lastName:'Bundle',email:'bundle2009@example.invalid',phone:'+447700900127',street:'Synthetic',houseNumber:'1',zip:'8010',city:'Graz',country:'Österreich'},items:[{shopProductId:'3g-triple-g',name:'3G-TRIPLE G / R3ta (10 mg)',dosage:'10 mg',variant:'Bundle: Lean Glow Bundle',price:63,quantity:2,type:'peptide'},{shopProductId:'ghk-cu',name:'GHK-Cu 100 mg',dosage:'100 mg',variant:'Bundle: Lean Glow Bundle',price:53.1,quantity:1,type:'peptide'},{shopProductId:'bac-wasser-3ml',name:'BAC Wasser 3ml (GRATIS)',variant:'3ml',price:0,quantity:3,type:'accessory',isFreeGift:true}],subtotal:179.1,discount:48.36,discountCode:'NEWME27',shippingCountry:'eu',shipping:0,total:130.74,paymentMethod:'SEPA' as const,date:'2027-01-01',sendOrderConfirmation:false};
   const counts=async()=>(await pool.query('SELECT (SELECT count(*)::int FROM orders) orders,(SELECT count(*)::int FROM customers) customers,(SELECT count(*)::int FROM stock_history) movements')).rows[0];const before=await counts();
   const quote=await caller.rppCheckoutPreview(structuredClone(input));assert.equal(quote.subtotalCents,17910);assert.equal(quote.discountCents,4836);assert.equal(quote.shippingCents,0);assert.equal(quote.totalCents,13074);assert.equal(quote.dispatchNotice,'Versand erst ab 07.01.2027.');assert.deepEqual(quote.items.map((i:any)=>i.unitPriceCents),[6300,5310,0]);assert.deepEqual(await counts(),before);
+  // User entry point: a persisted incomplete bundle is proposed as ordinary
+  // items, then the native checkout recalculates campaign AND shipping again.
+  const recovery=bundleRouter.createCaller({req:{headers:{}},res:{setHeader(){}},user:null} as any);
+  const rest=input.items.filter(i=>i.shopProductId==='3g-triple-g');
+  const proposal=await recovery.previewCartRecovery({items:rest.map(i=>({shopProductId:i.shopProductId,dosage:i.dosage,variant:i.variant,price:i.price,quantity:i.quantity}))});
+  assert.deepEqual(proposal.recovered,['Lean Glow Bundle']);assert.equal(proposal.subtotal,140);
+  const regular=rest.map((i,n)=>({...i,price:proposal.lines[n].price,variant:proposal.lines[n].variant}));
+  const corrected=await caller.rppCheckoutPreview({...structuredClone(input),items:regular,subtotal:140});
+  assert.equal(corrected.subtotalCents,14000);assert.equal(corrected.discountCents,3780);assert.equal(corrected.shippingCents,1500);assert.equal(corrected.totalCents,11720);
+  assert.deepEqual(await counts(),before);assert.equal((await pool.query('SELECT stock FROM articles WHERE id=25')).rows[0].stock,0);
+  await assert.rejects(recovery.previewCartRecovery({items:rest,sendOrderConfirmation:true} as any));
+  assert.deepEqual(await counts(),before);
   // Legacy generated BAC gifts remain untracked: zero stock is not a new order denial.
   const withoutGift=await caller.rppCheckoutPreview({...structuredClone(input),items:input.items.filter(i=>!i.isFreeGift)});assert.equal(withoutGift.items.find((i:any)=>i.reference==='bac-wasser-3ml')!.quantity,3);
   const exaggerated=await caller.rppCheckoutPreview({...structuredClone(input),items:input.items.map(i=>i.isFreeGift?{...i,quantity:99}:i)});assert.equal(exaggerated.items.find((i:any)=>i.reference==='bac-wasser-3ml')!.quantity,3);

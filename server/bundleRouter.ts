@@ -5,7 +5,10 @@
 import { z } from "zod";
 import { eq, asc, sql } from "drizzle-orm";
 import { router, publicProcedure, adminProcedure } from "./trpc.js";
-import { getDb, getPool } from "./db.js";
+import { getDb, getPool, withReadOnlyDatabase } from "./db.js";
+import {bundleRecoveryInput,proposeBundleCartRecovery} from './bundleCartRecovery.js';
+import {getActiveGlobalAutomaticDiscountFromDb} from './globalAutomaticDiscountConfig.js';
+import {isStrictExclusiveCampaign} from './exclusiveCampaignPolicy.js';
 import { bundles, bundleItems, articles } from "../drizzle/schema.js";
 import { notifyBundleFailure } from "./bundleAlertService.js";
 import { withBundleStock } from "./bundleVariantStock.js";
@@ -21,6 +24,18 @@ async function loadBundleInventory(db: NonNullable<Awaited<ReturnType<typeof get
 // Bundle Router
 // ============================================================
 export const bundleRouter = router({
+
+  previewCartRecovery: publicProcedure.input(bundleRecoveryInput).query(async({input})=>
+    withReadOnlyDatabase(async()=>{
+      const db=await getDb();if(!db)throw Error('Database not available');
+      const catalog=await db.select({sku:articles.sku,shopProductId:articles.shopProductId,name:articles.name,
+        sellingPrice:articles.sellingPrice,salePrice:articles.salePrice,variants:articles.variants,
+        isActive:articles.isActive,shopVisible:articles.shopVisible}).from(articles);
+      const definitions=await db.select().from(bundles);
+      const members=await db.select().from(bundleItems);
+      return proposeBundleCartRecovery(input.items,catalog,definitions,members,
+        isStrictExclusiveCampaign(await getActiveGlobalAutomaticDiscountFromDb()));
+    })),
 
   /**
    * PUBLIC: Get all active bundles with their items and article details
