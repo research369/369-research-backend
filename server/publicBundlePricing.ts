@@ -7,7 +7,7 @@ export type CheckoutBundleMember={id:number;bundleId:number;articleSku:string;qu
 const deny=()=>{throw Error('SHOP_BUNDLE_UNGUELTIG: Das Bundle ist nicht mehr vollständig oder verfügbar. Bitte entferne es und füge es aus dem aktuellen Bundle-Katalog erneut hinzu.')};
 const enabled=(v:unknown)=>v===1||v===true;
 const norm=(s:string)=>s.trim().toLowerCase();
-function bundleName(v:string){return v.slice('Bundle: '.length).replace(/ \((?:Plug&Play Patrone|Nasal-DIY-Set · ungemischt)\)$/u,'')}
+export function bundleName(v:string){return v.slice('Bundle: '.length).replace(/ \((?:Plug&Play Patrone|Nasal-DIY-Set · ungemischt)\)$/u,'')}
 /** Catalogue prices have already been rebuilt. Browser labels identify a requested
  * offer only: its active definition, member identity, minimum quantities and
  * percentage all come from the database. Cart quantity increases retain the
